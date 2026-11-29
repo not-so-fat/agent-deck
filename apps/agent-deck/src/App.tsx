@@ -18,7 +18,13 @@ import CredentialRunApprovePage from "@/pages/credential-run-approve";
 import GrantsPage from "@/pages/grants";
 import AuditPage from "@/pages/audit";
 
-function Router() {
+/**
+ * The dashboard route table, rooted at `/` with no base path. Access links
+ * minted by `create_dashboard_access_url` always target the origin root
+ * (`/?bootstrap=...`) because no prefixed variant of these routes exists —
+ * see App.test.tsx. Exported for that router-level test.
+ */
+export function DashboardRouter() {
   return (
     <Switch>
       <Route path="/" component={Home} />
@@ -66,7 +72,7 @@ function App() {
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <Toaster />
-        <Router />
+        <DashboardRouter />
       </TooltipProvider>
     </QueryClientProvider>
   );
