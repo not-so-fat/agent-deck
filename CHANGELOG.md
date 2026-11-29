@@ -4,9 +4,24 @@
 
 Owner-approved run_with_credentials MCP tool, daemon-secret stripping from worker env, and one-time dashboard access URL
 
-- Agent Deck MCP: Create a one-time dashboard access URL (#279)
-- Agent Deck: owner-approved run_with_credentials MCP tool (daemon-side credential use) (#278)
-- fix(agent-run): strip daemon-only secrets from worker env (#276)
+> **Restart needed:** restart the daemon (`agent-deck start`) to load the new tools. Live MCP sessions reconnect after the restart.
+
+### New: `run_with_credentials` MCP tool (#278)
+
+- A leader agent can run a command that needs deck credentials without the secret ever reaching the agent. The daemon resolves the deck's credential cards, spawns the argv directly (no shell), and returns the output.
+- The owner approves each call. Approval is single-use, expires after 10 minutes, and is bound to the session, deck, credential ids, argv, env and cwd. It reuses the `switch_deck` approval flow (client prompt, host form, or dashboard/menubar request, including a `/credential-run/approve` page).
+- Every credential must be on the session's deck. Workers are denied the tool. The child gets a minimal environment plus the resolved credentials, so daemon secrets do not leak through.
+- Output is redacted (raw, base64 and URL-encoded secret forms) before the 64 KiB per-stream cap, and every request, decision and outcome is audit-logged without secret values.
+- Known limitation: the daemon and the agents run as one Linux user for now, so there is no host-level isolation.
+
+### Security: daemon secrets stripped from the worker env (#276)
+
+- `AGENT_DECK_VAULT_KEY` and other daemon-only secrets were inherited by every process the daemon launched for an agent (`start_run` workers, client preflight probes, `agent-deck exec --connections` children, git finalize and local stdio MCP servers). They are now removed from that environment. The daemon's own launch is unchanged.
+
+### New: `create_dashboard_access_url` MCP tool (#279)
+
+- An authorized agent can hand the owner a ready-to-open dashboard URL carrying a one-time bootstrap nonce (120 s TTL). It needs a default-off single-owner local-MCP opt-in and a live local session. Hosted, worker and unassigned callers are denied.
+- The dashboard also works behind a reverse-proxy path prefix (for example `https://host/app/`).
 
 ## 2.6.3 — 2026-11-26
 
