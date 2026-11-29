@@ -25,7 +25,7 @@ indicator, the existing bootstrap expiry, and handling instructions
 
 ```json
 {
-  "url": "https://deck.example.test/app/?bootstrap=<redacted-opaque-nonce>",
+  "url": "https://deck.example.test/?bootstrap=<redacted-opaque-nonce>",
   "oneTime": true,
   "expiresInMs": 120000,
   "instructions": "Open this URL promptly in the owner's browser: it signs the dashboard in exactly once and expires in 2 minutes. Treat the link as a credential until it is used — do not share, log, or store it. If it expires or was already used, call create_dashboard_access_url again for a fresh link."
@@ -44,7 +44,9 @@ access. Both of these must hold at call time:
 
 1. **The single-owner opt-in is on.** Set
    `AGENT_DECK_MCP_DASHBOARD_ACCESS=1` on the MCP server (default off;
-   any other value denies every call). Enable it only on a single-owner
+   exactly `1` or `true` — case-insensitive, surrounding whitespace
+   ignored — enables minting, and any other value, including unset,
+   denies every call). Enable it only on a single-owner
    local MCP deployment where every local bearer-free session is
    owner-equivalent. Never enable it on shared, multi-user, or hosted
    deployments. Restart the MCP server after changing it.
@@ -79,15 +81,21 @@ never appears in logs or error details.
 The browser destination resolves from trusted server configuration
 only — never from caller input or inbound Host/forwarded headers:
 
-1. A valid `AGENT_DECK_PUBLIC_URL` (proxy mount prefixes preserved).
-   An invalid value is skipped, never trusted.
-2. Else the configured `AGENT_DECK_DASHBOARD_URL` (mount prefixes
-   preserved). A set-but-unusable value fails closed with a clear tool
-   error instead of handing the owner a localhost URL that cannot work
-   where the operator intended.
+1. A valid `AGENT_DECK_PUBLIC_URL`. An invalid value is skipped, never
+   trusted.
+2. Else the configured `AGENT_DECK_DASHBOARD_URL`. A set-but-unusable
+   value fails closed with a clear tool error instead of handing the
+   owner a localhost URL that cannot work where the operator intended.
 3. Else the actual local dashboard origin: the bundled UI's
-   `HOST:PORT` (wildcard binds mapped to loopback), or the dev-server
-   origin when no UI is bundled.
+   `HOST:PORT` (wildcard binds mapped to loopback, IPv6 literals
+   bracketed), or the dev-server origin when no UI is bundled.
+
+The link always targets the origin root (`/?bootstrap=...`): the
+dashboard SPA serves its routes from `/` only, so a configured path
+prefix is dropped rather than minting a link that lands on NotFound
+and burns the one-time nonce. Proxy deployments must therefore serve
+the dashboard at an origin root (directly or via a host-based mapping),
+not under a path prefix.
 
 A caller-supplied URL argument or header cannot change the destination:
 the tool takes no arguments and the resolver reads only the server
@@ -120,4 +128,5 @@ profiles in `packages/backend/src/agent-run/profiles.ts`. Tests:
 `dashboard-access.test.ts` (resolution, eligibility, handler),
 `dashboard-access.client.test.ts` (real SDK client pair plus redemption
 and endpoint protection), `dashboard-access.http.test.ts` (real MCP
-sessions over TCP in CI).
+sessions over TCP in CI), `apps/agent-deck/src/App.test.tsx`
+(router-level proof that the minted path opens the dashboard).
