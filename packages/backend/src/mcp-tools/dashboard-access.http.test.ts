@@ -38,6 +38,7 @@ import { TrustedSessionStore } from '../trusted-session/store';
 import type { ServiceManager } from '../services/service-manager';
 import { CREATE_DASHBOARD_ACCESS_URL_TOOL } from './dashboard-access';
 import {
+  MCP_ACCEPT,
   callToolMcpResult,
   listTools,
   openSession,
@@ -433,8 +434,31 @@ describe('dashboard access links over MCP', () => {
     const tools = await listTools(started.port, sessionId, 2);
     expect(tools.map((tool) => tool.name)).not.toContain(CREATE_DASHBOARD_ACCESS_URL_TOOL);
 
-    await expect(
-      callToolMcpResult(started.port, sessionId, CREATE_DASHBOARD_ACCESS_URL_TOOL, {}, 3),
-    ).rejects.toThrow(/tools\/call error/);
+    // A direct call fails too: the tool is not registered on unassigned
+    // sessions, and the MCP server answers a tool-level error for unknown
+    // tools (isError with a plain-text "not found" message — not a
+    // JSON-RPC error envelope, and not JSON text, so the JSON-parsing
+    // harness helper cannot read it).
+    const direct = await fetch(`http://127.0.0.1:${started.port}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: MCP_ACCEPT,
+        'mcp-session-id': sessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: CREATE_DASHBOARD_ACCESS_URL_TOOL, arguments: {} },
+      }),
+    });
+    const directBody = (await direct.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    expect(directBody.result?.isError).toBe(true);
+    const directText = directBody.result?.content?.[0]?.text ?? '';
+    expect(directText).toContain(CREATE_DASHBOARD_ACCESS_URL_TOOL);
+    expect(directText).toMatch(/not found/i);
   });
 });
