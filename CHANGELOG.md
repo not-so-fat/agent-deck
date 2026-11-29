@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.7.0 — 2026-11-28
+
+Owner-approved run_with_credentials MCP tool, daemon-secret stripping from worker env, and one-time dashboard access URL
+
+- Agent Deck MCP: Create a one-time dashboard access URL (#279)
+- Agent Deck: owner-approved run_with_credentials MCP tool (daemon-side credential use) (#278)
+- fix(agent-run): strip daemon-only secrets from worker env (#276)
+
 ## 2.6.3 — 2026-11-26
 
 worker profiles with server-side MCP enforcement across Cursor, Muse, Codex and Claude
