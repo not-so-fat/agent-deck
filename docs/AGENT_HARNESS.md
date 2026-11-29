@@ -222,6 +222,20 @@ The redacted local session export recorded a clean exit, one user turn, the succ
 
 ---
 
+## Dashboard access links (owner-asked only)
+
+When the owner asks for Agent Deck dashboard access, the agent calls the
+no-argument `create_dashboard_access_url` MCP tool and hands back the
+returned ready-to-open URL — no CLI, no source inspection. The link signs
+the owner in once and expires after two minutes; treat it as a credential
+until used (paste it into chat, do not log or store it). Minting needs
+the single-owner local opt-in `AGENT_DECK_MCP_DASHBOARD_ACCESS=1` plus a
+bound local session; hosted, remote-grant, worker, and unassigned
+sessions are denied. Full contract (discovery, trust prerequisites,
+configured origin, safe handling): [MCP_DASHBOARD_ACCESS.md](./MCP_DASHBOARD_ACCESS.md).
+
+---
+
 ## What Agent Deck does *not* do
 
 - **No harness over MCP** — `bind_workspace` does not replace CLAUDE.md or Cursor rules.  
