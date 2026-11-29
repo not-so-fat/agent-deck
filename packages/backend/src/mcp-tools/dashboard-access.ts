@@ -191,14 +191,18 @@ export async function handleCreateDashboardAccessUrl(host: McpToolHost): Promise
     const binding = host.sessionBinding;
     const snapshot = binding.getBinding(sessionId);
     // Unknown session predicates fail closed: a host that cannot prove the
-    // session is bound, assigned, local, and leader-only is denied.
-    const getWorkerSession = binding.getWorkerSession;
+    // session is bound, assigned, local, and leader-only is denied. The
+    // predicates stay method calls — detaching them would lose `this` on the
+    // real binding store.
     const flags: DashboardAccessSessionFlags = {
       hasRuntimeSession:
         typeof snapshot.runtimeSessionId === 'string' && snapshot.runtimeSessionId.trim().length > 0,
       isUnassigned: binding.isUnassigned?.(sessionId) ?? true,
       isGrant: binding.isGrantSession?.(sessionId) ?? true,
-      isWorker: typeof getWorkerSession === 'function' ? getWorkerSession(sessionId) != null : true,
+      isWorker:
+        typeof binding.getWorkerSession === 'function'
+          ? binding.getWorkerSession(sessionId) != null
+          : true,
     };
     const eligibility = checkDashboardAccessEligibility(flags);
     if (!eligibility.ok) {

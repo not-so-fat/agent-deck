@@ -349,6 +349,19 @@ describe('create_dashboard_access_url tool wiring', () => {
     expect(serialized).not.toContain('agent_deck_dashboard');
   });
 
+  it('ignores caller-supplied URL arguments: the destination never comes from the call', async () => {
+    optIn();
+    const { host, tools } = buildStubHost();
+    registerMcpTools(host);
+
+    const data = readResult(
+      await tools
+        .get(CREATE_DASHBOARD_ACCESS_URL_TOOL)!
+        .handler({ url: 'https://evil.example/pwned', bootstrap: 'forged-nonce' }),
+    );
+    expect(data.url).toBe(`http://localhost:3000/?bootstrap=${TEST_NONCE}`);
+  });
+
   it('falls back to the shared nonce TTL when the backend omits or corrupts the expiry', async () => {
     optIn();
     for (const minted of [{ nonce: TEST_NONCE }, { nonce: TEST_NONCE, expiresInMs: 'soon' }, { nonce: TEST_NONCE, expiresInMs: -5 }]) {
