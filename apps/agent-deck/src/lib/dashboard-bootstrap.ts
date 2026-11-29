@@ -1,3 +1,5 @@
+import { withDashboardMountPrefix } from './dashboard-mount';
+
 /** Exchange bootstrap nonce from URL for HttpOnly dashboard session cookie. */
 export async function bootstrapDashboardSession(): Promise<void> {
   const params = new URLSearchParams(window.location.search);
@@ -7,7 +9,7 @@ export async function bootstrapDashboardSession(): Promise<void> {
   }
 
   try {
-    const response = await fetch('/api/dashboard-auth/bootstrap/session', {
+    const response = await fetch(withDashboardMountPrefix('/api/dashboard-auth/bootstrap/session'), {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },

@@ -53,6 +53,13 @@ access. Both of these must hold at call time:
 2. **The calling session is an eligible local session**: bound (has a
    runtime session), assigned, and neither a remote-grant nor a worker
    session.
+3. **The session's runtime lease is live at call time.** The handler
+   re-validates the lease against the backend before minting, so an
+   expired or revoked lease cannot mint even though the MCP binding
+   still names it (assignment-session follow-ups swallow refresh
+   failures at the transport layer, which is why the tool checks
+   again). A stale session must reconnect — or have its assignment
+   re-approved — and call again.
 
 Denied in all cases — including direct `tools/call` attempts even where
 the tool is hidden from `tools/list`:
@@ -90,12 +97,18 @@ only — never from caller input or inbound Host/forwarded headers:
    `HOST:PORT` (wildcard binds mapped to loopback, IPv6 literals
    bracketed), or the dev-server origin when no UI is bundled.
 
-The link always targets the origin root (`/?bootstrap=...`): the
-dashboard SPA serves its routes from `/` only, so a configured path
-prefix is dropped rather than minting a link that lands on NotFound
-and burns the one-time nonce. Proxy deployments must therefore serve
-the dashboard at an origin root (directly or via a host-based mapping),
-not under a path prefix.
+A configured proxy mount prefix is preserved:
+`AGENT_DECK_PUBLIC_URL=https://deck.example.test/app` mints
+`https://deck.example.test/app/?bootstrap=...`. Dropping it would hand
+the owner a link that is unrouted or belongs to another application.
+The dashboard SPA is mount-aware — its router strips the detected
+prefix before matching and its API calls (bootstrap exchange, queries,
+mutations, MCP endpoint lookup, live-updates socket) run relative to
+the mount — so the link opens where the proxy actually serves the
+dashboard. The proxy must mount the backend (UI plus API) at that
+prefix with prefix-stripping (for example `location /app/ {
+proxy_pass http://backend/; }`). Query strings and fragments on the
+configured URL are dropped; only the mount path is kept.
 
 A caller-supplied URL argument or header cannot change the destination:
 the tool takes no arguments and the resolver reads only the server
@@ -117,16 +130,23 @@ environment.
 
 Every failure answers a clear tool error carrying no secret, cookie,
 nonce, or URL: opt-in off, hosted deployment, ineligible session,
-unusable origin configuration, missing server minting credential, or a
-refused/empty issuance from the backend.
+expired-or-revoked runtime lease, unusable origin configuration,
+missing server minting credential, or a refused/empty issuance from
+the backend.
 
 ## Implementation
 
 Tool: `packages/backend/src/mcp-tools/dashboard-access.ts`, registered
 in `packages/backend/src/mcp-tools/register.ts`, denied in both worker
-profiles in `packages/backend/src/agent-run/profiles.ts`. Tests:
-`dashboard-access.test.ts` (resolution, eligibility, handler),
-`dashboard-access.client.test.ts` (real SDK client pair plus redemption
-and endpoint protection), `dashboard-access.http.test.ts` (real MCP
-sessions over TCP in CI), `apps/agent-deck/src/App.test.tsx`
-(router-level proof that the minted path opens the dashboard).
+profiles in `packages/backend/src/agent-run/profiles.ts`. Mount
+awareness: `apps/agent-deck/src/lib/dashboard-mount.ts` (prefix
+detection plus API prefixing), wired into `App.tsx` (router base),
+`queryClient.ts`, `dashboard-bootstrap.ts`, `mcp-endpoint.ts`, and
+`use-websocket.ts`. Tests: `dashboard-access.test.ts` (resolution,
+eligibility, handler), `dashboard-access.client.test.ts` (real SDK
+client pair plus redemption and endpoint protection),
+`dashboard-access.http.test.ts` (real MCP sessions over TCP in CI),
+`apps/agent-deck/src/App.test.tsx` (router-level proof that the minted
+root and prefixed paths open the dashboard),
+`apps/agent-deck/src/lib/dashboard-mount.test.ts` (prefix detection
+and API prefixing).

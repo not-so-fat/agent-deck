@@ -4,6 +4,7 @@ import {
   invalidateDashboardServiceQueries,
   isOAuthCompleteMessage,
 } from "@/lib/invalidate-dashboard-queries";
+import { withDashboardMountPrefix } from "@/lib/dashboard-mount";
 
 interface WebSocketMessage {
   type: string;
@@ -19,7 +20,7 @@ export function useWebSocket() {
 
   useEffect(() => {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/api/ws/events`;
+    const wsUrl = `${protocol}//${window.location.host}${withDashboardMountPrefix("/api/ws/events")}`;
     
     const connect = () => {
       try {

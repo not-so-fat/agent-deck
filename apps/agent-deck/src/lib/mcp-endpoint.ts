@@ -8,6 +8,7 @@
  * origin: the dashboard is served from a different port and nothing proxies
  * /mcp there. Copy this value verbatim: no labels, no surrounding text.
  */
+import { withDashboardMountPrefix } from './dashboard-mount';
 
 export const MCP_PATH = '/mcp';
 
@@ -32,7 +33,9 @@ export interface McpEndpointResponse {
 
 /** Fetch the canonical MCP connection endpoint for the current environment. */
 export async function fetchMcpEndpointUrl(): Promise<string> {
-  const response = await fetch(MCP_ENDPOINT_API_PATH, { credentials: 'include' });
+  const response = await fetch(withDashboardMountPrefix(MCP_ENDPOINT_API_PATH), {
+    credentials: 'include',
+  });
   if (!response.ok) {
     throw new Error(`MCP endpoint request failed: ${response.status}`);
   }

@@ -1,4 +1,5 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
+import { withDashboardMountPrefix } from "./dashboard-mount";
 
 export class ApiError extends Error {
   constructor(
@@ -43,7 +44,7 @@ export async function apiRequest(
   url: string,
   data?: unknown | undefined,
 ): Promise<Response> {
-  const res = await fetch(url, {
+  const res = await fetch(withDashboardMountPrefix(url), {
     method,
     credentials: "include",
     headers: {
@@ -64,7 +65,7 @@ export const getQueryFn: <T>(options: {
   async ({ queryKey }) => {
     const url = queryKey.join("/") as string;
 
-    const res = await fetch(url, { credentials: "include" });
+    const res = await fetch(withDashboardMountPrefix(url), { credentials: "include" });
 
     if (unauthorizedBehavior === "returnNull" && res.status === 401) {
       return null;

@@ -1,5 +1,6 @@
-import { Switch, Route } from "wouter";
+import { Switch, Route, Router } from "wouter";
 import { useEffect, useState } from "react";
+import { resolveDashboardMountPrefix } from "./lib/dashboard-mount";
 import { queryClient } from "./lib/queryClient";
 import { bootstrapDashboardSession } from "./lib/dashboard-bootstrap";
 import { QueryClientProvider } from "@tanstack/react-query";
@@ -19,14 +20,19 @@ import GrantsPage from "@/pages/grants";
 import AuditPage from "@/pages/audit";
 
 /**
- * The dashboard route table, rooted at `/` with no base path. Access links
- * minted by `create_dashboard_access_url` always target the origin root
- * (`/?bootstrap=...`) because no prefixed variant of these routes exists —
- * see App.test.tsx. Exported for that router-level test.
+ * The dashboard route table, served relative to the detected proxy mount
+ * prefix (wouter `base`): at the origin root the base is empty and matching
+ * is unchanged, while under a mount (`/app/...`) the prefix is stripped
+ * before matching so access links minted as `<prefix>/?bootstrap=...`
+ * render home instead of NotFound. `base` overrides the auto-detected
+ * mount (router-level tests); otherwise it resolves from the current
+ * location. Exported for that router-level test.
  */
-export function DashboardRouter() {
+export function DashboardRouter({ base }: { base?: string } = {}) {
+  const mount = base ?? resolveDashboardMountPrefix(window.location.pathname);
   return (
-    <Switch>
+    <Router base={mount}>
+      <Switch>
       <Route path="/" component={Home} />
       <Route path="/oauth/callback" component={OAuthCallback} />
       <Route path="/playbook-patches" component={PlaybookPatchesPage} />
@@ -39,7 +45,8 @@ export function DashboardRouter() {
       <Route path="/credential-run/approve" component={CredentialRunApprovePage} />
       <Route path="/mcp-test" component={McpTestPage} />
       <Route component={NotFound} />
-    </Switch>
+      </Switch>
+    </Router>
   );
 }
 

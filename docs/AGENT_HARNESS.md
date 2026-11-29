@@ -230,9 +230,10 @@ returned ready-to-open URL — no CLI, no source inspection. The link signs
 the owner in once and expires after two minutes; treat it as a credential
 until used (paste it into chat, do not log or store it). Minting needs
 the single-owner local opt-in `AGENT_DECK_MCP_DASHBOARD_ACCESS=1` plus a
-bound local session; hosted, remote-grant, worker, and unassigned
-sessions are denied. Full contract (discovery, trust prerequisites,
-configured origin, safe handling): [MCP_DASHBOARD_ACCESS.md](./MCP_DASHBOARD_ACCESS.md).
+bound local session with a live lease; hosted, remote-grant, worker,
+and unassigned sessions are denied, as are expired or revoked leases.
+Full contract (discovery, trust prerequisites, configured origin,
+safe handling): [MCP_DASHBOARD_ACCESS.md](./MCP_DASHBOARD_ACCESS.md).
 
 ---
 
