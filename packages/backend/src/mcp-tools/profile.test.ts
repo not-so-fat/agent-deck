@@ -31,9 +31,13 @@ describe('tool tiers by profile', () => {
     // so a Dealer-launched agent can delegate host-local runs through MCP.
     // run_with_credentials rides the runtime tier (18): like start_run it
     // executes host-side, but each call needs a fresh owner approval.
-    expect(names.length).toBeLessThanOrEqual(18);
+    // create_dashboard_access_url rides the runtime tier (19): a no-argument
+    // read-shaped mint that stays denied unless the single-owner opt-in and
+    // an eligible local session both hold at call time.
+    expect(names.length).toBeLessThanOrEqual(19);
     expect(names).toEqual(expect.arrayContaining(['start_run', 'get_run', 'cancel_run']));
     expect(names).toContain('run_with_credentials');
+    expect(names).toContain('create_dashboard_access_url');
     expect(names).toContain('get_card_usage_events');
     expect(names).toContain('bind_workspace');
     expect(names).toContain('switch_deck');
@@ -55,9 +59,10 @@ describe('tool tiers by profile', () => {
     expect(names).not.toContain('list_playbooks');
     // NOT-304: get_card_usage_events rides the runtime tier, so standard
     // grows from 20 to 21 with it; NOT-539's three run tools take it to 24;
-    // run_with_credentials takes it to 25.
+    // run_with_credentials takes it to 25; create_dashboard_access_url to 26.
     expect(names).toContain('get_card_usage_events');
-    expect(names.length).toBeLessThanOrEqual(25);
+    expect(names).toContain('create_dashboard_access_url');
+    expect(names.length).toBeLessThanOrEqual(26);
   });
 
   it('legacy adds deprecated aliases', () => {

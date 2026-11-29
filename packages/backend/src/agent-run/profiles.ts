@@ -89,8 +89,9 @@ export const WORKER_LEGACY_READ_MCP_TOOLS: readonly string[] = [
  * `request_deck_assignment` (the unassigned-session counterpart of
  * `switch_deck` — it opens a pending human approval, and a headless worker
  * must never wait on one), `run_with_credentials` (owner-approved
- * credential use is interactive-leader only), and the legacy deck-card
- * mutators.
+ * credential use is interactive-leader only), `create_dashboard_access_url`
+ * (minting an owner dashboard session is interactive-leader only), and the
+ * legacy deck-card mutators.
  */
 export const WORKER_SHARED_DENY_MCP_TOOLS: readonly string[] = [
   ...WORKER_ADMIN_ONLY_MCP_TOOLS,
@@ -101,6 +102,8 @@ export const WORKER_SHARED_DENY_MCP_TOOLS: readonly string[] = [
   // Owner-approved credential runs are interactive-leader only: a headless
   // worker must never open a human approval or execute with deck secrets.
   'run_with_credentials',
+  // Dashboard access links mint an owner session: interactive leaders only.
+  'create_dashboard_access_url',
   ...WORKER_LEGACY_DECK_CARD_MUTATING_MCP_TOOLS,
 ];
 

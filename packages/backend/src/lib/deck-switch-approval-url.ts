@@ -11,7 +11,13 @@ export function deckSwitchApprovalPath(requestId: string, runtimeSessionId: stri
 /** Wildcard bind addresses are not browsable; point at loopback instead. */
 const WILDCARD_HOSTS = new Set(['0.0.0.0', '[::]', '::']);
 
-function normalizeOrigin(raw: string): string | null {
+/**
+ * Normalize a configured origin to `origin + mount-prefix path` (no query,
+ * fragment, or trailing slash). Returns null unless the value is a valid
+ * http(s) URL. Shared by approval links and dashboard-access links so both
+ * honor proxy mount prefixes identically.
+ */
+export function normalizeOrigin(raw: string): string | null {
   let url: URL;
   try {
     url = new URL(raw.trim());
