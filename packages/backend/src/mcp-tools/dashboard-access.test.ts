@@ -15,12 +15,14 @@ import { DASHBOARD_NONCE_TTL_MS } from '@agent-deck/shared';
 import { formatMcpToolError } from './policy';
 import { registerMcpTools, type McpToolHost } from './register';
 import {
+  bracketDashboardAccessHost,
   buildDashboardAccessUrl,
   checkDashboardAccessEligibility,
   CREATE_DASHBOARD_ACCESS_URL_TOOL,
   handleCreateDashboardAccessUrl,
   isDashboardAccessHostedDeployment,
   isDashboardAccessViaMcpEnabled,
+  normalizeDashboardAccessOrigin,
   resolveDashboardAccessBaseUrl,
 } from './dashboard-access';
 
@@ -62,20 +64,53 @@ describe('dashboard access opt-in and hosted detection', () => {
   });
 });
 
+describe('normalizeDashboardAccessOrigin', () => {
+  it('returns the origin only: paths, queries, and fragments never reach the link', () => {
+    expect(normalizeDashboardAccessOrigin('https://deck.example.test/app/')).toBe(
+      'https://deck.example.test',
+    );
+    expect(normalizeDashboardAccessOrigin('https://deck.example.test/app?x=1#y')).toBe(
+      'https://deck.example.test',
+    );
+    expect(normalizeDashboardAccessOrigin('http://127.0.0.1:1111/prefix/')).toBe(
+      'http://127.0.0.1:1111',
+    );
+  });
+
+  it('maps wildcard binds to loopback and rejects non-http(s) input', () => {
+    expect(normalizeDashboardAccessOrigin('http://0.0.0.0:8000/')).toBe('http://127.0.0.1:8000');
+    expect(normalizeDashboardAccessOrigin('http://[::]:8000/')).toBe('http://127.0.0.1:8000');
+    expect(normalizeDashboardAccessOrigin('not a url')).toBeNull();
+    expect(normalizeDashboardAccessOrigin('ftp://host.example/app')).toBeNull();
+  });
+});
+
+describe('bracketDashboardAccessHost', () => {
+  it('brackets bare IPv6 literals and leaves everything else alone', () => {
+    expect(bracketDashboardAccessHost('::')).toBe('[::]');
+    expect(bracketDashboardAccessHost('::1')).toBe('[::1]');
+    expect(bracketDashboardAccessHost('[::1]')).toBe('[::1]');
+    expect(bracketDashboardAccessHost('127.0.0.1')).toBe('127.0.0.1');
+    expect(bracketDashboardAccessHost('localhost')).toBe('localhost');
+  });
+});
+
 describe('dashboard access origin resolution', () => {
-  it('prefers a valid AGENT_DECK_PUBLIC_URL and keeps a proxy mount prefix', () => {
+  it('prefers a valid AGENT_DECK_PUBLIC_URL, dropping any path prefix', () => {
+    // The dashboard SPA serves only at `/`: a preserved prefix would land
+    // on NotFound and burn the nonce, so resolution keeps the origin only.
     expect(
       resolveDashboardAccessBaseUrl({
         AGENT_DECK_PUBLIC_URL: 'https://deck.example.test/app/',
         AGENT_DECK_DASHBOARD_URL: 'https://dashboard.example.test/other',
       }),
-    ).toBe('https://deck.example.test/app');
+    ).toBe('https://deck.example.test');
   });
 
-  it('strips query and fragment from the public URL', () => {
+  it('strips path, query, and fragment from the public URL', () => {
     expect(
       resolveDashboardAccessBaseUrl({ AGENT_DECK_PUBLIC_URL: 'https://deck.example.test/app?x=1#y' }),
-    ).toBe('https://deck.example.test/app');
+    ).toBe('https://deck.example.test');
   });
 
   it('skips an invalid public URL and falls through to the configured dashboard URL', () => {
@@ -85,14 +120,14 @@ describe('dashboard access origin resolution', () => {
           AGENT_DECK_PUBLIC_URL: publicUrl,
           AGENT_DECK_DASHBOARD_URL: 'https://dashboard.example.test/dash/',
         }),
-      ).toBe('https://dashboard.example.test/dash');
+      ).toBe('https://dashboard.example.test');
     }
   });
 
-  it('uses the configured dashboard URL with its mount prefix when no public URL is set', () => {
+  it('uses the configured dashboard URL origin when no public URL is set', () => {
     expect(
       resolveDashboardAccessBaseUrl({ AGENT_DECK_DASHBOARD_URL: 'http://127.0.0.1:1111/prefix/' }),
-    ).toBe('http://127.0.0.1:1111/prefix');
+    ).toBe('http://127.0.0.1:1111');
   });
 
   it('fails closed when the configured dashboard URL is set but unusable', () => {
@@ -107,6 +142,18 @@ describe('dashboard access origin resolution', () => {
     expect(
       resolveDashboardAccessBaseUrl({ AGENT_DECK_UI_DIST: os.tmpdir(), HOST: '127.0.0.1', PORT: '8000' }),
     ).toBe('http://127.0.0.1:8000');
+  });
+
+  it('resolves bracketless IPv6 binds: :: maps to loopback, ::1 stays bracketed', () => {
+    expect(
+      resolveDashboardAccessBaseUrl({ AGENT_DECK_UI_DIST: os.tmpdir(), HOST: '::', PORT: '8000' }),
+    ).toBe('http://127.0.0.1:8000');
+    expect(
+      resolveDashboardAccessBaseUrl({ AGENT_DECK_UI_DIST: os.tmpdir(), HOST: '::1', PORT: '8000' }),
+    ).toBe('http://[::1]:8000');
+    expect(
+      resolveDashboardAccessBaseUrl({ AGENT_DECK_UI_DIST: os.tmpdir(), HOST: '[::1]', PORT: '8000' }),
+    ).toBe('http://[::1]:8000');
   });
 
   it('fails closed when the local origin is unusable', () => {
@@ -142,13 +189,20 @@ describe('dashboard access origin resolution', () => {
 });
 
 describe('buildDashboardAccessUrl', () => {
-  it('appends the opaque nonce to the trusted base, preserving a mount prefix', () => {
+  it('targets the origin root: any base path is dropped so the link opens the dashboard', () => {
     expect(buildDashboardAccessUrl('https://deck.example.test/app', TEST_NONCE)).toBe(
-      `https://deck.example.test/app/?bootstrap=${TEST_NONCE}`,
+      `https://deck.example.test/?bootstrap=${TEST_NONCE}`,
+    );
+    expect(buildDashboardAccessUrl('https://deck.example.test/app/', TEST_NONCE)).toBe(
+      `https://deck.example.test/?bootstrap=${TEST_NONCE}`,
     );
     expect(buildDashboardAccessUrl('https://deck.example.test', TEST_NONCE)).toBe(
       `https://deck.example.test/?bootstrap=${TEST_NONCE}`,
     );
+    // The minted path is always `/`: the dashboard router serves no prefixed
+    // variant (see apps/agent-deck/src/App.test.tsx).
+    const minted = new URL(buildDashboardAccessUrl('https://deck.example.test/app', TEST_NONCE)!);
+    expect(minted.pathname).toBe('/');
   });
 
   it('encodes nonce characters and rejects unusable inputs', () => {
@@ -328,7 +382,7 @@ describe('create_dashboard_access_url tool wiring', () => {
     const result = await tools.get(CREATE_DASHBOARD_ACCESS_URL_TOOL)!.handler({});
     expect(result.isError).toBeFalsy();
     const data = readResult(result);
-    expect(data.url).toBe(`https://deck.example.test/app/?bootstrap=${TEST_NONCE}`);
+    expect(data.url).toBe(`https://deck.example.test/?bootstrap=${TEST_NONCE}`);
     expect(data.oneTime).toBe(true);
     expect(data.expiresInMs).toBe(120000);
     expect(typeof data.instructions).toBe('string');

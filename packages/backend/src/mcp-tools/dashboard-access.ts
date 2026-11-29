@@ -21,20 +21,23 @@
  * hosted owner sign-in flow is unchanged.
  *
  * The browser destination resolves from trusted server configuration only:
- * a valid `AGENT_DECK_PUBLIC_URL` (proxy mount prefixes preserved), else
- * the configured `AGENT_DECK_DASHBOARD_URL`, else the actual local
- * dashboard origin. Caller inputs and inbound Host/forwarded headers never
- * influence it. The admin secret stays server-side (the MCP server mints
- * through the existing trusted-writer endpoint, like deck-switch approval
- * commits); no secret, cookie, or nonce appears in logs or error details.
- * The minted URL itself is sensitive until redemption.
+ * a valid `AGENT_DECK_PUBLIC_URL`, else the configured
+ * `AGENT_DECK_DASHBOARD_URL`, else the actual local dashboard origin.
+ * Caller inputs and inbound Host/forwarded headers never influence it.
+ * The link always targets the dashboard origin root (`/?bootstrap=...`):
+ * the dashboard SPA serves its routes from `/` only, so a configured path
+ * prefix is dropped rather than minting a link that lands on NotFound and
+ * burns the one-time nonce. The admin secret stays server-side (the MCP
+ * server mints through the existing trusted-writer endpoint, like
+ * deck-switch approval commits); no secret, cookie, or nonce appears in
+ * logs or error details. The minted URL itself is sensitive until
+ * redemption.
  */
 
 import fs from 'node:fs';
 
 import { DASHBOARD_NONCE_TTL_MS } from '@agent-deck/shared';
 
-import { normalizeOrigin } from '../lib/deck-switch-approval-url';
 import { readAdminSecretFromEnvOrFile } from '../trusted-session/admin-secret';
 import type { McpToolHost } from './register';
 
@@ -72,55 +75,89 @@ export function isDashboardAccessHostedDeployment(env: NodeJS.ProcessEnv = proce
   return raw === '1' || raw === 'true';
 }
 
+/** Wildcard bind addresses are not browsable; point at loopback instead. */
+const WILDCARD_HOSTS = new Set(['0.0.0.0', '[::]', '::']);
+
+/**
+ * Normalize a configured dashboard location to its http(s) origin (no
+ * path, query, or fragment). Returns null unless the value is a valid
+ * http(s) URL. Unlike the approval-link `normalizeOrigin` (which preserves
+ * proxy mount prefixes), this drops any path prefix: the dashboard SPA
+ * serves its routes from `/` only, so a prefixed link would land on
+ * NotFound and burn the one-time nonce in the bootstrap effect.
+ */
+export function normalizeDashboardAccessOrigin(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return null;
+  }
+  if (WILDCARD_HOSTS.has(url.hostname)) {
+    url.hostname = '127.0.0.1';
+  }
+  return url.origin;
+}
+
+/**
+ * Bracket a bare IPv6 literal so it interpolates into a URL host position.
+ * Already-bracketed values and hostnames pass through untouched.
+ */
+export function bracketDashboardAccessHost(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
 /**
  * Browser destination for the access link, from trusted server
- * configuration only. A valid `AGENT_DECK_PUBLIC_URL` wins (mount prefix
- * preserved); an invalid one is skipped, never trusted. A set
+ * configuration only. A valid `AGENT_DECK_PUBLIC_URL` wins (origin only —
+ * a configured path prefix is dropped because the dashboard serves only
+ * at `/`); an invalid one is skipped, never trusted. A set
  * `AGENT_DECK_DASHBOARD_URL` is authoritative — when it is unusable the
  * resolution fails closed instead of handing the owner a localhost URL
  * that cannot work where the operator intended. Otherwise the actual
  * local dashboard origin: the bundled UI's `HOST:PORT` (wildcards mapped
- * to loopback), or the dev-server origin when no UI is bundled. Returns
- * null when nothing usable resolves.
+ * to loopback, IPv6 literals bracketed), or the dev-server origin when no
+ * UI is bundled. Returns null when nothing usable resolves.
  */
 export function resolveDashboardAccessBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const publicUrl = env.AGENT_DECK_PUBLIC_URL?.trim();
   if (publicUrl) {
-    const normalized = normalizeOrigin(publicUrl);
+    const normalized = normalizeDashboardAccessOrigin(publicUrl);
     if (normalized) {
       return normalized;
     }
   }
   const dashboardUrl = env.AGENT_DECK_DASHBOARD_URL?.trim();
   if (dashboardUrl) {
-    return normalizeOrigin(dashboardUrl);
+    return normalizeDashboardAccessOrigin(dashboardUrl);
   }
   const uiDist = env.AGENT_DECK_UI_DIST?.trim();
   if (uiDist && fs.existsSync(uiDist)) {
     const host = env.HOST?.trim() || '127.0.0.1';
     const port = env.PORT?.trim() || '8000';
-    return normalizeOrigin(`http://${host}:${port}`);
+    return normalizeDashboardAccessOrigin(`http://${bracketDashboardAccessHost(host)}:${port}`);
   }
   return 'http://localhost:3000';
 }
 
-/** Absolute sign-in link: the trusted base plus the opaque bootstrap nonce. Null when either input is unusable. */
+/**
+ * Absolute sign-in link: the trusted origin root plus the opaque bootstrap
+ * nonce. Any path on the base is dropped — `/` is the only dashboard route
+ * this link targets. Null when either input is unusable.
+ */
 export function buildDashboardAccessUrl(baseUrl: string, nonce: string): string | null {
   const token = nonce.trim();
   if (!token) {
     return null;
   }
-  let base: URL;
-  try {
-    base = new URL(baseUrl);
-  } catch {
+  const origin = normalizeDashboardAccessOrigin(baseUrl);
+  if (!origin) {
     return null;
   }
-  if (base.protocol !== 'http:' && base.protocol !== 'https:') {
-    return null;
-  }
-  const prefix = base.pathname.replace(/\/+$/, '');
-  return `${base.origin}${prefix}/?bootstrap=${encodeURIComponent(token)}`;
+  return `${origin}/?bootstrap=${encodeURIComponent(token)}`;
 }
 
 export type DashboardAccessSessionFlags = {

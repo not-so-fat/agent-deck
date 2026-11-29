@@ -170,7 +170,7 @@ describe('dashboard access links over a real MCP client', () => {
 
     expect(result.isError).toBeFalsy();
     const data = toolData(result);
-    expect(data.url).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=[A-Za-z0-9_-]+$/);
+    expect(data.url).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=[A-Za-z0-9_-]+$/);
     expect(data).toMatchObject({ oneTime: true, expiresInMs: 120000 });
     expect(String(data.instructions ?? '')).toMatch(/promptly/i);
     expect(String(data.instructions ?? '')).toMatch(/2 minutes/);

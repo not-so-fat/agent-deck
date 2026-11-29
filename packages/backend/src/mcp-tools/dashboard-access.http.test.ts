@@ -218,7 +218,7 @@ describe('dashboard access links over MCP', () => {
       headers,
     );
     expect(minted.isError, JSON.stringify(minted.data)).toBe(false);
-    expect(minted.data.url).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=/);
+    expect(minted.data.url).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=/);
     expect(minted.data).toMatchObject({ oneTime: true, expiresInMs: 120000 });
     expect(String(minted.data.instructions ?? '')).toMatch(/promptly/i);
     expect(String(minted.data.instructions ?? '')).toMatch(/2 minutes/);
@@ -276,16 +276,16 @@ describe('dashboard access links over MCP', () => {
 
     process.env.AGENT_DECK_PUBLIC_URL = 'https://deck.example.test/app/';
     process.env.AGENT_DECK_DASHBOARD_URL = 'http://127.0.0.1:1111/dash/';
-    expect(await mintUrl()).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=/);
+    expect(await mintUrl()).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=/);
 
     // Forwarded headers from the caller are ignored: the trusted public
     // origin still wins.
     expect(
       await mintUrl({ 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'https' }),
-    ).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=/);
+    ).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=/);
 
     delete process.env.AGENT_DECK_PUBLIC_URL;
-    expect(await mintUrl()).toMatch(/^http:\/\/127\.0\.0\.1:1111\/dash\/\?bootstrap=/);
+    expect(await mintUrl()).toMatch(/^http:\/\/127\.0\.0\.1:1111\/\?bootstrap=/);
 
     delete process.env.AGENT_DECK_DASHBOARD_URL;
     expect(await mintUrl()).toMatch(/^http:\/\/localhost:3000\/\?bootstrap=/);
