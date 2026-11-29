@@ -105,7 +105,16 @@ The dashboard SPA is mount-aware — its router strips the detected
 prefix before matching and its API calls (bootstrap exchange, queries,
 mutations, MCP endpoint lookup, live-updates socket) run relative to
 the mount — so the link opens where the proxy actually serves the
-dashboard. The proxy must mount the backend (UI plus API) at that
+dashboard. Asset loading is mount-safe too: the production build emits
+relative asset URLs (`vite.config.ts` `base: './'`) and a synchronous
+head-first inline script in `index.html` detects the mount from the
+page path and prepends `<base href="<mount>/">` before any asset tag is
+parsed, so the entry bundle, stylesheet, and icons resolve under the
+mount even on nested routes served by the SPA fallback (for example
+`/app/admin/approve` on a direct reload). At the origin root the base
+is `/` and behavior is unchanged; API calls and router navigation use
+absolute mount-prefixed paths and the history API, so `<base>` affects
+neither. The proxy must mount the backend (UI plus API) at that
 prefix with prefix-stripping (for example `location /app/ {
 proxy_pass http://backend/; }`). Query strings and fragments on the
 configured URL are dropped; only the mount path is kept.
@@ -149,4 +158,8 @@ client pair plus redemption and endpoint protection),
 `apps/agent-deck/src/App.test.tsx` (router-level proof that the minted
 root and prefixed paths open the dashboard),
 `apps/agent-deck/src/lib/dashboard-mount.test.ts` (prefix detection
-and API prefixing).
+and API prefixing),
+`apps/agent-deck/src/lib/dashboard-asset-base.build.test.ts`
+(built-app proof: relative asset URLs, shipped mount-resolver parity,
+and prefix-only proxy simulation for mount-root, nested-route, and
+origin-root pages).
