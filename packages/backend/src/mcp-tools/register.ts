@@ -28,6 +28,12 @@ import { BackendApiError, parseBackendErrorBody } from '../lib/backend-api-error
 import { unassignedDeckBinding, type UnassignedDefaultDeckIssue } from '../mcp-unassigned';
 import { registerRunTools } from './run-tools';
 import { registerCredentialRunTools } from './run-with-credentials';
+import {
+  CREATE_DASHBOARD_ACCESS_URL_DESCRIPTION,
+  CREATE_DASHBOARD_ACCESS_URL_TITLE,
+  CREATE_DASHBOARD_ACCESS_URL_TOOL,
+  handleCreateDashboardAccessUrl,
+} from './dashboard-access';
 
 /** A raw Zod shape, or a whole object schema (`.strict()` rejects unknown fields; NOT-539). */
 export type McpToolInputSchema = Record<string, z.ZodTypeAny> | z.AnyZodObject;
@@ -1086,6 +1092,12 @@ function registerRuntimeTools(host: McpToolHost): void {
       return host.toolError(error);
     }
   });
+
+  r(CREATE_DASHBOARD_ACCESS_URL_TOOL, {
+    title: CREATE_DASHBOARD_ACCESS_URL_TITLE,
+    description: CREATE_DASHBOARD_ACCESS_URL_DESCRIPTION,
+    inputSchema: {},
+  }, async () => handleCreateDashboardAccessUrl(host));
 
   r('propose_playbook_patch', {
     title: 'Propose Playbook Patch',
