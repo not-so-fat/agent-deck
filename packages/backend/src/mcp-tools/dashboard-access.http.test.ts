@@ -24,6 +24,7 @@ import {
 
 import { hashRunToken, mintRunToken, runPaths, writeRunTokenPointer } from '../agent-run/records';
 import { ClientGrantStore } from '../auth/client-grants';
+import { dashboardAuthHeaders } from '../test/auth-fixtures';
 import type { AgentDeckMCPServer } from '../mcp-server';
 import { DatabaseManager } from '../models/database';
 import { registerCredentialRoutes } from '../routes/credentials';
@@ -42,6 +43,7 @@ import {
   callToolMcpResult,
   listTools,
   openSession,
+  postInitialize,
   startMcpServer,
 } from './test-harness';
 
@@ -200,7 +202,11 @@ describe('dashboard access links over MCP', () => {
     expect(tool!.inputSchema?.required ?? []).toEqual([]);
   });
 
-  it('an eligible call returns a complete URL whose nonce redeems exactly once', async () => {
+  it('an eligible call returns a complete prefixed URL whose nonce redeems exactly once', async () => {
+    // End-to-end prefix proof: the configured mount is preserved in the
+    // minted link and the nonce still redeems through the existing route
+    // (the mount-aware dashboard serves the prefixed path — see
+    // apps/agent-deck/src/App.test.tsx).
     optIn();
     process.env.AGENT_DECK_PUBLIC_URL = 'https://deck.example.test/app/';
     const { backendUrl, db, deck } = await buildListeningBackend();
@@ -218,7 +224,7 @@ describe('dashboard access links over MCP', () => {
       headers,
     );
     expect(minted.isError, JSON.stringify(minted.data)).toBe(false);
-    expect(minted.data.url).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=/);
+    expect(minted.data.url).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=/);
     expect(minted.data).toMatchObject({ oneTime: true, expiresInMs: 120000 });
     expect(String(minted.data.instructions ?? '')).toMatch(/promptly/i);
     expect(String(minted.data.instructions ?? '')).toMatch(/2 minutes/);
@@ -276,16 +282,16 @@ describe('dashboard access links over MCP', () => {
 
     process.env.AGENT_DECK_PUBLIC_URL = 'https://deck.example.test/app/';
     process.env.AGENT_DECK_DASHBOARD_URL = 'http://127.0.0.1:1111/dash/';
-    expect(await mintUrl()).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=/);
+    expect(await mintUrl()).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=/);
 
     // Forwarded headers from the caller are ignored: the trusted public
-    // origin still wins.
+    // base still wins.
     expect(
       await mintUrl({ 'x-forwarded-host': 'evil.example', 'x-forwarded-proto': 'https' }),
-    ).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=/);
+    ).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=/);
 
     delete process.env.AGENT_DECK_PUBLIC_URL;
-    expect(await mintUrl()).toMatch(/^http:\/\/127\.0\.0\.1:1111\/\?bootstrap=/);
+    expect(await mintUrl()).toMatch(/^http:\/\/127\.0\.0\.1:1111\/dash\/\?bootstrap=/);
 
     delete process.env.AGENT_DECK_DASHBOARD_URL;
     expect(await mintUrl()).toMatch(/^http:\/\/localhost:3000\/\?bootstrap=/);
@@ -421,6 +427,68 @@ describe('dashboard access links over MCP', () => {
     );
     expect(denied.isError).toBe(true);
     expect(denied.data).toMatchObject({ code: 'PROFILE_DENIED', tool: CREATE_DASHBOARD_ACCESS_URL_TOOL });
+  });
+
+  it('denies a revoked assignment-bound session whose binding still names the lease', async () => {
+    optIn();
+    process.env.AGENT_DECK_HOME = makeTmpDir('agent-deck-dashboard-assignment-home-');
+    const { backendUrl, deck, store } = await buildListeningBackend();
+    const started = await startMcpServer(backendUrl, 'standard');
+    mcpServer = started.server;
+
+    const workspace = makeTmpDir('agent-deck-dashboard-assignment-ws-');
+    const init = await postInitialize(started.port, 1);
+    expect(init.status).toBe(200);
+    const sessionId = init.headers.get('mcp-session-id');
+    expect(sessionId).toBeTruthy();
+
+    const requested = await callToolMcpResult(
+      started.port,
+      sessionId!,
+      'request_deck_assignment',
+      { workspace },
+      2,
+    );
+    expect(requested.isError).toBe(false);
+    const resolve = await fetch(
+      `${backendUrl}/api/trusted-session/deck-assignment/${requested.data.requestId}/resolve`,
+      {
+        method: 'POST',
+        headers: {
+          ...dashboardAuthHeaders(store),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ deckId: deck.id, decision: 'session' }),
+      },
+    );
+    expect(resolve.status).toBe(200);
+
+    // The live, human-approved assignment session mints.
+    const minted = await callToolMcpResult(
+      started.port,
+      sessionId!,
+      CREATE_DASHBOARD_ACCESS_URL_TOOL,
+      {},
+      3,
+    );
+    expect(minted.isError, JSON.stringify(minted.data)).toBe(false);
+
+    // Revoke the lease: the MCP binding still names it and assignment
+    // follow-ups swallow the transport refresh failure, so the tool's
+    // own live refresh is the denial point.
+    const runtime = store.findLatestRuntimeSessionByMcpSessionId(sessionId!);
+    expect(runtime).toBeTruthy();
+    store.revokeRuntimeSession(runtime!.sessionId);
+
+    const denied = await callToolMcpResult(
+      started.port,
+      sessionId!,
+      CREATE_DASHBOARD_ACCESS_URL_TOOL,
+      {},
+      4,
+    );
+    expect(denied.isError).toBe(true);
+    expect(JSON.stringify(denied.data)).toMatch(/live session/);
   });
 
   it('hides the tool from unassigned sessions and denies direct calls', async () => {

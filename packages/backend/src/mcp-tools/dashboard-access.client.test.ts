@@ -65,7 +65,7 @@ describe('dashboard access links over a real MCP client', () => {
     }
   });
 
-  async function buildClientHarness() {
+  async function buildClientHarness(opts?: { assignment?: boolean; liveRefresh?: boolean }) {
     const db = new DatabaseManager(':memory:');
     const deck = await db.createDeck({ name: 'alpha' });
     const store = new TrustedSessionStore(db.getSqliteDatabase());
@@ -81,11 +81,23 @@ describe('dashboard access links over a real MCP client', () => {
     cleanups.push(async () => fastify.close());
 
     const sessionBinding = new McpSessionBindingStore({});
-    sessionBinding.setLaunchSession('mcp_test', {
-      runtimeSessionId: session.sessionId,
-      deckId: deck.id,
-      workspaceRoot: '/work/test',
-    });
+    if (opts?.assignment) {
+      // Human-approved assignment promoted from unassigned: headerless
+      // follow-ups whose transport-layer refresh failures are swallowed,
+      // so the binding still names the lease after it dies.
+      sessionBinding.promoteUnassignedToAssignment('mcp_test', {
+        runtimeSessionId: session.sessionId,
+        deckId: deck.id,
+        workspaceRoot: '/work/test',
+      });
+    } else {
+      sessionBinding.setLaunchSession('mcp_test', {
+        runtimeSessionId: session.sessionId,
+        deckId: deck.id,
+        workspaceRoot: '/work/test',
+      });
+    }
+    const nonceCalls: string[] = [];
 
     const mcpServer = new McpServer({ name: 'dashboard-access-test', version: '0.0.0' });
     const host: McpToolHost = {
@@ -107,6 +119,9 @@ describe('dashboard access links over a real MCP client', () => {
       getAgentHeaders: () => sessionBinding.getAgentHeaders('mcp_test'),
       getBoundDeckId: async () => deck.id,
       callBackendAPI: async (endpoint: string, init: RequestInit = {}) => {
+        if (endpoint === '/api/dashboard-auth/bootstrap/nonce') {
+          nonceCalls.push(endpoint);
+        }
         const response = await fastify.inject({
           method: (init.method ?? 'GET') as 'GET' | 'POST',
           url: endpoint,
@@ -134,6 +149,19 @@ describe('dashboard access links over a real MCP client', () => {
       }),
       toolError: (error: unknown) => formatMcpToolError(error),
     };
+    if (opts?.liveRefresh) {
+      // Production-shaped refresh: the real backend lease lookup, so a
+      // revoked or expired session fails here exactly as in the MCP server.
+      host.refreshRuntimeSession = async () => {
+        const refreshed = (await host.callBackendAPI(
+          '/api/trusted-session/runtime-session',
+        )) as { mode?: unknown; deckId?: unknown };
+        return {
+          mode: (refreshed?.mode ?? 'normal') as 'normal' | 'agent-admin',
+          deckId: String(refreshed?.deckId ?? deck.id),
+        };
+      };
+    }
     registerMcpTools(host);
 
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -143,7 +171,7 @@ describe('dashboard access links over a real MCP client', () => {
     cleanups.push(async () => client.close());
     cleanups.push(async () => mcpServer.close());
 
-    return { client, db, deck, fastify, session, store };
+    return { client, db, deck, fastify, session, store, nonceCalls };
   }
 
   function toolData(result: unknown): Record<string, unknown> {
@@ -165,12 +193,13 @@ describe('dashboard access links over a real MCP client', () => {
 
   it('an eligible tools/call returns a complete URL with no secret or cookie', async () => {
     process.env.AGENT_DECK_PUBLIC_URL = 'https://deck.example.test/app/';
-    const { client } = await buildClientHarness();
+    const { client, nonceCalls } = await buildClientHarness();
     const result = await client.callTool({ name: CREATE_DASHBOARD_ACCESS_URL_TOOL, arguments: {} });
 
     expect(result.isError).toBeFalsy();
     const data = toolData(result);
-    expect(data.url).toMatch(/^https:\/\/deck\.example\.test\/\?bootstrap=[A-Za-z0-9_-]+$/);
+    expect(data.url).toMatch(/^https:\/\/deck\.example\.test\/app\/\?bootstrap=[A-Za-z0-9_-]+$/);
+    expect(nonceCalls).toHaveLength(1);
     expect(data).toMatchObject({ oneTime: true, expiresInMs: 120000 });
     expect(String(data.instructions ?? '')).toMatch(/promptly/i);
     expect(String(data.instructions ?? '')).toMatch(/2 minutes/);
@@ -217,6 +246,35 @@ describe('dashboard access links over a real MCP client', () => {
     });
     expect(expired.statusCode).toBe(410);
   });
+
+  it.each(['revoked', 'expired'] as const)(
+    'denies a %s assignment-bound session without issuing a nonce',
+    async (stale) => {
+      const { client, db, session, store, nonceCalls } = await buildClientHarness({
+        assignment: true,
+        liveRefresh: true,
+      });
+      if (stale === 'revoked') {
+        store.revokeRuntimeSession(session.sessionId);
+      } else {
+        db.getSqliteDatabase()
+          .prepare('UPDATE runtime_sessions SET expires_at = ? WHERE id = ?')
+          .run(new Date(Date.now() - 1000).toISOString(), session.sessionId);
+      }
+      // The binding still names the dead lease (transport follow-ups
+      // swallow the refresh failure); only the tool's live refresh denies.
+      const result = await client.callTool({
+        name: CREATE_DASHBOARD_ACCESS_URL_TOOL,
+        arguments: {},
+      });
+      expect(result.isError).toBe(true);
+      const text = JSON.stringify(result.content);
+      expect(text).toMatch(/live session/);
+      expect(text).toMatch(/expired or was revoked/);
+      expect(nonceCalls).toHaveLength(0);
+      expect(text).not.toContain(TEST_ADMIN_SECRET);
+    },
+  );
 
   it('keeps the trusted-writer nonce endpoint protected', async () => {
     const { fastify } = await buildClientHarness();

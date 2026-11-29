@@ -65,15 +65,21 @@ describe('dashboard access opt-in and hosted detection', () => {
 });
 
 describe('normalizeDashboardAccessOrigin', () => {
-  it('returns the origin only: paths, queries, and fragments never reach the link', () => {
+  it('preserves a proxy mount prefix and drops query, fragment, and trailing slash', () => {
     expect(normalizeDashboardAccessOrigin('https://deck.example.test/app/')).toBe(
-      'https://deck.example.test',
+      'https://deck.example.test/app',
     );
     expect(normalizeDashboardAccessOrigin('https://deck.example.test/app?x=1#y')).toBe(
-      'https://deck.example.test',
+      'https://deck.example.test/app',
     );
     expect(normalizeDashboardAccessOrigin('http://127.0.0.1:1111/prefix/')).toBe(
-      'http://127.0.0.1:1111',
+      'http://127.0.0.1:1111/prefix',
+    );
+    expect(normalizeDashboardAccessOrigin('https://deck.example.test/')).toBe(
+      'https://deck.example.test',
+    );
+    expect(normalizeDashboardAccessOrigin('https://deck.example.test')).toBe(
+      'https://deck.example.test',
     );
   });
 
@@ -96,21 +102,21 @@ describe('bracketDashboardAccessHost', () => {
 });
 
 describe('dashboard access origin resolution', () => {
-  it('prefers a valid AGENT_DECK_PUBLIC_URL, dropping any path prefix', () => {
-    // The dashboard SPA serves only at `/`: a preserved prefix would land
-    // on NotFound and burn the nonce, so resolution keeps the origin only.
+  it('prefers a valid AGENT_DECK_PUBLIC_URL, preserving a proxy mount prefix', () => {
+    // Dropping the prefix would mint an unrouted link (or one belonging to
+    // another app); the mount-aware dashboard serves the prefixed path.
     expect(
       resolveDashboardAccessBaseUrl({
         AGENT_DECK_PUBLIC_URL: 'https://deck.example.test/app/',
         AGENT_DECK_DASHBOARD_URL: 'https://dashboard.example.test/other',
       }),
-    ).toBe('https://deck.example.test');
+    ).toBe('https://deck.example.test/app');
   });
 
-  it('strips path, query, and fragment from the public URL', () => {
+  it('strips query and fragment but keeps the public URL mount prefix', () => {
     expect(
       resolveDashboardAccessBaseUrl({ AGENT_DECK_PUBLIC_URL: 'https://deck.example.test/app?x=1#y' }),
-    ).toBe('https://deck.example.test');
+    ).toBe('https://deck.example.test/app');
   });
 
   it('skips an invalid public URL and falls through to the configured dashboard URL', () => {
@@ -120,14 +126,14 @@ describe('dashboard access origin resolution', () => {
           AGENT_DECK_PUBLIC_URL: publicUrl,
           AGENT_DECK_DASHBOARD_URL: 'https://dashboard.example.test/dash/',
         }),
-      ).toBe('https://dashboard.example.test');
+      ).toBe('https://dashboard.example.test/dash');
     }
   });
 
-  it('uses the configured dashboard URL origin when no public URL is set', () => {
+  it('uses the configured dashboard URL base when no public URL is set', () => {
     expect(
       resolveDashboardAccessBaseUrl({ AGENT_DECK_DASHBOARD_URL: 'http://127.0.0.1:1111/prefix/' }),
-    ).toBe('http://127.0.0.1:1111');
+    ).toBe('http://127.0.0.1:1111/prefix');
   });
 
   it('fails closed when the configured dashboard URL is set but unusable', () => {
@@ -189,20 +195,20 @@ describe('dashboard access origin resolution', () => {
 });
 
 describe('buildDashboardAccessUrl', () => {
-  it('targets the origin root: any base path is dropped so the link opens the dashboard', () => {
+  it('mints at the dashboard root under a preserved mount prefix', () => {
     expect(buildDashboardAccessUrl('https://deck.example.test/app', TEST_NONCE)).toBe(
-      `https://deck.example.test/?bootstrap=${TEST_NONCE}`,
+      `https://deck.example.test/app/?bootstrap=${TEST_NONCE}`,
     );
     expect(buildDashboardAccessUrl('https://deck.example.test/app/', TEST_NONCE)).toBe(
-      `https://deck.example.test/?bootstrap=${TEST_NONCE}`,
+      `https://deck.example.test/app/?bootstrap=${TEST_NONCE}`,
     );
     expect(buildDashboardAccessUrl('https://deck.example.test', TEST_NONCE)).toBe(
       `https://deck.example.test/?bootstrap=${TEST_NONCE}`,
     );
-    // The minted path is always `/`: the dashboard router serves no prefixed
-    // variant (see apps/agent-deck/src/App.test.tsx).
+    // The mount-aware dashboard router serves the prefixed path (see
+    // apps/agent-deck/src/App.test.tsx).
     const minted = new URL(buildDashboardAccessUrl('https://deck.example.test/app', TEST_NONCE)!);
-    expect(minted.pathname).toBe('/');
+    expect(minted.pathname).toBe('/app/');
   });
 
   it('encodes nonce characters and rejects unusable inputs', () => {
@@ -293,13 +299,24 @@ describe('create_dashboard_access_url tool wiring', () => {
     omitSessionPredicates?: boolean;
     minted?: unknown;
     mintError?: unknown;
-  }): { host: McpToolHost; tools: Map<string, CapturedTool>; spies: { callBackendAPI: ReturnType<typeof vi.fn> } } {
+    refreshError?: unknown;
+  }): {
+    host: McpToolHost;
+    tools: Map<string, CapturedTool>;
+    spies: { callBackendAPI: ReturnType<typeof vi.fn>; refreshRuntimeSession: ReturnType<typeof vi.fn> };
+  } {
     const tools = new Map<string, CapturedTool>();
     const callBackendAPI = vi.fn(async () => {
       if (overrides?.mintError !== undefined) {
         throw overrides.mintError;
       }
       return overrides?.minted ?? { nonce: TEST_NONCE, expiresInMs: DASHBOARD_NONCE_TTL_MS };
+    });
+    const refreshRuntimeSession = vi.fn(async () => {
+      if (overrides?.refreshError !== undefined) {
+        throw overrides.refreshError;
+      }
+      return { mode: 'normal' as const, deckId: 'deck_a' };
     });
     const sessionBinding: Record<string, unknown> = {
       getBinding: () => ({
@@ -326,7 +343,7 @@ describe('create_dashboard_access_url tool wiring', () => {
       profile: 'standard' as const,
       getSessionId: () => 'mcp_test',
       getMode: () => 'normal' as const,
-      refreshRuntimeSession: async () => ({ mode: 'normal' as const, deckId: 'deck_a' }),
+      refreshRuntimeSession,
       getAgentHeaders: () => ({}),
       getBoundDeckId: async () => 'deck_a',
       callBackendAPI,
@@ -342,7 +359,7 @@ describe('create_dashboard_access_url tool wiring', () => {
       }),
       toolError: (error: unknown) => formatMcpToolError(error),
     } as unknown as McpToolHost;
-    return { host, tools, spies: { callBackendAPI } };
+    return { host, tools, spies: { callBackendAPI, refreshRuntimeSession } };
   }
 
   function optIn() {
@@ -382,16 +399,23 @@ describe('create_dashboard_access_url tool wiring', () => {
     const result = await tools.get(CREATE_DASHBOARD_ACCESS_URL_TOOL)!.handler({});
     expect(result.isError).toBeFalsy();
     const data = readResult(result);
-    expect(data.url).toBe(`https://deck.example.test/?bootstrap=${TEST_NONCE}`);
+    expect(data.url).toBe(`https://deck.example.test/app/?bootstrap=${TEST_NONCE}`);
     expect(data.oneTime).toBe(true);
     expect(data.expiresInMs).toBe(120000);
     expect(typeof data.instructions).toBe('string');
     expect(String(data.instructions)).toMatch(/promptly/i);
     expect(String(data.instructions)).toMatch(/2 minutes/);
 
+    // The lease is re-validated live before the mint: the refresh lands
+    // before the nonce issuance.
+    expect(spies.refreshRuntimeSession).toHaveBeenCalledTimes(1);
+    expect(spies.callBackendAPI).toHaveBeenCalledTimes(1);
+    expect(
+      spies.refreshRuntimeSession.mock.invocationCallOrder[0],
+    ).toBeLessThan(spies.callBackendAPI.mock.invocationCallOrder[0]);
+
     // The admin secret authenticates server-side; the response carries no
     // secret or dashboard cookie.
-    expect(spies.callBackendAPI).toHaveBeenCalledTimes(1);
     const [endpoint, init] = spies.callBackendAPI.mock.calls[0] as [string, RequestInit];
     expect(endpoint).toBe('/api/dashboard-auth/bootstrap/nonce');
     expect((init as { method?: string }).method).toBe('POST');
@@ -454,6 +478,7 @@ describe('create_dashboard_access_url tool wiring', () => {
     expect(result.isError).toBe(true);
     expect(String(result.content[0]?.text ?? '')).toMatch(pattern as RegExp);
     expect(spies.callBackendAPI).not.toHaveBeenCalled();
+    expect(spies.refreshRuntimeSession).not.toHaveBeenCalled();
   });
 
   it('fails closed when the host cannot prove the session predicates', async () => {
@@ -464,6 +489,33 @@ describe('create_dashboard_access_url tool wiring', () => {
     const result = await tools.get(CREATE_DASHBOARD_ACCESS_URL_TOOL)!.handler({});
     expect(result.isError).toBe(true);
     expect(spies.callBackendAPI).not.toHaveBeenCalled();
+  });
+
+  it('denies an expired or revoked lease without minting, despite a bound snapshot', async () => {
+    // The binding snapshot still names the runtime session (assignment
+    // follow-ups swallow refresh failures at the transport layer), so the
+    // tool's own live refresh is the denial point.
+    optIn();
+    for (const refreshError of [
+      new Error('SESSION_REVOKED: Session was revoked'),
+      new Error('SESSION_INVALID: Runtime session absent or expired'),
+      new Error('GRANT_REQUIRED'),
+    ]) {
+      const { host, tools, spies } = buildStubHost({ refreshError });
+      registerMcpTools(host);
+
+      const result = await tools.get(CREATE_DASHBOARD_ACCESS_URL_TOOL)!.handler({});
+      expect(result.isError).toBe(true);
+      const text = String(result.content[0]?.text ?? '');
+      expect(text).toMatch(/live session/);
+      expect(text).toMatch(/expired or was revoked/);
+      expect(spies.refreshRuntimeSession).toHaveBeenCalledTimes(1);
+      expect(spies.callBackendAPI).not.toHaveBeenCalled();
+      // The stale-lease error carries no credential material.
+      expect(text).not.toContain(TEST_ADMIN_SECRET);
+      expect(text).not.toContain(TEST_NONCE);
+      expect(text).not.toContain('bootstrap=');
+    }
   });
 
   it('denies an agent-admin grant session: elevation is not owner proof', async () => {

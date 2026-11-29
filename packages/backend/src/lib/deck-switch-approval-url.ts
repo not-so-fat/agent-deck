@@ -14,10 +14,9 @@ const WILDCARD_HOSTS = new Set(['0.0.0.0', '[::]', '::']);
 /**
  * Normalize a configured origin to `origin + mount-prefix path` (no query,
  * fragment, or trailing slash). Returns null unless the value is a valid
- * http(s) URL. Approval links only — dashboard-access links intentionally do
- * not share this: the dashboard SPA serves its routes from `/` only, so
- * `normalizeDashboardAccessOrigin` keeps the origin alone instead of a
- * prefix that would land on NotFound.
+ * http(s) URL. Approval links use this directly; dashboard-access links
+ * share the same mount-preserving semantics through
+ * `normalizeDashboardAccessOrigin`.
  */
 export function normalizeOrigin(raw: string): string | null {
   let url: URL;
