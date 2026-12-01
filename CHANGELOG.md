@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.0 — 2026-11-30
+
+standing deck-admin for leader launch sessions via the x-agent-deck-standing-admin header
+
+- NOT-703: Agent Deck: standing deck-admin for loopback launch sessions that present the admin secret (x-agent-deck-standing-admin) (#281)
+
 ## 2.7.0 — 2026-11-28
 
 Owner-approved run_with_credentials MCP tool, daemon-secret stripping from worker env, and one-time dashboard access URL
