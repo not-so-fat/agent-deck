@@ -13,6 +13,7 @@ import { AuditStore } from '../audit/store';
 import { PatchManager } from '../playbooks/patch-manager';
 import { PlaybookManager } from '../playbooks/playbook-manager';
 import { registerDeckRoutes } from '../routes/decks';
+import { registerCredentialRoutes } from '../routes/credentials';
 import { registerAgentGrantRoutes } from '../routes/agent-grants';
 import { registerPlaybookPatchRoutes } from '../routes/playbook-patches';
 import { registerPlaybookRoutes } from '../routes/playbooks';
@@ -43,6 +44,12 @@ describe('trusted session auth matrix (§8)', () => {
       url: 'http://127.0.0.1:9/mcp',
     });
     await db.addServiceToDeck({ deckId: boundDeck.id, serviceId: serviceOnBound.id, position: 0 });
+    // In the collection but on no deck: visible to agent-admin, hidden from normal agents.
+    const serviceOffDeck = await db.createService({
+      name: 'off-deck-svc',
+      type: 'mcp',
+      url: 'http://127.0.0.1:9/off-deck',
+    });
     const playbook = await db.createPlaybook({
       id: 'pb_auth_matrix_test',
       title: 'test-pb',
@@ -67,8 +74,9 @@ describe('trusted session auth matrix (§8)', () => {
     fastify.decorate('serviceManager', {
       discoverServiceTools: async () => [],
       callServiceTool: async () => ({ success: true, result: {} }),
-      getAllServices: async () => [serviceOnBound],
-      getService: async (id: string) => (id === serviceOnBound.id ? serviceOnBound : null),
+      getAllServices: async () => [serviceOnBound, serviceOffDeck],
+      getService: async (id: string) =>
+        id === serviceOnBound.id ? serviceOnBound : id === serviceOffDeck.id ? serviceOffDeck : null,
       updateToolSettings: async (id: string) =>
         id === serviceOnBound.id ? serviceOnBound : null,
     } as unknown as ServiceManager);
@@ -76,6 +84,7 @@ describe('trusted session auth matrix (§8)', () => {
     fastify.decorate('storeWriter', { writeDeck: async () => {} });
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
+      list: async () => [{ id: 'cred_matrix', label: 'matrix key', envName: 'MATRIX_KEY' }],
     });
     fastify.decorate('playbookManager', playbookManager);
     fastify.decorate('patchManager', patchManager);
@@ -84,6 +93,7 @@ describe('trusted session auth matrix (§8)', () => {
 
     registerHttpPolicyHook(fastify);
     await fastify.register(registerServiceRoutes, { prefix: '/api/services' });
+    await fastify.register(registerCredentialRoutes, { prefix: '/api/credentials' });
     await fastify.register(registerPlaybookRoutes, { prefix: '/api/playbooks' });
     await fastify.register(registerPlaybookPatchRoutes, { prefix: '/api/playbook-patches' });
     await fastify.register(registerDeckRoutes, { prefix: '/api/decks', storeWriter: { writeDeck: async () => {} } });
@@ -93,7 +103,7 @@ describe('trusted session auth matrix (§8)', () => {
     await fastify.ready();
     servers.push(fastify);
 
-    return { fastify, db, session, boundDeck, otherDeck, store, audit, serviceOnBound, playbook };
+    return { fastify, db, session, boundDeck, otherDeck, store, audit, serviceOnBound, serviceOffDeck, playbook };
   }
 
   it('exchanges a one-shot nonce for a persistent dashboard cookie', async () => {
@@ -368,6 +378,73 @@ describe('trusted session auth matrix (§8)', () => {
 
     expect(response.statusCode).toBe(403);
     expect(response.json()).toMatchObject({ error_code: 'DASHBOARD_REQUIRED' });
+  });
+
+  it('NOT-703: normal agent denied GET /api/playbooks/collection with ADMIN_REQUIRED', async () => {
+    const { fastify, session } = await buildApp();
+    const response = await fastify.inject({
+      method: 'GET',
+      url: '/api/playbooks/collection',
+      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+  });
+
+  it('NOT-703: agent-admin can GET /api/playbooks/collection', async () => {
+    const { fastify, session, store, playbook } = await buildApp();
+    store.elevateSessionToAdmin(session.sessionId);
+
+    const response = await fastify.inject({
+      method: 'GET',
+      url: '/api/playbooks/collection',
+      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+    });
+    expect(response.statusCode).toBe(200);
+    const data = response.json().data as Array<{ id: string }>;
+    expect(data.some((entry) => entry.id === playbook.id)).toBe(true);
+  });
+
+  it('NOT-703: normal agent denied GET /api/credentials/collection with ADMIN_REQUIRED', async () => {
+    const { fastify, session } = await buildApp();
+    const response = await fastify.inject({
+      method: 'GET',
+      url: '/api/credentials/collection',
+      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+  });
+
+  it('NOT-703: agent-admin can GET /api/credentials/collection', async () => {
+    const { fastify, session, store } = await buildApp();
+    store.elevateSessionToAdmin(session.sessionId);
+
+    const response = await fastify.inject({
+      method: 'GET',
+      url: '/api/credentials/collection',
+      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data).toMatchObject([{ id: 'cred_matrix' }]);
+  });
+
+  it('NOT-703: normal agent lists bound-deck services only; agent-admin lists the full collection', async () => {
+    const { fastify, session, store, serviceOnBound, serviceOffDeck } = await buildApp();
+    const headers = { [AGENT_DECK_SESSION_HEADER]: session.sessionId };
+
+    const normal = await fastify.inject({ method: 'GET', url: '/api/services', headers });
+    expect(normal.statusCode).toBe(200);
+    const normalIds = (normal.json().data as Array<{ id: string }>).map((entry) => entry.id);
+    expect(normalIds).toContain(serviceOnBound.id);
+    expect(normalIds).not.toContain(serviceOffDeck.id);
+
+    store.elevateSessionToAdmin(session.sessionId);
+    const elevated = await fastify.inject({ method: 'GET', url: '/api/services', headers });
+    expect(elevated.statusCode).toBe(200);
+    const elevatedIds = (elevated.json().data as Array<{ id: string }>).map((entry) => entry.id);
+    expect(elevatedIds).toContain(serviceOnBound.id);
+    expect(elevatedIds).toContain(serviceOffDeck.id);
   });
 
   it('launch session can read own-deck services', async () => {

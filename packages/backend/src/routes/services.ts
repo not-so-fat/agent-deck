@@ -27,7 +27,7 @@ import {
   RoutePolicyError,
   sendRoutePolicyError,
 } from '../lib/route-policy';
-import { resolveAgentDeckId } from '../lib/agent-deck-context';
+import { resolveAgentDeckId, resolveAgentMode } from '../lib/agent-deck-context';
 import { playbookEventSource } from './playbook-patches';
 
 let lastBackgroundHealthProbeAt = 0;
@@ -97,6 +97,16 @@ export async function registerServiceRoutes(fastify: FastifyInstance) {
       const dashboard = isDashboardClient(request);
 
       if (!dashboard) {
+        // NOT-703: agent-admin sessions (dashboard-approved or standing)
+        // read the full service collection, sanitized; normal agents stay
+        // scoped to the bound deck.
+        if ((await resolveAgentMode(request)) === 'agent-admin') {
+          const services = await fastify.serviceManager.getAllServices();
+          return reply.send({
+            success: true,
+            data: services.map(sanitizeServiceForAgent),
+          } satisfies ApiResponse<Service[]>);
+        }
         const deckId = await resolveAgentDeckId(request, fastify.db);
         const deck = await fastify.db.getDeck(deckId);
         const services = deck?.services ?? [];

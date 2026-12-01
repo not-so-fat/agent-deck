@@ -152,6 +152,18 @@ IDE `agent-deck mcp-launch` reads the folder assignment and connects with `x-age
 
 Deck scoping, `propose_playbook_patch`, and elevation work unchanged. `bind_workspace` with the same deck succeeds; a different deck follows the C4 switch rule (`DECK_FIXED` / `ADMIN_REQUIRED` / rewrite assignment when elevated).
 
+### C10. Standing deck-admin for loopback launch sessions (NOT-703)
+
+A loopback launch MCP session that proves it holds the box's Agent Deck admin secret gets standing deck-admin (`agent-admin`) for its whole lifetime. The leader's MCP entry sends the secret in the `x-agent-deck-standing-admin` header; the MCP server forwards it to connect-deck as `standingAdminSecret`, and the backend verifies it against the admin secret (env `AGENT_DECK_ADMIN_SECRET` or `$AGENT_DECK_HOME/admin-secret`, the same secret that authenticates the trusted writer). No `request_admin_elevation` and no dashboard approval are needed.
+
+Eligibility: launch sessions only — the header is forwarded only when the request carries **no** run-token header and is **not** a grant principal, and connect-deck ignores the field on grant sessions. Delegated workers and remote grant sessions keep today's behaviour. A wrong, empty, or missing secret is not an error: the session simply stays `normal`. The value is never logged and never echoed in any response or error.
+
+The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). `exit_admin_mode` drops standing admin voluntarily — it clears the flag and the mode, so the rest of that session runs as `normal`.
+
+Deck switching is unchanged: `switch_deck` from a standing-admin session still returns the pending-approval response, and the elevated assignment-update path (`bind-workspace` with `updateAssignment:true`) refuses standing sessions with the existing `DECK_FIXED` error (audit `deck.selection_denied`, reason `standing_admin`). Standing admin never bypasses switch approval.
+
+Standing admin grants `agent-admin`, not dashboard: collection reads are agent-admin-readable, so unfiltered `list_collection` (all three segments) and full `get_decks` succeed for standing sessions exactly as for dashboard-approved elevations. Dashboard-only mutation tools (`update_playbook`, `register_playbook`, `register_service`, …) still answer `DASHBOARD_REQUIRED`, and the credential/playbook vaults and collection mutations stay dashboard-only.
+
 ## 3. User flows
 
 ### A. Restart and automatic binding
@@ -202,9 +214,9 @@ Required behavior:
 - create/switch/manage-deck actions require admin;
 - manage-deck actions target only the currently bound deck and surface shared-workspace impact without a second approval;
 - collection listing and mutation are denied to normal agents; admin receives only safe metadata;
-- service listing and invocation remain limited to the bound deck in both modes;
+- service listing returns the bound deck's services to normal agents and the full sanitized collection to admin sessions; service invocation remains limited to the bound deck in both modes;
 - playbook proposal calls remain available under C6; and
-- direct collection, playbook, OAuth, tool-setting, and secret operations remain dashboard-only.
+- direct collection/playbook mutations and OAuth, tool-setting, and secret operations remain dashboard-only.
 
 Stable machine-readable errors:
 

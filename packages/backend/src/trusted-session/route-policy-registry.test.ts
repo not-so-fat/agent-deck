@@ -50,4 +50,14 @@ describe('HTTP route policy registry', () => {
     expect(resolveRoutePolicy('GET', '/api/evaluation-scenarios/es_123')).toBe('requireDashboard');
     expect(resolveRoutePolicy('PUT', '/api/evaluation-scenarios/es_123')).toBe('requireDashboard');
   });
+
+  it('resolves collection reads to requireDeckAdmin (NOT-703)', () => {
+    expect(resolveRoutePolicy('GET', '/api/credentials/collection')).toBe('requireDeckAdmin');
+    expect(resolveRoutePolicy('GET', '/api/playbooks/collection')).toBe('requireDeckAdmin');
+    // Vaults and mutations stay dashboard-only.
+    expect(resolveRoutePolicy('GET', '/api/credentials/vault')).toBe('requireDashboard');
+    expect(resolveRoutePolicy('GET', '/api/playbooks/vault')).toBe('requireDashboard');
+    expect(resolveRoutePolicy('POST', '/api/credentials')).toBe('requireDashboard');
+    expect(resolveRoutePolicy('DELETE', '/api/playbooks/pb_123')).toBe('requireDashboard');
+  });
 });

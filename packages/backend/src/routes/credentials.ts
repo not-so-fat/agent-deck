@@ -15,6 +15,11 @@ import {
   isDashboardClient,
   requireDashboardClient,
 } from '../lib/client-scope';
+import {
+  requireAgentAdmin,
+  RoutePolicyError,
+  sendRoutePolicyError,
+} from '../lib/route-policy';
 import { AgentDeckContextError, resolveAgentDeckId } from '../lib/agent-deck-context';
 import {
   boundDeckScopeResponse,
@@ -55,10 +60,13 @@ function dashboardOnlyResponse(error: unknown): { status: number; body: ApiRespo
 }
 
 export async function registerCredentialRoutes(fastify: FastifyInstance) {
-  // Metadata for all registered credentials (no secret values) — agent-safe for linking to decks
+  // Metadata for all registered credentials (no secret values) — dashboard
+  // plus agent-admin sessions (NOT-703), agent-safe for linking to decks.
   fastify.get('/collection', async (request, reply) => {
     try {
-      requireDashboardClient(request);
+      if (!isDashboardClient(request)) {
+        requireAgentAdmin(request);
+      }
       const credentials = await fastify.credentialManager.list();
       const response: ApiResponse<Credential[]> = {
         success: true,
@@ -66,6 +74,9 @@ export async function registerCredentialRoutes(fastify: FastifyInstance) {
       };
       return reply.send(response);
     } catch (error) {
+      if (error instanceof RoutePolicyError) {
+        return sendRoutePolicyError(reply, error);
+      }
       const response: ApiResponse = {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',

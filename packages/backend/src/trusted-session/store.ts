@@ -460,7 +460,8 @@ export class TrustedSessionStore {
         last_seen_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
         admin_expires_at TEXT,
-        revoked_at TEXT
+        revoked_at TEXT,
+        standing_admin INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE TABLE IF NOT EXISTS admin_challenges (
@@ -556,6 +557,7 @@ export class TrustedSessionStore {
       );
     `);
     this.ensureGrantColumn();
+    this.ensureStandingAdminColumn();
     this.ensureExecutionWorkspaceColumn();
     this.ensureDashboardAbsoluteExpiryColumn();
     this.ensureCredentialRunOutcomeColumns();
@@ -667,6 +669,21 @@ export class TrustedSessionStore {
     if (!names.has('finished_at')) {
       this.db.exec(`ALTER TABLE credential_run_requests ADD COLUMN finished_at TEXT`);
     }
+  }
+
+  /**
+   * NOT-703: standing deck-admin flag on runtime sessions. Added after
+   * table creation so pre-existing databases migrate with a plain ALTER;
+   * existing rows default to 0 (no standing admin).
+   */
+  private ensureStandingAdminColumn(): void {
+    const cols = this.db.pragma('table_info(runtime_sessions)') as Array<{
+      name: string;
+    }>;
+    if (cols.some((col) => col.name === 'standing_admin')) {
+      return;
+    }
+    this.db.exec(`ALTER TABLE runtime_sessions ADD COLUMN standing_admin INTEGER NOT NULL DEFAULT 0`);
   }
 
   /**
@@ -1086,6 +1103,18 @@ export class TrustedSessionStore {
     );
   }
 
+  /**
+   * NOT-703: whether the session holds standing deck-admin (granted at
+   * launch to a presenter of the box's admin secret). Standing sessions
+   * never lapse out of `agent-admin` and never bypass deck-switch approval.
+   */
+  isSessionStandingAdmin(sessionId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT standing_admin FROM runtime_sessions WHERE id = ?`)
+      .get(sessionId) as { standing_admin: number | null } | undefined;
+    return Number(row?.standing_admin ?? 0) === 1;
+  }
+
   /** NOT-539: the launch-bound execution workspace captured at creation, if any. */
   getRuntimeSessionExecutionWorkspace(sessionId: string): string | null {
     const row = this.db
@@ -1108,7 +1137,10 @@ export class TrustedSessionStore {
     let mode = row.mode;
     let adminExpiresAt = row.admin_expires_at;
 
-    if (mode === 'agent-admin' && adminExpiresAt && Date.parse(adminExpiresAt) <= Date.now()) {
+    // NOT-703: standing admin never lapses — the lease timestamp is
+    // irrelevant for these rows and is renewed below like any live admin.
+    const standing = this.isSessionStandingAdmin(sessionId);
+    if (!standing && mode === 'agent-admin' && adminExpiresAt && Date.parse(adminExpiresAt) <= Date.now()) {
       mode = 'normal';
       adminExpiresAt = null;
     }
@@ -1139,6 +1171,32 @@ export class TrustedSessionStore {
       .prepare(
         `UPDATE runtime_sessions
          SET mode = 'agent-admin', admin_expires_at = ?, last_seen_at = ?, expires_at = ?
+         WHERE id = ?`,
+      )
+      .run(addMs(now, ADMIN_MODE_LEASE_MS), now, addMs(now, RUNTIME_SESSION_LEASE_MS), sessionId);
+
+    return this.toRuntimeSession(this.getRuntimeSessionRow(sessionId)!);
+  }
+
+  /**
+   * NOT-703: grant standing deck-admin to a live launch session. Like
+   * {@link elevateSessionToAdmin} plus the `standing_admin` flag, so the
+   * mode survives lease expiry for the rest of the session lifetime (until
+   * {@link downgradeSessionToNormal}). Returns null when the row is gone,
+   * revoked, or expired.
+   */
+  markSessionStandingAdmin(sessionId: string): RuntimeSession | null {
+    const row = this.getRuntimeSessionRow(sessionId);
+    if (!row || row.revoked_at || Date.parse(row.expires_at) <= Date.now()) {
+      return null;
+    }
+
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE runtime_sessions
+         SET standing_admin = 1, mode = 'agent-admin',
+             admin_expires_at = ?, last_seen_at = ?, expires_at = ?
          WHERE id = ?`,
       )
       .run(addMs(now, ADMIN_MODE_LEASE_MS), now, addMs(now, RUNTIME_SESSION_LEASE_MS), sessionId);
@@ -1178,7 +1236,8 @@ export class TrustedSessionStore {
     this.db
       .prepare(
         `UPDATE runtime_sessions
-         SET mode = 'normal', admin_expires_at = NULL, last_seen_at = ?, expires_at = ?
+         SET mode = 'normal', admin_expires_at = NULL, standing_admin = 0,
+             last_seen_at = ?, expires_at = ?
          WHERE id = ?`,
       )
       .run(now, addMs(now, RUNTIME_SESSION_LEASE_MS), sessionId);
@@ -2368,7 +2427,8 @@ export class TrustedSessionStore {
     const downgrade = this.db.prepare(
       `UPDATE runtime_sessions
        SET mode = 'normal', admin_expires_at = NULL
-       WHERE mode = 'agent-admin' AND admin_expires_at IS NOT NULL AND admin_expires_at <= ?`,
+       WHERE mode = 'agent-admin' AND admin_expires_at IS NOT NULL AND admin_expires_at <= ?
+         AND COALESCE(standing_admin, 0) = 0`,
     );
     const expire = this.db.prepare(
       `UPDATE runtime_sessions SET revoked_at = ?

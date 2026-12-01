@@ -118,6 +118,12 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
 
   // Deck admin (agent-admin mode)
   { methods: ['POST'], pattern: /^\/api\/decks$/, policy: 'requireDeckAdmin' },
+  // NOT-703: collection reads are agent-admin-readable (PRD §4 "list safe
+  // metadata across decks/cards") — dashboard-approved or standing — so
+  // leaders can list the full collection. Credential rows carry no secret
+  // values. Mutations below stay dashboard-only.
+  { methods: ['GET'], pattern: /^\/api\/credentials\/collection$/, policy: 'requireDeckAdmin' },
+  { methods: ['GET'], pattern: /^\/api\/playbooks\/collection$/, policy: 'requireDeckAdmin' },
 
   // Dashboard-only
   // NOT-600: user default deck (headerless-session fallback).
@@ -133,13 +139,11 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['DELETE'], pattern: /^\/api\/services\/[^/]+$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/services\/[^/]+\/refresh-icon$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/services\/[^/]+\/health$/, policy: 'requireDashboard' },
-  { methods: ['GET'], pattern: /^\/api\/credentials\/collection$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/credentials\/vault$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/credentials$/, policy: 'requireDashboard' },
   { methods: ['PUT'], pattern: /^\/api\/credentials\/[^/]+$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/credentials\/[^/]+\/rotate$/, policy: 'requireDashboard' },
   { methods: ['DELETE'], pattern: /^\/api\/credentials\/[^/]+$/, policy: 'requireDashboard' },
-  { methods: ['GET'], pattern: /^\/api\/playbooks\/collection$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/playbooks\/vault$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/playbooks\/dependents\/check$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+\/events\/count$/, policy: 'requireDashboard' },

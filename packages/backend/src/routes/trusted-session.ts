@@ -245,6 +245,22 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
               "This connection's deck was set when it was launched and cannot be changed by the agent",
             );
           }
+          // NOT-703: standing deck-admin never bypasses switch approval —
+          // deck changes still go through human-approved switch_deck.
+          if (store.isSessionStandingAdmin(session.sessionId)) {
+            const row = store.getRuntimeSessionRow(session.sessionId);
+            fastify.auditStore?.append({
+              actor: (row?.grant_id ?? 'local-launch') as AuditActor,
+              event: 'deck.selection_denied',
+              targetId: auditDeckTarget(deckId),
+              outcome: 'denied',
+              reasonCode: 'standing_admin',
+            });
+            throw new TrustedAuthError(
+              'DECK_FIXED',
+              "This connection's deck was set when it was launched and cannot be changed by the agent",
+            );
+          }
           if (session.mode !== 'agent-admin') {
             const row = store.getRuntimeSessionRow(session.sessionId);
             fastify.auditStore?.append({
@@ -509,6 +525,13 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
        * (fresh id → origin) so the next restart recovers it too.
        */
       recoverFromMcpSessionId?: string;
+      /**
+       * NOT-703: the box's admin secret, forwarded by the MCP server only
+       * when the launch request carried `x-agent-deck-standing-admin` with
+       * no run token and no grant principal. Verified against the admin
+       * secret; never logged, never echoed in any response or error.
+       */
+      standingAdminSecret?: string;
     };
   }>(
     '/mcp/connect-deck',
@@ -614,6 +637,24 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
             ...(grantId ? { grantId } : {}),
             ...(executionWorkspace ? { executionWorkspace } : {}),
           });
+        }
+        // NOT-703: a launch session proving the box's admin secret gets
+        // standing deck-admin for its lifetime. Grant sessions never qualify
+        // (the field is ignored for them), and a wrong, empty, or missing
+        // secret is not an error — the session simply stays `normal`. The
+        // value is verified in constant time and never logged or echoed.
+        const standingCandidate =
+          !grantId && typeof request.body.standingAdminSecret === 'string'
+            ? request.body.standingAdminSecret
+            : '';
+        if (standingCandidate) {
+          const expected = await readAdminSecretFromEnvOrFile();
+          if (expected && verifyAdminSecret(standingCandidate, expected)) {
+            const standing = store.markSessionStandingAdmin(session.sessionId);
+            if (standing) {
+              session = standing;
+            }
+          }
         }
         if (recovering && lineageIsOwn) {
           store.recordSessionDeckOverrideAlias(mcpId!, recoverFrom!);
