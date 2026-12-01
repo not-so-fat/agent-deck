@@ -52,7 +52,7 @@ import {
   type RunProcessControl,
   type RunToolsProfile,
 } from './adapter';
-import { workerEnv } from './worker-env';
+import { runWorkerEnv } from './worker-env';
 import { WORKER_PROFILES } from './profiles';
 
 /** Tool-profile mapping: readonly is `-s read-only`, edit is `-s workspace-write`. */
@@ -372,11 +372,24 @@ export function defaultIsGitRepo(cwd: string): boolean {
 }
 
 export type CodexProbeResult = { code: number; stdout: string; stderr: string };
-export type CodexProbe = (bin: string, argv: string[]) => CodexProbeResult;
+/** NOT-727: run-tied probes export `opts.scratchDir` as TMPDIR/TMP/TEMP. */
+export type CodexProbe = (
+  bin: string,
+  argv: string[],
+  opts?: { scratchDir?: string },
+) => CodexProbeResult;
 
-export function defaultCodexProbe(bin: string, argv: string[]): CodexProbeResult {
+export function defaultCodexProbe(
+  bin: string,
+  argv: string[],
+  opts?: { scratchDir?: string },
+): CodexProbeResult {
   try {
-    const probed = spawnSync(bin, argv, { encoding: 'utf8', timeout: 15000, env: workerEnv() });
+    const probed = spawnSync(bin, argv, {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: runWorkerEnv(opts?.scratchDir),
+    });
     return { code: probed.status ?? 1, stdout: probed.stdout ?? '', stderr: probed.stderr ?? '' };
   } catch {
     return { code: 127, stdout: '', stderr: '' };
@@ -1037,8 +1050,8 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): ClientAdapter {
   return {
     id: 'codex',
 
-    async preflight() {
-      const version = probe(bin, ['--version']);
+    async preflight(input?: { scratchDir?: string }) {
+      const version = probe(bin, ['--version'], input);
       if (version.code !== 0) {
         return {
           ok: false,
@@ -1046,7 +1059,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): ClientAdapter {
             `codex CLI not found (tried "${bin}"): install codex-cli 0.157+ and ensure 'codex' is on PATH (or set CODEX_BIN=/path/to/codex), then retry.`,
         };
       }
-      const login = probe(bin, ['login', 'status']);
+      const login = probe(bin, ['login', 'status'], input);
       // `login status` reports on stderr ("Logged in using ChatGPT" on 0.157.1),
       // so both streams count; the anchored match rejects "Not logged in".
       const loginText = `${login.stdout}\n${login.stderr}`;
@@ -1096,7 +1109,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): ClientAdapter {
       // rollout `turn_context` records) is verified against
       // CODEX_MIN_ENFORCEMENT_VERSION. Older or unparseable versions fail
       // closed: an ignored `-c` key would silently drop enforcement.
-      const version = probe(bin, ['--version']);
+      const version = probe(bin, ['--version'], { scratchDir: args.scratchDir });
       const parsed =
         version.code === 0 ? parseCodexVersion(`${version.stdout}\n${version.stderr}`) : null;
       if (!parsed || !codexVersionSupportsEnforcement(parsed)) {
@@ -1167,7 +1180,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): ClientAdapter {
         // carrier (Codex MCP servers never see inherited env).
         child = spawnFn(bin, argv, {
           cwd: args.cwd,
-          env: workerEnv(),
+          env: runWorkerEnv(args.scratchDir),
           ...(args.control ? { control: args.control } : {}),
         });
       } catch (error) {

@@ -87,7 +87,7 @@ import {
   type RunProcessControl,
   type RunToolsProfile,
 } from './adapter';
-import { workerEnv } from './worker-env';
+import { runWorkerEnv } from './worker-env';
 
 export const CURSOR_JSON_VERSION_NOTE = 'cursor-agent 2026.10.01';
 
@@ -204,10 +204,15 @@ export function cursorHelpTextSupportsEnforcement(helpText: string): boolean {
  * run fails closed with an upgrade remedy and nothing spawns.
  */
 export function cursorEnforcementFlagsSupported(
-  probe: (bin: string, argv: string[]) => { code: number; stdout: string; stderr: string },
+  probe: (
+    bin: string,
+    argv: string[],
+    opts?: { scratchDir?: string },
+  ) => { code: number; stdout: string; stderr: string },
   bin: string,
+  opts?: { scratchDir?: string },
 ): boolean {
-  const help = probe(bin, ['--help']);
+  const help = probe(bin, ['--help'], opts);
   if (help.code !== 0) {
     return false;
   }
@@ -224,7 +229,11 @@ export type CursorSandboxHostSupport = { supported: boolean; reason?: string };
  * spawn error means it cannot. `detail` carries the probe's first error line.
  */
 export type CursorSandboxProbeResult = { ok: boolean; detail?: string };
-export type CursorSandboxProbe = (bin: string) => CursorSandboxProbeResult;
+/** NOT-727: run-tied probes export `opts.scratchDir` as TMPDIR/TMP/TEMP. */
+export type CursorSandboxProbe = (
+  bin: string,
+  opts?: { scratchDir?: string },
+) => CursorSandboxProbeResult;
 
 export const CURSOR_SANDBOX_PROBE_ARGS: readonly string[] = ['sandbox', 'run', 'true'];
 const CURSOR_SANDBOX_PROBE_TIMEOUT_MS = 20_000;
@@ -238,13 +247,16 @@ export function firstCursorProbeErrorLine(output: string): string | undefined {
   return lines.find((line) => /error|unsupported|failed/i.test(line)) ?? lines[0];
 }
 
-export function defaultCursorSandboxProbe(bin: string): CursorSandboxProbeResult {
+export function defaultCursorSandboxProbe(
+  bin: string,
+  opts?: { scratchDir?: string },
+): CursorSandboxProbeResult {
   try {
     const probed = spawnSync(bin, [...CURSOR_SANDBOX_PROBE_ARGS], {
       encoding: 'utf8',
       timeout: CURSOR_SANDBOX_PROBE_TIMEOUT_MS,
-      cwd: os.tmpdir(),
-      env: workerEnv(),
+      cwd: opts?.scratchDir ?? os.tmpdir(),
+      env: runWorkerEnv(opts?.scratchDir),
     });
     if (probed.error) {
       return { ok: false, detail: probed.error.message };
@@ -273,8 +285,12 @@ export function defaultCursorSandboxProbe(bin: string): CursorSandboxProbeResult
 export function cursorSandboxHostSupport(input: {
   bin: string;
   sandboxProbe: CursorSandboxProbe;
+  scratchDir?: string;
 }): CursorSandboxHostSupport {
-  const result = input.sandboxProbe(input.bin);
+  const result = input.sandboxProbe(
+    input.bin,
+    input.scratchDir !== undefined ? { scratchDir: input.scratchDir } : undefined,
+  );
   if (result.ok) {
     return { supported: true };
   }
@@ -628,11 +644,24 @@ export function syncCursorWorkerHomeWrites(input: { workerHome: string; realHome
 }
 
 export type CursorProbeResult = { code: number; stdout: string; stderr: string };
-export type CursorProbe = (bin: string, argv: string[]) => CursorProbeResult;
+/** NOT-727: run-tied probes export `opts.scratchDir` as TMPDIR/TMP/TEMP. */
+export type CursorProbe = (
+  bin: string,
+  argv: string[],
+  opts?: { scratchDir?: string },
+) => CursorProbeResult;
 
-export function defaultCursorProbe(bin: string, argv: string[]): CursorProbeResult {
+export function defaultCursorProbe(
+  bin: string,
+  argv: string[],
+  opts?: { scratchDir?: string },
+): CursorProbeResult {
   try {
-    const probed = spawnSync(bin, argv, { encoding: 'utf8', timeout: 15000, env: workerEnv() });
+    const probed = spawnSync(bin, argv, {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: runWorkerEnv(opts?.scratchDir),
+    });
     return { code: probed.status ?? 1, stdout: probed.stdout ?? '', stderr: probed.stderr ?? '' };
   } catch {
     return { code: 127, stdout: '', stderr: '' };
@@ -1106,8 +1135,8 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
   return {
     id: 'cursor',
 
-    async preflight() {
-      const version = probe(bin, ['--version']);
+    async preflight(input?: { scratchDir?: string }) {
+      const version = probe(bin, ['--version'], input);
       if (version.code !== 0) {
         return {
           ok: false,
@@ -1115,7 +1144,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
             `cursor-agent CLI not found (tried "${bin}"): install cursor-agent 2026.10+ and ensure 'cursor-agent' is on PATH (or set CURSOR_BIN=/path/to/cursor-agent), then retry.`,
         };
       }
-      const status = probe(bin, ['status', '--format', 'json']);
+      const status = probe(bin, ['status', '--format', 'json'], input);
       if (status.code !== 0 || !isCursorStatusAuthenticated(status.stdout)) {
         return {
           ok: false,
@@ -1144,7 +1173,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
 
     profileEnforcement(args: AdapterStartArgs) {
       // 1. The installed build must list every enforcement flag.
-      if (!cursorEnforcementFlagsSupported(probe, bin)) {
+      if (!cursorEnforcementFlagsSupported(probe, bin, { scratchDir: args.scratchDir })) {
         return {
           ok: false,
           remedy:
@@ -1187,7 +1216,11 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
       // not enough — the target Linux host lists --sandbox yet cannot start
       // it. Edit passes --sandbox disabled and skips this check.
       if (args.tools === 'readonly') {
-        const host = cursorSandboxHostSupport({ bin, sandboxProbe });
+        const host = cursorSandboxHostSupport({
+          bin,
+          sandboxProbe,
+          ...(args.scratchDir !== undefined ? { scratchDir: args.scratchDir } : {}),
+        });
         if (!host.supported) {
           return {
             ok: false,
@@ -1270,7 +1303,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
         }
         throw wrapSpawnError(error);
       }
-      const childEnv: NodeJS.ProcessEnv = { ...workerEnv(), HOME: workerHome };
+      const childEnv: NodeJS.ProcessEnv = { ...runWorkerEnv(args.scratchDir), HOME: workerHome };
       if (process.platform === 'win32') {
         // Node's homedir() (which cursor-agent uses to locate `.cursor`)
         // reads USERPROFILE on Windows, HOME everywhere else.

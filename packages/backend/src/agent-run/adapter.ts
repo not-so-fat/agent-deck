@@ -148,6 +148,13 @@ export type AdapterStartArgs = {
    * stored.
    */
   runToken?: string;
+  /**
+   * NOT-727: the run's private scratch dir
+   * (`<daemonTmp>/agent-deck-run-<runId>`). Every adapter exports it to its
+   * worker child as `TMPDIR`/`TMP`/`TEMP`; the run service deletes it at the
+   * terminal state. Absent only on direct adapter use outside the service.
+   */
+  scratchDir?: string;
 };
 
 export type AdapterPreflight = { ok: true } | { ok: false; remedy: string };
@@ -187,10 +194,20 @@ export function formatRunPlaybookPin(pin: RunPlaybookPin): string {
   return `${pin.playbookId}=${pin.versionId}`;
 }
 
+/**
+ * NOT-727: run context for `preflight`. The run service allocates the run id
+ * and creates the scratch dir before preflight, so run-tied probes export
+ * `scratchDir` as the child's `TMPDIR`/`TMP`/`TEMP`. Daemon-level callers
+ * (capability discovery) pass nothing — those probes are not tied to a run.
+ */
+export type AdapterPreflightInput = {
+  scratchDir?: string;
+};
+
 export type ClientAdapter = {
   readonly id: RunClient;
   /** Binary/auth checks. Must make no model call and spawn no session. */
-  preflight(): Promise<AdapterPreflight>;
+  preflight(input?: AdapterPreflightInput): Promise<AdapterPreflight>;
   /** Pure per-start plan (sandbox mapping, trust decision, fail-closed gates). */
   planStart(args: AdapterStartArgs): AdapterStartPlan;
   /**
