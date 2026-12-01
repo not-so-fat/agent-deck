@@ -19,6 +19,11 @@ import {
   isDashboardClient,
   requireDashboardClient,
 } from '../lib/client-scope';
+import {
+  requireAgentAdmin,
+  RoutePolicyError,
+  sendRoutePolicyError,
+} from '../lib/route-policy';
 import { AgentDeckContextError, resolveAgentDeckId } from '../lib/agent-deck-context';
 import {
   boundDeckScopeResponse,
@@ -93,12 +98,20 @@ async function sendPlaybookWithOpenPatches(
 }
 
 export async function registerPlaybookRoutes(fastify: FastifyInstance) {
+  // NOT-703: full playbook collection for the dashboard plus agent-admin
+  // sessions (dashboard-approved or standing), so leaders can read every
+  // deck's playbooks. Mutations below stay dashboard-only.
   fastify.get('/collection', async (request, reply) => {
     try {
-      requireDashboardClient(request);
+      if (!isDashboardClient(request)) {
+        requireAgentAdmin(request);
+      }
       const playbooks = await fastify.playbookManager.list();
       return reply.send({ success: true, data: playbooks } satisfies ApiResponse<Playbook[]>);
     } catch (error) {
+      if (error instanceof RoutePolicyError) {
+        return sendRoutePolicyError(reply, error);
+      }
       return reply.status(500).send({
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',

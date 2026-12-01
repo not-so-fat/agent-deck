@@ -162,7 +162,7 @@ The lease never lapses: standing sessions are exempt from the C4 30-minute inact
 
 Deck switching is unchanged: `switch_deck` from a standing-admin session still returns the pending-approval response, and the elevated assignment-update path (`bind-workspace` with `updateAssignment:true`) refuses standing sessions with the existing `DECK_FIXED` error (audit `deck.selection_denied`, reason `standing_admin`). Standing admin never bypasses switch approval.
 
-Standing admin grants `agent-admin`, not dashboard: dashboard-only surfaces stay dashboard-only — unfiltered `list_collection` (credential/playbook segments) and the dashboard-only tools still answer `DASHBOARD_REQUIRED` for standing sessions, exactly as for dashboard-approved elevations.
+Standing admin grants `agent-admin`, not dashboard: collection reads are agent-admin-readable, so unfiltered `list_collection` (all three segments) and full `get_decks` succeed for standing sessions exactly as for dashboard-approved elevations. Dashboard-only mutation tools (`update_playbook`, `register_playbook`, `register_service`, …) still answer `DASHBOARD_REQUIRED`, and the credential/playbook vaults and collection mutations stay dashboard-only.
 
 ## 3. User flows
 
@@ -214,9 +214,9 @@ Required behavior:
 - create/switch/manage-deck actions require admin;
 - manage-deck actions target only the currently bound deck and surface shared-workspace impact without a second approval;
 - collection listing and mutation are denied to normal agents; admin receives only safe metadata;
-- service listing and invocation remain limited to the bound deck in both modes;
+- service listing returns the bound deck's services to normal agents and the full sanitized collection to admin sessions; service invocation remains limited to the bound deck in both modes;
 - playbook proposal calls remain available under C6; and
-- direct collection, playbook, OAuth, tool-setting, and secret operations remain dashboard-only.
+- direct collection/playbook mutations and OAuth, tool-setting, and secret operations remain dashboard-only.
 
 Stable machine-readable errors:
 
