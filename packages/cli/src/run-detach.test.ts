@@ -742,6 +742,9 @@ describe('run --detach against the built CLI (NOT-401)', () => {
         usage: { input_tokens: 24110, output_tokens: 212 },
       });
       expect(printed.at(-1)).toMatchObject({ t: 'end', sessionId: threadId });
+      // --follow exits on the end line, which lands before meta.json is
+      // rewritten — wait for the terminal meta instead of racing the child.
+      await waitForEnd(logPath);
       expect(readMeta(logPath)).toMatchObject({ runId, client: 'codex', state: 'ended', sessionId: threadId });
     },
   );
