@@ -17,10 +17,12 @@ import {
   createMuseAdapter,
   createRunScratchDir,
   DAEMON_ONLY_SECRET_ENV_VARS,
+  defaultClaudeClientProbe,
   defaultCodexProbe,
   defaultCursorProbe,
   defaultCursorSandboxProbe,
   defaultMuseProbe,
+  isValidRunScratchId,
   KEEP_RUN_SCRATCH_ENV_VAR,
   readRunMeta,
   removeRunScratchDir,
@@ -74,6 +76,8 @@ type FixtureScript = {
   fail?: Error;
   hold?: Promise<void>;
   preflightRemedy?: string;
+  /** Throw from a pre-record gate instead of returning, like a crashing gate. */
+  throwIn?: 'preflight' | 'planStart' | 'profileEnforcement';
   /** Worker-like writes into the run's scratch dir (files, subdirs, symlinks). */
   writeWorkerFiles?: (scratchDir: string) => void;
 };
@@ -92,12 +96,21 @@ function fixtureAdapter(client: RunClient, script: FixtureScript): FixtureAdapte
     preflightInputs,
     async preflight(input) {
       preflightInputs.push(input);
+      if (script.throwIn === 'preflight') {
+        throw new Error('preflight exploded');
+      }
       return script.preflightRemedy ? { ok: false, remedy: script.preflightRemedy } : { ok: true };
     },
     planStart() {
+      if (script.throwIn === 'planStart') {
+        throw new Error('planStart exploded');
+      }
       return { ok: true, trustOverride: false };
     },
     profileEnforcement() {
+      if (script.throwIn === 'profileEnforcement') {
+        throw new Error('profileEnforcement exploded');
+      }
       return { ok: true };
     },
     async *start(args) {
@@ -229,6 +242,214 @@ describe('run scratch creation (NOT-727)', () => {
   });
 });
 
+describe('run scratch path safety (NOT-727 repair round 2)', () => {
+  it('accepts minted and override run ids', () => {
+    expect(isValidRunScratchId('run-20261201T120000-abcdef')).toBe(true);
+    expect(isValidRunScratchId('run-abc')).toBe(true);
+    expect(isValidRunScratchId('run_1')).toBe(true);
+    expect(isValidRunScratchId('run-20200101T000000-origin00')).toBe(true);
+  });
+
+  it.each(['', '.', '..', 'a/b', 'a\\b', '../escape', 'run-1/..', '-leading-dash', 'has space', 'semi;colon'])(
+    'scratchDirForRun rejects an invalid run id %j before touching the filesystem',
+    (runId) => {
+      const daemonTmp = makeDir('ad-scratch-tmp-');
+      expect(() => scratchDirForRun(daemonTmp, runId)).toThrow(/Invalid run id/);
+      expect(fs.readdirSync(daemonTmp)).toEqual([]);
+    },
+  );
+
+  it('createRunScratchDir rejects a pre-planted symlink without touching its target', () => {
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const target = path.join(cwd, 'victim.txt');
+    fs.writeFileSync(target, 'do not touch');
+    fs.chmodSync(target, 0o644);
+    const link = path.join(daemonTmp, 'agent-deck-run-planted');
+    fs.symlinkSync(target, link);
+
+    expect(() => createRunScratchDir(link)).toThrow(/not a directory/);
+    // The link is still a link — never followed, replaced, or handed out —
+    // and its target is neither written nor chmodded.
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(target, 'utf8')).toBe('do not touch');
+    expect((fs.statSync(target).mode & 0o777).toString(8)).toBe('644');
+  });
+
+  it('createRunScratchDir refuses a path outside the run-scratch namespace', () => {
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    expect(() => createRunScratchDir(path.join(daemonTmp, 'something-else'))).toThrow(
+      /unexpected run scratch path/,
+    );
+    expect(() => createRunScratchDir(path.join(daemonTmp, 'agent-deck-run-'))).toThrow(
+      /unexpected run scratch path/,
+    );
+    expect(fs.readdirSync(daemonTmp)).toEqual([]);
+  });
+
+  it('removeRunScratchDir refuses an invalid run id', () => {
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const dir = path.join(daemonTmp, 'agent-deck-run-..');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'decoy.txt'), 'survive');
+
+    const outcome = removeRunScratchDir({ daemonTmpDir: daemonTmp, runId: '..', scratchDir: dir });
+
+    expect(outcome.removed).toBe(false);
+    expect(outcome.error).toMatch(/invalid run id/);
+    expect(fs.readFileSync(path.join(dir, 'decoy.txt'), 'utf8')).toBe('survive');
+  });
+});
+
+describe('pre-record throw safety (NOT-727 repair round 2)', () => {
+  it.each(['preflight', 'planStart', 'profileEnforcement'] as const)(
+    'a throwing %s gate drops the untracked scratch dir and rethrows',
+    async (gate) => {
+      const home = makeDir('ad-scratch-home-');
+      const cwd = makeDir('ad-scratch-cwd-');
+      const daemonTmp = makeDir('ad-scratch-tmp-');
+      const adapter = fixtureAdapter('codex', { events: successEvents(), throwIn: gate });
+      const { service } = makeService(home, daemonTmp, adapter);
+
+      await expect(service.start(request(cwd))).rejects.toThrow(/exploded/);
+      expect(fs.readdirSync(daemonTmp)).toEqual([]);
+      expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
+    },
+  );
+
+  it('a throwing beforeStart gate drops the untracked scratch dir and rethrows', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, daemonTmp, adapter);
+
+    await expect(
+      service.start(request(cwd), {
+        beforeStart: async () => {
+          throw new Error('baseline exploded');
+        },
+      }),
+    ).rejects.toThrow(/baseline exploded/);
+    expect(fs.readdirSync(daemonTmp)).toEqual([]);
+    expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
+  });
+
+  it('a throwing validation dependency drops the pre-allocated scratch dir', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, daemonTmp, adapter, {
+      resolveDeckBinding: async () => {
+        throw new Error('binding exploded');
+      },
+    });
+
+    await expect(service.start(request(cwd))).rejects.toThrow(/binding exploded/);
+    expect(fs.readdirSync(daemonTmp)).toEqual([]);
+    expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
+  });
+
+  it('a validation rejection drops the pre-allocated scratch dir', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, daemonTmp, adapter, {
+      resolveDeckBinding: async () => ({}),
+    });
+
+    const outcome = await service.start(request(cwd));
+    expect(outcome).toMatchObject({ kind: 'rejected', code: 'deck_unassigned' });
+    expect(fs.readdirSync(daemonTmp)).toEqual([]);
+    expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
+  });
+});
+
+describe('run-tied validation probe (NOT-727 repair round 2)', () => {
+  it('start passes the pre-allocated scratch dir to the claude validation probe', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const seen: Array<{ scratchDir?: string } | undefined> = [];
+    const adapter = fixtureAdapter('claude', { events: successEvents() });
+    const { service } = makeService(home, daemonTmp, adapter, {
+      claudeProbe: async (input) => {
+        seen.push(input);
+        return { ok: true };
+      },
+    });
+
+    const outcome = await service.start(request(cwd, { client: 'claude' }));
+    if (outcome.kind !== 'finished') {
+      throw new Error(`expected a finished run: ${outcome.message}`);
+    }
+    const scratchDir = scratchDirForRun(daemonTmp, outcome.runId);
+    expect(seen).toEqual([{ scratchDir }]);
+    expect(adapter.preflightInputs).toEqual([{ scratchDir }]);
+  });
+
+  it('standalone validate probes without a run scratch dir', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const seen: Array<{ scratchDir?: string } | undefined> = [];
+    const { service } = makeService(home, daemonTmp, fixtureAdapter('claude', {}), {
+      claudeProbe: async (input) => {
+        seen.push(input);
+        return { ok: true };
+      },
+    });
+
+    expect(await service.validate(request(cwd, { client: 'claude' }))).toMatchObject({
+      ok: true,
+      deck: DECK,
+    });
+    expect(seen).toEqual([undefined]);
+    expect(fs.readdirSync(daemonTmp)).toEqual([]);
+  });
+
+  it('the spawned `claude auth status` child sees the run TMPDIR', async () => {
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const scratchDir = createRunScratchDir(path.join(daemonTmp, 'agent-deck-run-claude-auth'));
+    const binDir = makeDir('ad-scratch-bin-');
+    const outFile = path.join(daemonTmp, 'auth-probe-out.txt');
+    const bin = path.join(binDir, 'claude');
+    fs.writeFileSync(
+      bin,
+      '#!/bin/sh\nprintf "%s|%s|%s" "$TMPDIR" "$TMP" "$TEMP" > "$AD_CLAUDE_PROBE_OUT"\nprintf \'{"loggedIn": true}\'',
+    );
+    fs.chmodSync(bin, 0o755);
+    const savedPath = process.env.PATH;
+    const savedOut = process.env.AD_CLAUDE_PROBE_OUT;
+    const savedKey = process.env.ANTHROPIC_API_KEY;
+    process.env.PATH = `${binDir}${path.delimiter}${savedPath ?? ''}`;
+    process.env.AD_CLAUDE_PROBE_OUT = outFile;
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      expect(await defaultClaudeClientProbe({ scratchDir })).toEqual({ ok: true });
+      expect(fs.readFileSync(outFile, 'utf8')).toBe(`${scratchDir}|${scratchDir}|${scratchDir}`);
+    } finally {
+      if (savedPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedPath;
+      }
+      if (savedOut === undefined) {
+        delete process.env.AD_CLAUDE_PROBE_OUT;
+      } else {
+        process.env.AD_CLAUDE_PROBE_OUT = savedOut;
+      }
+      if (savedKey === undefined) {
+        delete process.env.ANTHROPIC_API_KEY;
+      } else {
+        process.env.ANTHROPIC_API_KEY = savedKey;
+      }
+    }
+  });
+});
+
 describe('scratch removal on terminal states (NOT-727)', () => {
   function workerMess(outsideTarget: string): (dir: string) => void {
     return (dir) => {
@@ -304,6 +525,38 @@ describe('scratch removal on terminal states (NOT-727)', () => {
     expect(finished.state).toBe('canceled');
     expect(fs.existsSync(scratchDir)).toBe(false);
     const read = readRunMeta(launched.metaPath);
+    expect(read.ok && read.meta.scratchRemoved).toBe(true);
+  });
+
+  it('canceled: a scratch dir recreated during the termination window is gone at completion', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter = fixtureAdapter('codex', { events: successEvents(), hold });
+    const { service } = makeService(home, daemonTmp, adapter);
+
+    const launched = await service.launch(request(cwd));
+    if (launched.kind !== 'launched') {
+      throw new Error(`expected a launch: ${launched.message}`);
+    }
+    const scratchDir = scratchDirForRun(daemonTmp, launched.runId);
+
+    expect(service.cancel(launched.runId)).toEqual({ kind: 'canceled' });
+    expect(fs.existsSync(scratchDir)).toBe(false);
+    // The worker recreates the known path after the first cleanup, before it stops.
+    fs.mkdirSync(scratchDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(scratchDir, 'late-write.tmp'), 'recreated during termination');
+    release();
+
+    const finished = await launched.completion;
+    expect(finished.state).toBe('canceled');
+    expect(fs.existsSync(scratchDir)).toBe(false);
+    const read = readRunMeta(launched.metaPath);
+    expect(read.ok && read.meta.state).toBe('canceled');
     expect(read.ok && read.meta.scratchRemoved).toBe(true);
   });
 
@@ -446,6 +699,33 @@ describe('scratch orphan sweep (NOT-727)', () => {
     expect(fs.existsSync(scratchDirForRun(daemonTmp, 'run-young-missing'))).toBe(true);
     expect(fs.existsSync(path.join(daemonTmp, 'something-else'))).toBe(true);
     expect(logs).toEqual([]);
+  });
+
+  it('keeps malformed agent-deck-run-* basenames without a metadata lookup', () => {
+    const home = makeDir('ad-scratch-home-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const old = new Date(NOW - 2 * 60 * 60 * 1000);
+    for (const entry of ['agent-deck-run-..', 'agent-deck-run-.']) {
+      // Literal basenames: deriving a run id from `agent-deck-run-..` would
+      // aim the meta lookup at the home dir itself.
+      const dir = path.join(daemonTmp, entry);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'leftover.txt'), 'orphan');
+      fs.utimesSync(dir, old, old);
+    }
+
+    const result = sweepRunScratchOrphans({
+      daemonTmpDir: daemonTmp,
+      homeDir: home,
+      now: () => NOW,
+      log: () => {},
+    });
+
+    expect(result.removed).toEqual([]);
+    expect(result.errors).toEqual({});
+    expect(result.kept.sort()).toEqual(['agent-deck-run-.', 'agent-deck-run-..']);
+    expect(fs.existsSync(path.join(daemonTmp, 'agent-deck-run-..', 'leftover.txt'))).toBe(true);
+    expect(fs.existsSync(path.join(daemonTmp, 'agent-deck-run-.', 'leftover.txt'))).toBe(true);
   });
 
   it('unlinks a stale scratch symlink without touching its target', () => {

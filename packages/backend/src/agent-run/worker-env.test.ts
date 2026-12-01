@@ -103,6 +103,19 @@ describe('workerEnv strips daemon-only secrets from run children', () => {
     expect(Object.values(env).includes(MARKER)).toBe(false);
   });
 
+  it('NOT-727 repair: overrides cannot smuggle a denylisted secret back in', () => {
+    const overrides: Record<string, string> = { TMPDIR: '/s' };
+    for (const name of DAEMON_ONLY_SECRET_ENV_VARS) {
+      overrides[name] = 'override-smuggled-not-a-secret';
+    }
+    const env = workerEnv(process.env, overrides);
+    expect(env.TMPDIR).toBe('/s');
+    for (const name of DAEMON_ONLY_SECRET_ENV_VARS) {
+      expect(env[name]).toBeUndefined();
+    }
+    expect(Object.values(env).includes('override-smuggled-not-a-secret')).toBe(false);
+  });
+
   it('codex spawn gets the scrubbed env', async () => {
     const seen: Array<NodeJS.ProcessEnv | undefined> = [];
     const adapter = createCodexAdapter({

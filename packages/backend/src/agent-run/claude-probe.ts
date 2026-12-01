@@ -15,8 +15,10 @@ export type ClaudeClientStatus =
 
 /**
  * NOT-727: a run-tied probe call passes the run's scratch dir, which the
- * probe child sees as `TMPDIR`/`TMP`/`TEMP`. The run service's validation
- * probe passes nothing — no run exists that early.
+ * probe child sees as `TMPDIR`/`TMP`/`TEMP`. The run service's `start` and
+ * `launch` pre-allocate the scratch dir so their validation probe is
+ * run-tied; standalone `validate` and capability discovery pass nothing —
+ * no run exists that early.
  */
 export type ClaudeClientProbe = (
   input?: { scratchDir?: string },

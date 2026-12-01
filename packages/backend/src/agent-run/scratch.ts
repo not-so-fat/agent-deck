@@ -11,6 +11,8 @@
  * daemon restarts.
  *
  * Safety rules, enforced by every deleter here:
+ * - Only valid run ids (a single path component, never `.`/`..`) reach a
+ *   filesystem lookup or deletion; anything else is refused or skipped.
  * - A terminal-state removal deletes exactly
  *   `<daemonTmp>/agent-deck-run-<runId>` for that run — any other path is
  *   refused, never deleted.
@@ -30,6 +32,21 @@ import { isRunPidAlive, readRunMeta, runPaths, type RunMeta } from './records';
 export const RUN_SCRATCH_DIR_PREFIX = 'agent-deck-run-';
 
 /**
+ * The only run-id shape scratch creation, removal, and sweeping accept: a
+ * single path component (no separators, never `.`/`..`, never empty), so a
+ * hostile or malformed id can neither escape the tmp dir nor redirect a
+ * metadata lookup outside the per-run record directory. Matches every id
+ * `newRunId` mints (`run-<stamp>-<hex>`) and every `--run-id` override the
+ * CLI passes through.
+ */
+const RUN_SCRATCH_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** True only for a run id safe to embed in a scratch path or record lookup. */
+export function isValidRunScratchId(runId: string): boolean {
+  return RUN_SCRATCH_RUN_ID_PATTERN.test(runId);
+}
+
+/**
  * Daemon-env opt-out for debugging: when `AGENT_DECK_KEEP_RUN_SCRATCH=1`,
  * terminal-state removal and the orphan sweep keep the scratch dirs (and log
  * that they were kept) instead of deleting them.
@@ -44,28 +61,44 @@ export function shouldKeepRunScratch(env: NodeJS.ProcessEnv = process.env): bool
   return env[KEEP_RUN_SCRATCH_ENV_VAR] === '1';
 }
 
-/** The scratch directory for `runId` under the daemon's tmp dir. */
+/**
+ * The scratch directory for `runId` under the daemon's tmp dir. Throws on an
+ * id outside {@link isValidRunScratchId} — before any filesystem use — so a
+ * launch override containing separators or `.`/`..` can never build a nested
+ * or escaping scratch path.
+ */
 export function scratchDirForRun(daemonTmpDir: string, runId: string): string {
+  if (!isValidRunScratchId(runId)) {
+    throw new Error(`Invalid run id for a scratch directory: ${JSON.stringify(runId)}`);
+  }
   return path.join(daemonTmpDir, `${RUN_SCRATCH_DIR_PREFIX}${runId}`);
 }
 
 /**
  * Create the per-run scratch directory with mode 0700. Idempotent: a
  * pre-existing dir (a retried launch reusing a run id) is kept and
- * re-chmodded; a pre-existing non-directory fails loudly.
+ * re-chmodded; anything pre-existing that is not a real directory — a file,
+ * or a pre-planted symlink — fails loudly. All inspection is non-following
+ * (`lstatSync`), so a symlink at the predictable path is rejected without
+ * its target being statted, written, or chmodded, and is never handed to a
+ * worker as `TMPDIR`.
  */
 export function createRunScratchDir(scratchDir: string): string {
+  const runId = path.basename(scratchDir).startsWith(RUN_SCRATCH_DIR_PREFIX)
+    ? path.basename(scratchDir).slice(RUN_SCRATCH_DIR_PREFIX.length)
+    : '';
+  if (!isValidRunScratchId(runId)) {
+    throw new Error(`Refusing to create an unexpected run scratch path: ${scratchDir}`);
+  }
   try {
     fs.mkdirSync(scratchDir, { mode: 0o700, recursive: false });
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
       throw error;
     }
-    if (!fs.statSync(scratchDir).isDirectory()) {
-      throw new Error(`Run scratch path exists and is not a directory: ${scratchDir}`);
-    }
-    fs.chmodSync(scratchDir, 0o700);
-    return scratchDir;
+  }
+  if (!fs.lstatSync(scratchDir).isDirectory()) {
+    throw new Error(`Run scratch path exists and is not a directory: ${scratchDir}`);
   }
   // mkdir honors the process umask, so enforce 0700 explicitly.
   fs.chmodSync(scratchDir, 0o700);
@@ -74,24 +107,26 @@ export function createRunScratchDir(scratchDir: string): string {
 
 /**
  * True only when `candidate` is exactly `<daemonTmpDir>/agent-deck-run-<runId>`
- * for that run — the only path a terminal-state removal may delete.
+ * for that run — the only path a terminal-state removal may delete. An
+ * invalid run id never matches.
  */
 export function isExpectedRunScratchDir(
   daemonTmpDir: string,
   runId: string,
   candidate: string,
 ): boolean {
-  return candidate === scratchDirForRun(daemonTmpDir, runId);
+  return isValidRunScratchId(runId) && candidate === scratchDirForRun(daemonTmpDir, runId);
 }
 
 export type RunScratchRemoval = { removed: boolean; error?: string };
 
 /**
- * Best-effort recursive delete of one run's scratch dir. Refuses anything
- * that is not exactly `<daemonTmpDir>/agent-deck-run-<runId>` for that run.
- * Never follows symlinks: `fs.rmSync` unlinks links instead of traversing
- * them, so a symlink inside (or at) the scratch dir is removed without
- * touching its target. An already-absent dir counts as removed.
+ * Best-effort recursive delete of one run's scratch dir. Refuses an invalid
+ * run id and anything that is not exactly
+ * `<daemonTmpDir>/agent-deck-run-<runId>` for that run. Never follows
+ * symlinks: `fs.rmSync` unlinks links instead of traversing them, so a
+ * symlink inside (or at) the scratch dir is removed without touching its
+ * target. An already-absent dir counts as removed.
  */
 export function removeRunScratchDir(input: {
   daemonTmpDir: string;
@@ -99,6 +134,12 @@ export function removeRunScratchDir(input: {
   scratchDir: string;
 }): RunScratchRemoval {
   const { daemonTmpDir, runId, scratchDir } = input;
+  if (!isValidRunScratchId(runId)) {
+    return {
+      removed: false,
+      error: `refused to delete run scratch for an invalid run id: ${JSON.stringify(runId)}`,
+    };
+  }
   if (!isExpectedRunScratchDir(daemonTmpDir, runId, scratchDir)) {
     return {
       removed: false,
@@ -179,7 +220,8 @@ export type RunScratchSweepResult = {
  * Orphan sweep: delete `<daemonTmpDir>/agent-deck-run-*` directories whose
  * run is terminal, whose `meta.json` is missing, or whose recorded pid is
  * not alive — and which are older than one hour. Never deletes the dir of a
- * run whose meta says `running` with a live pid. Honors
+ * run whose meta says `running` with a live pid, and never looks up or
+ * deletes a malformed basename (an invalid run-id suffix). Honors
  * `AGENT_DECK_KEEP_RUN_SCRATCH=1` (keeps everything, and logs it).
  * Best-effort: one entry's failure never stops the sweep.
  */
@@ -204,7 +246,9 @@ export function sweepRunScratchOrphans(input: RunScratchSweepInput): RunScratchS
     }
     const fullPath = path.join(daemonTmpDir, entry);
     const runId = entry.slice(RUN_SCRATCH_DIR_PREFIX.length);
-    if (!runId) {
+    if (!isValidRunScratchId(runId)) {
+      // No metadata lookup and no deletion for a malformed basename (for
+      // example a literal `agent-deck-run-..`): it cannot be any run's dir.
       result.kept.push(entry);
       continue;
     }

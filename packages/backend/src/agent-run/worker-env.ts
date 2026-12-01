@@ -21,9 +21,9 @@ export const DAEMON_ONLY_SECRET_ENV_VARS = [
 
 /**
  * A full copy of `base` (default `process.env`) minus the daemon-only
- * secrets, plus `overrides` applied last (so an override can add — but, by
- * convention, never re-add a denylisted secret). Always a complete env:
- * callers pass it as `env`, which REPLACES the child environment (node
+ * secrets, plus `overrides`. The denylist applies after the overrides, so
+ * no caller can re-add a denylisted secret through them. Always a complete
+ * env: callers pass it as `env`, which REPLACES the child environment (node
  * spawn and the Claude Agent SDK alike).
  */
 export function workerEnv(
@@ -36,13 +36,13 @@ export function workerEnv(
       env[key] = value;
     }
   }
-  for (const name of DAEMON_ONLY_SECRET_ENV_VARS) {
-    delete env[name];
-  }
   if (overrides) {
     for (const [key, value] of Object.entries(overrides)) {
       env[key] = value;
     }
+  }
+  for (const name of DAEMON_ONLY_SECRET_ENV_VARS) {
+    delete env[name];
   }
   return env;
 }

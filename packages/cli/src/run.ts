@@ -384,7 +384,8 @@ export function createCliRunService(deps: RunDeps = {}): AgentRunService {
       };
     },
     // Selected per probe so the fake is only consulted for claude runs.
-    claudeProbe: () => selectClaudeProbe(deps)(),
+    // Forwards the run context so a run-tied probe keeps its scratch dir.
+    claudeProbe: (input) => selectClaudeProbe(deps)(input),
     adapters: adapterDeps,
     ...(deps.createAdapter
       ? { createAdapter: deps.createAdapter }
