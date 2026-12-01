@@ -14,7 +14,7 @@ import { createClaudeAdapter, type RunQueryOptions } from './claude';
 import { createCodexAdapter, defaultCodexProbe } from './codex';
 import { createCursorAdapter, defaultCursorProbe } from './cursor';
 import { createMuseAdapter, defaultMuseProbe } from './muse';
-import { DAEMON_ONLY_SECRET_ENV_VARS, workerEnv } from './worker-env';
+import { DAEMON_ONLY_SECRET_ENV_VARS, runWorkerEnv, workerEnv } from './worker-env';
 
 const MARKER = 'fake-marker-not-a-secret';
 const KEPT = 'AGENT_DECK_TEST_KEPT_VAR';
@@ -77,6 +77,30 @@ describe('workerEnv strips daemon-only secrets from run children', () => {
     expectScrubbed(workerEnv());
     // The daemon's own env is untouched.
     expect(process.env.AGENT_DECK_VAULT_KEY).toBe(MARKER);
+  });
+
+  it('NOT-727: runWorkerEnv adds TMPDIR/TMP/TEMP and still strips the secrets', () => {
+    const env = runWorkerEnv('/tmp/agent-deck-run-run-1');
+    expectScrubbed(env);
+    expect(env.TMPDIR).toBe('/tmp/agent-deck-run-run-1');
+    expect(env.TMP).toBe('/tmp/agent-deck-run-run-1');
+    expect(env.TEMP).toBe('/tmp/agent-deck-run-run-1');
+  });
+
+  it('NOT-727: runWorkerEnv without a scratch dir is plain workerEnv', () => {
+    const env = runWorkerEnv(undefined);
+    expectScrubbed(env);
+    expect(env.TMPDIR).toBe(process.env.TMPDIR ?? undefined);
+  });
+
+  it('NOT-727: workerEnv overrides apply last without re-adding secrets', () => {
+    const env = workerEnv(process.env, { TMPDIR: '/s', [KEPT]: 'overridden' });
+    expect(env.TMPDIR).toBe('/s');
+    expect(env[KEPT]).toBe('overridden');
+    for (const name of DAEMON_ONLY_SECRET_ENV_VARS) {
+      expect(env[name]).toBeUndefined();
+    }
+    expect(Object.values(env).includes(MARKER)).toBe(false);
   });
 
   it('codex spawn gets the scrubbed env', async () => {

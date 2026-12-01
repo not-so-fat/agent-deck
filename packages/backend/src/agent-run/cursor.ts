@@ -287,10 +287,10 @@ export function cursorSandboxHostSupport(input: {
   sandboxProbe: CursorSandboxProbe;
   scratchDir?: string;
 }): CursorSandboxHostSupport {
-  const result = input.sandboxProbe(
-    input.bin,
-    input.scratchDir !== undefined ? { scratchDir: input.scratchDir } : undefined,
-  );
+  const result =
+    input.scratchDir !== undefined
+      ? input.sandboxProbe(input.bin, { scratchDir: input.scratchDir })
+      : input.sandboxProbe(input.bin);
   if (result.ok) {
     return { supported: true };
   }

@@ -141,7 +141,13 @@ describe('agent run service through injected adapters (NOT-479)', () => {
 
     expect(createAdapter).toHaveBeenCalledWith('codex');
     expect(adapter.starts).toEqual([
-      { cwd, prompt: 'brief', tools: 'readonly', runToken: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      {
+        cwd,
+        prompt: 'brief',
+        tools: 'readonly',
+        runToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+        scratchDir: expect.stringContaining('agent-deck-run-'),
+      },
     ]);
     if (outcome.kind !== 'finished') throw new Error(outcome.message);
     expect(outcome).toMatchObject({
@@ -174,7 +180,7 @@ describe('agent run service through injected adapters (NOT-479)', () => {
 
     const meta = JSON.parse(fs.readFileSync(outcome.metaPath, 'utf8')) as RunMeta;
     expect(Object.keys(meta)).toEqual([
-      'runId', 'deck', 'deckName', 'client', 'tools', 'cwd', 'canonicalCwd', 'pid', 'startedAt', 'state', 'runTokenHash', 'sessionId',
+      'runId', 'deck', 'deckName', 'client', 'tools', 'cwd', 'canonicalCwd', 'pid', 'startedAt', 'state', 'runTokenHash', 'scratchDir', 'sessionId', 'scratchRemoved',
     ]);
     expect(meta.runTokenHash).toMatch(/^[0-9a-f]{64}$/);
     expect(meta).toMatchObject({
@@ -246,6 +252,7 @@ describe('agent run service through injected adapters (NOT-479)', () => {
         tools: 'edit',
         resumeId: 'ses_prev',
         runToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+        scratchDir: expect.stringContaining('agent-deck-run-'),
       },
     ]);
     if (outcome.kind !== 'finished') throw new Error(outcome.message);
