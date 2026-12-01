@@ -75,13 +75,19 @@ export function scratchDirForRun(daemonTmpDir: string, runId: string): string {
 }
 
 /**
- * Create the per-run scratch directory with mode 0700. Idempotent: a
- * pre-existing dir (a retried launch reusing a run id) is kept and
- * re-chmodded; anything pre-existing that is not a real directory — a file,
- * or a pre-planted symlink — fails loudly. All inspection is non-following
- * (`lstatSync`), so a symlink at the predictable path is rejected without
- * its target being statted, written, or chmodded, and is never handed to a
- * worker as `TMPDIR`.
+ * Create the per-run scratch directory with mode 0700. A pre-existing dir
+ * (a retried launch reusing a run id) is accepted only when it is already
+ * exactly what this call would have made — daemon-owned and mode 0700 —
+ * and is never chmodded; anything pre-existing that is not a real directory
+ * — a file, or a pre-planted symlink — fails loudly.
+ *
+ * Race-free: the path is opened with `O_NOFOLLOW | O_DIRECTORY` and every
+ * check and mode change goes through the opened inode (`fstatSync` /
+ * `fchmodSync`), so a same-user swap of the predictable pathname between
+ * the check and the chmod cannot redirect the chmod outside the scratch
+ * root, and the pathname is verified to still identify the opened inode
+ * before it is handed to a worker as `TMPDIR`. A symlink at the path is
+ * rejected without its target being statted, written, or chmodded.
  */
 export function createRunScratchDir(scratchDir: string): string {
   const runId = path.basename(scratchDir).startsWith(RUN_SCRATCH_DIR_PREFIX)
@@ -90,18 +96,58 @@ export function createRunScratchDir(scratchDir: string): string {
   if (!isValidRunScratchId(runId)) {
     throw new Error(`Refusing to create an unexpected run scratch path: ${scratchDir}`);
   }
+  let created = false;
   try {
     fs.mkdirSync(scratchDir, { mode: 0o700, recursive: false });
+    created = true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
       throw error;
     }
   }
-  if (!fs.lstatSync(scratchDir).isDirectory()) {
-    throw new Error(`Run scratch path exists and is not a directory: ${scratchDir}`);
+  let fd: number;
+  try {
+    fd = fs.openSync(
+      scratchDir,
+      fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW,
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ELOOP' || code === 'ENOTDIR') {
+      throw new Error(`Run scratch path exists and is not a directory: ${scratchDir}`);
+    }
+    throw error;
   }
-  // mkdir honors the process umask, so enforce 0700 explicitly.
-  fs.chmodSync(scratchDir, 0o700);
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isDirectory()) {
+      throw new Error(`Run scratch path exists and is not a directory: ${scratchDir}`);
+    }
+    if (created) {
+      // mkdir honors the process umask: enforce 0700 on the opened inode,
+      // not the pathname, so a concurrent swap cannot redirect the chmod.
+      fs.fchmodSync(fd, 0o700);
+    } else {
+      // Never chmod a pre-existing path — it may belong to someone else.
+      // Only accept a dir this daemon could have made: daemon-owned and
+      // already private.
+      const daemonUid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+      if (daemonUid !== undefined && opened.uid !== daemonUid) {
+        throw new Error(`Run scratch dir is not owned by this daemon: ${scratchDir}`);
+      }
+      if ((opened.mode & 0o777) !== 0o700) {
+        throw new Error(`Run scratch dir does not have mode 0700: ${scratchDir}`);
+      }
+    }
+    // The pathname must still identify the validated inode: a swap after the
+    // open would otherwise hand the worker a different directory.
+    const current = fs.lstatSync(scratchDir);
+    if (current.dev !== opened.dev || current.ino !== opened.ino) {
+      throw new Error(`Run scratch dir changed during creation: ${scratchDir}`);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   return scratchDir;
 }
 

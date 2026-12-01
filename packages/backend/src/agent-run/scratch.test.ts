@@ -233,12 +233,32 @@ describe('run scratch creation (NOT-727)', () => {
     expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
   });
 
-  it('createRunScratchDir is idempotent and enforces 0700', () => {
+  it('createRunScratchDir accepts a pre-existing daemon-owned 0700 dir (retried launch)', () => {
     const daemonTmp = makeDir('ad-scratch-tmp-');
     const dir = path.join(daemonTmp, 'agent-deck-run-retry');
-    fs.mkdirSync(dir, { mode: 0o755 });
+    fs.mkdirSync(dir, { mode: 0o700 });
     expect(createRunScratchDir(dir)).toBe(dir);
     expect((fs.statSync(dir).mode & 0o777).toString(8)).toBe('700');
+  });
+
+  it('createRunScratchDir rejects a pre-existing dir without mode 0700 and leaves it untouched', () => {
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const dir = path.join(daemonTmp, 'agent-deck-run-loose');
+    fs.mkdirSync(dir);
+    fs.chmodSync(dir, 0o755);
+    expect(() => createRunScratchDir(dir)).toThrow(/does not have mode 0700/);
+    // Never chmodded: a pre-existing path may belong to someone else.
+    expect((fs.statSync(dir).mode & 0o777).toString(8)).toBe('755');
+  });
+
+  it('createRunScratchDir rejects a pre-existing file without touching it', () => {
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const file = path.join(daemonTmp, 'agent-deck-run-blocker');
+    fs.writeFileSync(file, 'do not touch');
+    fs.chmodSync(file, 0o644);
+    expect(() => createRunScratchDir(file)).toThrow(/not a directory/);
+    expect(fs.readFileSync(file, 'utf8')).toBe('do not touch');
+    expect((fs.statSync(file).mode & 0o777).toString(8)).toBe('644');
   });
 });
 
@@ -347,6 +367,27 @@ describe('pre-record throw safety (NOT-727 repair round 2)', () => {
     });
 
     await expect(service.start(request(cwd))).rejects.toThrow(/binding exploded/);
+    expect(fs.readdirSync(daemonTmp)).toEqual([]);
+    expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
+  });
+
+  it('a throwing adapter factory drops the pre-allocated scratch dir and rethrows', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const { service } = makeService(home, daemonTmp, fixtureAdapter('codex', {}), {
+      createAdapter: () => {
+        throw new Error('adapter factory exploded');
+      },
+    });
+
+    // Through `start` (validate + execute) and `launch` (validate + begin):
+    // the factory throws after startWithScratch allocated the dir, so the
+    // delegated-call wrapper must drop it instead of leaking it to the
+    // orphan sweep's age threshold.
+    await expect(service.start(request(cwd))).rejects.toThrow(/adapter factory exploded/);
+    expect(fs.readdirSync(daemonTmp)).toEqual([]);
+    await expect(service.launch(request(cwd))).rejects.toThrow(/adapter factory exploded/);
     expect(fs.readdirSync(daemonTmp)).toEqual([]);
     expect(fs.existsSync(path.join(home, 'runs'))).toBe(false);
   });
@@ -558,6 +599,64 @@ describe('scratch removal on terminal states (NOT-727)', () => {
     const read = readRunMeta(launched.metaPath);
     expect(read.ok && read.meta.state).toBe('canceled');
     expect(read.ok && read.meta.scratchRemoved).toBe(true);
+  });
+
+  it('cross-process cancel: a scratch dir recreated during the kill grace is gone after the re-cleanup', async () => {
+    const home = makeDir('ad-scratch-home-');
+    const cwd = makeDir('ad-scratch-cwd-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const runId = 'run-cross-cancel';
+    const scratchDir = scratchDirForRun(daemonTmp, runId);
+    createRunScratchDir(scratchDir);
+    // A run owned by another process: pid and pgid both live (this process),
+    // started "now" so the pid-reuse check passes. This service holds no
+    // live stream for it, so cancel takes the cross-process branch.
+    const now = new Date().toISOString();
+    writeMeta(
+      home,
+      baseMeta(runId, cwd, {
+        pid: process.pid,
+        startedAt: now,
+        pgid: process.pid,
+        pgidStartedAt: now,
+        scratchDir,
+      }),
+    );
+    const kills: number[] = [];
+    const { service } = makeService(home, daemonTmp, fixtureAdapter('codex', {}), {
+      killProcessGroup: (pgid) => {
+        kills.push(pgid);
+      },
+      cancelRecleanupDelayMs: 10,
+    });
+
+    expect(service.cancel(runId)).toEqual({ kind: 'canceled' });
+    expect(kills).toEqual([process.pid]);
+    expect(fs.existsSync(scratchDir)).toBe(false);
+    // The worker recreates the known path after the first cleanup, before the
+    // SIGKILL point. The re-cleanup — past the kill grace — removes it again.
+    fs.mkdirSync(scratchDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(scratchDir, 'late-write.tmp'), 'recreated during termination');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(fs.existsSync(scratchDir)).toBe(false);
+    const read = readRunMeta(runPaths(home, runId).metaPath);
+    expect(read.ok && read.meta.state).toBe('canceled');
+    expect(read.ok && read.meta.scratchRemoved).toBe(true);
+  });
+
+  it('cross-process cancel of an unknown run reports not_found and signals nothing', () => {
+    const home = makeDir('ad-scratch-home-');
+    const daemonTmp = makeDir('ad-scratch-tmp-');
+    const kills: number[] = [];
+    const { service } = makeService(home, daemonTmp, fixtureAdapter('codex', {}), {
+      killProcessGroup: (pgid) => {
+        kills.push(pgid);
+      },
+    });
+
+    expect(service.cancel('run-no-such-run')).toEqual({ kind: 'not_found' });
+    expect(kills).toEqual([]);
   });
 
   it('reconcile: removes the scratch dir of a run whose owner is gone', async () => {

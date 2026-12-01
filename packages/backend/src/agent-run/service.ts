@@ -69,6 +69,7 @@ import {
 import {
   cleanupRunScratch,
   createRunScratchDir,
+  isValidRunScratchId,
   removeRunScratchDir,
   scratchDirForRun,
   shouldKeepRunScratch,
@@ -78,6 +79,13 @@ import {
 
 /** Grace between SIGTERM and SIGKILL for a canceled run's process group. */
 export const RUN_CANCEL_KILL_GRACE_MS = 5000;
+
+/**
+ * NOT-727: delay after a cross-process cancel before the run's scratch dir is
+ * re-deleted. Past the SIGKILL grace the signaled worker is dead and can no
+ * longer recreate the known path, so the second deletion guarantees absence.
+ */
+export const RUN_CANCEL_SCRATCH_RECLEANUP_DELAY_MS = RUN_CANCEL_KILL_GRACE_MS + 1000;
 
 /**
  * Stop one run-owned process group: SIGTERM, then SIGKILL after a grace
@@ -160,6 +168,13 @@ export type AgentRunServiceDeps = {
    * Defaults to `console.warn`.
    */
   scratchLog?: (message: string) => void;
+  /**
+   * NOT-727: delay after a cross-process cancel before the run's scratch dir
+   * is re-deleted (the signaled worker can recreate the known path during
+   * the kill grace). Defaults to
+   * {@link RUN_CANCEL_SCRATCH_RECLEANUP_DELAY_MS}.
+   */
+  cancelRecleanupDelayMs?: number;
 };
 
 export type AgentRunRequest = {
@@ -407,6 +422,57 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     }
     removeRunScratchDir({ daemonTmpDir, runId, scratchDir });
   };
+  // NOT-727: re-delete one run's scratch dir once a cross-process cancel's
+  // kill grace has passed. The signaled worker can recreate the known path
+  // during the grace, and this service has no completion callback for a
+  // foreign run — so the second deletion, past the SIGKILL point, is what
+  // guarantees absence. Best-effort: failures only log; the orphan sweep is
+  // the final backstop. Skipped entirely under the keep opt-out.
+  const schedulePostCancelScratchCleanup = (runId: string): void => {
+    if (shouldKeepRunScratch()) {
+      return;
+    }
+    const delay = deps.cancelRecleanupDelayMs ?? RUN_CANCEL_SCRATCH_RECLEANUP_DELAY_MS;
+    const timer = setTimeout(() => {
+      try {
+        const { metaPath } = runPaths(deps.homeDir, runId);
+        const read = readRunMeta(metaPath);
+        if (!read.ok) {
+          // The record vanished mid-grace: still drop the known path for
+          // this run id (an invalid id is never derivable, so never deleted).
+          if (isValidRunScratchId(runId)) {
+            removeRunScratchDir({
+              daemonTmpDir,
+              runId,
+              scratchDir: scratchDirForRun(daemonTmpDir, runId),
+            });
+          }
+          return;
+        }
+        const current = read.meta;
+        if (!current.scratchDir) {
+          return;
+        }
+        try {
+          fs.lstatSync(current.scratchDir);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            // Nothing was recreated: leave the canceled record untouched.
+            return;
+          }
+        }
+        cleanupRunScratch(current, { daemonTmpDir, log: scratchLog });
+        writeRunMeta(metaPath, current);
+      } catch (error) {
+        scratchLog(
+          `agent-deck run ${runId}: post-cancel scratch re-cleanup failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }, delay);
+    timer.unref();
+  };
 
   const allocate = (logPath?: string): { runId: string; logPath: string; metaPath: string } => {
     const runId = newRunId();
@@ -564,22 +630,23 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     { request, deck, resumedFrom, launchDeckId }: PreparedRun,
     launch: RunLaunchOptions = {},
   ): Promise<RejectedRun | LaunchedRun> => {
-    const adapter = createAdapter(request.client);
     // NOT-727: the run id and its scratch dir exist before preflight, so
     // run-tied probes export the scratch dir as TMPDIR/TMP/TEMP. (`start` and
     // `launch` pre-allocate both even earlier so the validation probe is
     // run-tied too; the create below is idempotent.) Until the run record is
-    // written, every rejection — and every throw from a gate, directory
-    // setup, or record write — removes the still-unrecorded dir at once.
+    // written, every rejection — and every throw, including a throwing
+    // adapter factory — removes the still-unrecorded dir at once.
     const runId = launch.runId ?? newRunId();
     const scratchDir = scratchDirForRun(daemonTmpDir, runId);
     createRunScratchDir(scratchDir);
     const drop = (): void => dropUnrecordedScratch(runId, scratchDir);
+    let adapter: ClientAdapter;
     let startArgs: AdapterStartArgs;
     let meta: RunMeta;
     let logPath: string;
     let metaPath: string;
     try {
+      adapter = createAdapter(request.client);
       const preflight = await adapter.preflight({ scratchDir });
       if (!preflight.ok) {
         drop();
@@ -884,7 +951,10 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
    * validation rejection or throw drops the still-unrecorded dir at once;
    * the delegate re-derives the same dir idempotently and owns it from
    * there (it drops it on its own rejections and throws, and records it in
-   * meta.json on success).
+   * meta.json on success). The delegated call is wrapped too: a throw from
+   * `next` — for example a throwing adapter factory before the delegate's
+   * own drop handler exists — still drops the pre-allocated dir instead of
+   * leaking it until the orphan sweep's age threshold.
    */
   const startWithScratch = async <T>(
     request: AgentRunRequest,
@@ -905,7 +975,12 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       dropUnrecordedScratch(runId, scratchDir);
       return prepared;
     }
-    return next(prepared, { ...launch, runId });
+    try {
+      return await next(prepared, { ...launch, runId });
+    } catch (error) {
+      dropUnrecordedScratch(runId, scratchDir);
+      throw error;
+    }
   };
 
   return {
@@ -975,6 +1050,11 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           log: scratchLog,
         });
         killGroup(meta.pgid);
+        // NOT-727: the worker can recreate the known scratch path during the
+        // kill grace, and this service has no completion callback for a
+        // foreign run — re-delete past the SIGKILL point instead. (The
+        // in-process branch re-cleans when its stream completes.)
+        schedulePostCancelScratchCleanup(runId);
         return { kind: 'canceled' };
       }
       return { kind: 'not_cancelable' };
