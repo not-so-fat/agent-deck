@@ -162,6 +162,8 @@ The lease never lapses: standing sessions are exempt from the C4 30-minute inact
 
 Deck switching is unchanged: `switch_deck` from a standing-admin session still returns the pending-approval response, and the elevated assignment-update path (`bind-workspace` with `updateAssignment:true`) refuses standing sessions with the existing `DECK_FIXED` error (audit `deck.selection_denied`, reason `standing_admin`). Standing admin never bypasses switch approval.
 
+Standing admin grants `agent-admin`, not dashboard: dashboard-only surfaces stay dashboard-only — unfiltered `list_collection` (credential/playbook segments) and the dashboard-only tools still answer `DASHBOARD_REQUIRED` for standing sessions, exactly as for dashboard-approved elevations.
+
 ## 3. User flows
 
 ### A. Restart and automatic binding

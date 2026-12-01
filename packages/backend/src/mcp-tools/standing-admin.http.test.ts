@@ -323,7 +323,11 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(ctx.store.isSessionStandingAdmin(sessionRowId!)).toBe(true);
     expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
 
-    const collection = await call(ctx, session, 'list_collection', {});
+    // The credential/playbook collection reads stay dashboard-only
+    // (requireDashboard) for every agent session — including elevated ones —
+    // so the standing-admin proof reads the service segment, which agents
+    // may list once the MCP admin gate passes.
+    const collection = await call(ctx, session, 'list_collection', { card_type: 'service' });
     expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
     expect(JSON.stringify(collection.data)).not.toContain('ADMIN_REQUIRED');
     const services = (collection.data as { services?: unknown[] }).services;
@@ -336,6 +340,17 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(listed.map((deck) => deck.id).sort()).toEqual(
       [ctx.deckA.id, ctx.deckB.id].sort(),
     );
+
+    // Standing admin grants agent-admin, not dashboard: the dashboard-only
+    // boundaries are unchanged.
+    const unfiltered = await call(ctx, session, 'list_collection', {});
+    expect(unfiltered.isError).toBe(true);
+    expect(unfiltered.data).toMatchObject({ error_code: 'DASHBOARD_REQUIRED' });
+    const dashboardOnly = await call(ctx, session, 'update_playbook', {
+      playbook_id: 'pb-does-not-exist',
+    });
+    expect(dashboardOnly.isError).toBe(true);
+    expect(dashboardOnly.data).toMatchObject({ error_code: 'DASHBOARD_REQUIRED' });
   });
 
   it('wrong secret: session stays normal and list_collection answers ADMIN_REQUIRED', async () => {
@@ -480,14 +495,16 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     };
 
     // Past the 30-minute lease: touch-path and sweeper-path both keep admin.
+    // Service segment (see the happy-path test): unfiltered collection reads
+    // stay dashboard-only for every agent session.
     lapseLease();
-    const afterTouch = await call(ctx, session, 'list_collection', {});
+    const afterTouch = await call(ctx, session, 'list_collection', { card_type: 'service' });
     expect(afterTouch.isError, JSON.stringify(afterTouch.data)).toBe(false);
     expect(runtimeMode(ctx, session.id)).toBe('agent-admin');
 
     lapseLease();
     ctx.store.expireStaleSessions();
-    const afterSweep = await call(ctx, session, 'list_collection', {});
+    const afterSweep = await call(ctx, session, 'list_collection', { card_type: 'service' });
     expect(afterSweep.isError, JSON.stringify(afterSweep.data)).toBe(false);
     expect(runtimeMode(ctx, session.id)).toBe('agent-admin');
 
@@ -535,7 +552,8 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       ctx.port,
       sessionId!,
       'list_collection',
-      {},
+      // Service segment: unfiltered reads stay dashboard-only for agents.
+      { card_type: 'service' },
       rpcId + 1,
       standingHeaders(ctx.deckA.id),
     );
