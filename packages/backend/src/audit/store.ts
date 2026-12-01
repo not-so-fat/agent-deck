@@ -88,7 +88,9 @@ export type AuditReasonCode =
   // NOT-632: the MCP client's own permission prompt was the human approval.
   | 'client_approved'
   // Credential runs: a worker-profile caller reached the execute route.
-  | 'profile_denied';
+  | 'profile_denied'
+  // NOT-703: a standing-admin session tried the assignment-update switch path.
+  | 'standing_admin';
 
 /**
  * NOT-486: typed, identifier-only finalization facts. Every field is an

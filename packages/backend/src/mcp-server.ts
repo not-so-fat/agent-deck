@@ -10,6 +10,7 @@ import {
   AGENT_DECK_PLAYBOOK_PIN_HEADER,
   AGENT_DECK_RECOVERED_SESSION_HEADER,
   AGENT_DECK_RUN_TOKEN_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   countDeckCards,
   ensureGitExcluded,
@@ -176,6 +177,32 @@ function readRunTokenHeader(req: Request): string | undefined {
   const raw = req.headers[AGENT_DECK_RUN_TOKEN_HEADER];
   const value = typeof raw === 'string' ? raw.trim() : '';
   return value || undefined;
+}
+
+/**
+ * NOT-703: the box's admin secret, when a launch client presents it for
+ * standing deck-admin. Returned unvalidated — the backend verifies it
+ * against the admin secret — and forwarded only for bearer-free launch
+ * binds without a run token (never for workers or grant principals).
+ * Never logged, never echoed.
+ */
+function readStandingAdminSecretHeader(req: Request): string | undefined {
+  const raw = req.headers[AGENT_DECK_STANDING_ADMIN_HEADER];
+  const value = typeof raw === 'string' ? raw : '';
+  return value || undefined;
+}
+
+/**
+ * NOT-703: the `standingAdminSecret` connect-deck body field for a
+ * bearer-free launch bind. Present only when the request carries the
+ * standing-admin header and no run-token header.
+ */
+function standingAdminSecretField(req: Request): { standingAdminSecret: string } | Record<string, never> {
+  if (readRunTokenHeader(req)) {
+    return {};
+  }
+  const secret = readStandingAdminSecretHeader(req);
+  return secret ? { standingAdminSecret: secret } : {};
 }
 
 /**
@@ -2368,6 +2395,9 @@ export class AgentDeckMCPServer {
         mcpSessionId: sessionId,
         ...(executionWorkspace ? { executionWorkspace } : {}),
         ...(recoverFromMcpSessionId ? { recoverFromMcpSessionId } : {}),
+        // NOT-703: launch binds are bearer-free by construction; the field
+        // is present only with the header and without a run token.
+        ...standingAdminSecretField(req),
       }),
     });
 
@@ -2414,6 +2444,8 @@ export class AgentDeckMCPServer {
         recoverFromMcpSessionId: presentedSessionId,
         ...(principal ? { grantId: principal.grantId } : {}),
         ...(executionWorkspace ? { executionWorkspace } : {}),
+        // NOT-703: never forwarded for grant-principal recovery.
+        ...(principal ? {} : standingAdminSecretField(req)),
       }),
     });
     const body = (await response.json()) as LaunchConnectResponseBody;
