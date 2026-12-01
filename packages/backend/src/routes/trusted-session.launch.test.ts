@@ -5,6 +5,7 @@ import { AGENT_DECK_SESSION_HEADER } from '@agent-deck/shared';
 
 import { resolveRoutePolicy } from '../trusted-session/route-policy-registry';
 
+import { AuditStore } from '../audit/store';
 import { DatabaseManager } from '../models/database';
 import { registerTrustedSessionRoutes } from '../routes/trusted-session';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
@@ -25,16 +26,18 @@ describe('trusted-session launch routes (NOT-105)', () => {
     const boundDeck = await db.createDeck({ name: 'bound' });
     const otherDeck = await db.createDeck({ name: 'other' });
     const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const audit = new AuditStore(db.getSqliteDatabase());
 
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    fastify.decorate('auditStore', audit);
     registerHttpPolicyHook(fastify);
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.ready();
     servers.push(fastify);
 
-    return { fastify, store, boundDeck, otherDeck };
+    return { fastify, store, audit, boundDeck, otherDeck };
   }
 
   it('connect-deck creates a launch session', async () => {
@@ -191,6 +194,122 @@ describe('trusted-session launch routes (NOT-105)', () => {
       },
     });
     expect(store.getRuntimeSessionRow(launch.sessionId)?.deck_id).toBe(otherDeck.id);
+  });
+
+  describe('standing deck-admin (NOT-703)', () => {
+    const ADMIN_SECRET = 'not703-standing-admin-test-secret-0123456789';
+    let savedAdminSecret: string | undefined;
+
+    function useAdminSecret(value: string | undefined) {
+      if (value === undefined) {
+        delete process.env.AGENT_DECK_ADMIN_SECRET;
+      } else {
+        process.env.AGENT_DECK_ADMIN_SECRET = value;
+      }
+    }
+
+    // NOTE: the ticket names this route `select-deck`; the route at the
+    // cited location (updateAssignment + setRuntimeSessionDeck) is
+    // `bind-workspace` — there is no select-deck route in this codebase.
+    it('bind-workspace updateAssignment from a standing-admin session returns DECK_FIXED', async () => {
+      const { fastify, store, audit, boundDeck, otherDeck } = await buildApp();
+      const launch = store.createRuntimeSession({ deckId: boundDeck.id });
+      store.markSessionStandingAdmin(launch.sessionId);
+
+      const response = await fastify.inject({
+        method: 'POST',
+        url: '/api/trusted-session/bind-workspace',
+        headers: { [AGENT_DECK_SESSION_HEADER]: launch.sessionId },
+        payload: { workspaceRoot: '/nope/x', deckId: otherDeck.id, updateAssignment: true },
+      });
+      expect(response.statusCode).toBe(403);
+      expect(response.json()).toMatchObject({ error_code: 'DECK_FIXED' });
+      expect(store.getRuntimeSessionRow(launch.sessionId)?.deck_id).toBe(boundDeck.id);
+      expect(
+        audit.list({ limit: 10 }).filter((row) => row.event === 'deck.selection_denied'),
+      ).toMatchObject([{ outcome: 'denied', reasonCode: 'standing_admin' }]);
+    });
+
+    it('connect-deck with the correct standing secret marks the session standing admin', async () => {
+      savedAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+      try {
+        useAdminSecret(ADMIN_SECRET);
+        const { fastify, store, boundDeck } = await buildApp();
+        const response = await fastify.inject({
+          method: 'POST',
+          url: '/api/trusted-session/mcp/connect-deck',
+          payload: {
+            deckId: boundDeck.id,
+            mcpSessionId: 'mcp-standing-ok',
+            standingAdminSecret: ADMIN_SECRET,
+          },
+        });
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({
+          success: true,
+          data: { deckId: boundDeck.id, mode: 'agent-admin' },
+        });
+        const sessionId = response.json().data.sessionId as string;
+        expect(store.isSessionStandingAdmin(sessionId)).toBe(true);
+        expect(JSON.stringify(response.json())).not.toContain(ADMIN_SECRET);
+      } finally {
+        useAdminSecret(savedAdminSecret);
+      }
+    });
+
+    it('connect-deck with a wrong secret stays normal and is not an error', async () => {
+      savedAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+      try {
+        useAdminSecret(ADMIN_SECRET);
+        const { fastify, store, boundDeck } = await buildApp();
+        const response = await fastify.inject({
+          method: 'POST',
+          url: '/api/trusted-session/mcp/connect-deck',
+          payload: {
+            deckId: boundDeck.id,
+            mcpSessionId: 'mcp-standing-wrong',
+            standingAdminSecret: 'wrong-secret-value-that-does-not-match-00',
+          },
+        });
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({
+          success: true,
+          data: { deckId: boundDeck.id, mode: 'normal' },
+        });
+        const sessionId = response.json().data.sessionId as string;
+        expect(store.getRuntimeSessionRow(sessionId)?.mode).toBe('normal');
+        expect(store.isSessionStandingAdmin(sessionId)).toBe(false);
+      } finally {
+        useAdminSecret(savedAdminSecret);
+      }
+    });
+
+    it('connect-deck ignores the standing secret on grant sessions', async () => {
+      savedAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+      try {
+        useAdminSecret(ADMIN_SECRET);
+        const { fastify, store, boundDeck } = await buildApp();
+        const response = await fastify.inject({
+          method: 'POST',
+          url: '/api/trusted-session/mcp/connect-deck',
+          payload: {
+            deckId: boundDeck.id,
+            mcpSessionId: 'mcp-standing-grant',
+            grantId: 'ag_test00000000000000000000000001',
+            standingAdminSecret: ADMIN_SECRET,
+          },
+        });
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toMatchObject({
+          success: true,
+          data: { mode: 'normal' },
+        });
+        const sessionId = response.json().data.sessionId as string;
+        expect(store.isSessionStandingAdmin(sessionId)).toBe(false);
+      } finally {
+        useAdminSecret(savedAdminSecret);
+      }
+    });
   });
 
   describe('production deck-switch approval flow (NOT-199)', () => {

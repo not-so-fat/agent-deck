@@ -704,6 +704,108 @@ describe('TrustedSessionStore session deck overrides (NOT-634)', () => {
     });
   });
 
+  describe('standing deck-admin (NOT-703)', () => {
+    it('survives lease expiry across touch and the expiry sweeper', () => {
+      const db = new Database(':memory:');
+      const store = new TrustedSessionStore(db);
+      const session = store.createRuntimeSession({ deckId: 'deck-1' });
+      expect(store.isSessionStandingAdmin(session.sessionId)).toBe(false);
+
+      const standing = store.markSessionStandingAdmin(session.sessionId);
+      expect(standing?.mode).toBe('agent-admin');
+      expect(store.isSessionStandingAdmin(session.sessionId)).toBe(true);
+      expect(store.markSessionStandingAdmin('ses_missing')).toBeNull();
+
+      // Lapse the admin lease: a touch must not demote a standing session.
+      db.prepare('UPDATE runtime_sessions SET admin_expires_at = ? WHERE id = ?').run(
+        '2000-01-01T00:00:00.000Z',
+        session.sessionId,
+      );
+      const touched = store.touchRuntimeSession(session.sessionId);
+      expect(touched?.mode).toBe('agent-admin');
+      expect(store.isSessionStandingAdmin(session.sessionId)).toBe(true);
+
+      // Lapse again: the expiry sweeper must not demote it either.
+      db.prepare('UPDATE runtime_sessions SET admin_expires_at = ? WHERE id = ?').run(
+        '2000-01-01T00:00:00.000Z',
+        session.sessionId,
+      );
+      store.expireStaleSessions();
+      expect(store.getRuntimeSessionRow(session.sessionId)?.mode).toBe('agent-admin');
+      expect(store.isSessionStandingAdmin(session.sessionId)).toBe(true);
+
+      // Control: an ordinary elevation still lapses under the sweeper.
+      const plain = store.createRuntimeSession({ deckId: 'deck-1' });
+      store.elevateSessionToAdmin(plain.sessionId);
+      db.prepare('UPDATE runtime_sessions SET admin_expires_at = ? WHERE id = ?').run(
+        '2000-01-01T00:00:00.000Z',
+        plain.sessionId,
+      );
+      store.expireStaleSessions();
+      expect(store.getRuntimeSessionRow(plain.sessionId)?.mode).toBe('normal');
+    });
+
+    it('downgrade (exit_admin_mode) clears standing admin for the rest of the session', () => {
+      const db = new Database(':memory:');
+      const store = new TrustedSessionStore(db);
+      const session = store.createRuntimeSession({ deckId: 'deck-1' });
+      store.markSessionStandingAdmin(session.sessionId);
+      expect(store.isSessionStandingAdmin(session.sessionId)).toBe(true);
+
+      const downgraded = store.downgradeSessionToNormal(session.sessionId);
+      expect(downgraded?.mode).toBe('normal');
+      expect(store.isSessionStandingAdmin(session.sessionId)).toBe(false);
+
+      const touched = store.touchRuntimeSession(session.sessionId);
+      expect(touched?.mode).toBe('normal');
+      expect(store.isSessionStandingAdmin(session.sessionId)).toBe(false);
+
+      const row = db
+        .prepare('SELECT standing_admin FROM runtime_sessions WHERE id = ?')
+        .get(session.sessionId) as { standing_admin: number };
+      expect(row.standing_admin).toBe(0);
+    });
+
+    it('migrates the standing_admin column onto a pre-existing database without it', () => {
+      const db = new Database(':memory:');
+      db.exec(`
+        CREATE TABLE runtime_sessions (
+          id TEXT PRIMARY KEY,
+          mcp_session_id TEXT,
+          deck_id TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK (mode IN ('normal', 'agent-admin')),
+          last_seen_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          admin_expires_at TEXT,
+          revoked_at TEXT,
+          grant_id TEXT,
+          execution_workspace TEXT
+        );
+      `);
+      db.prepare(
+        `INSERT INTO runtime_sessions
+         (id, mcp_session_id, deck_id, mode, last_seen_at, expires_at, admin_expires_at, revoked_at, grant_id, execution_workspace)
+         VALUES ('ses_legacy', 'mcp-legacy', 'deck-1', 'normal', ?, ?, NULL, NULL, NULL, NULL)`,
+      ).run(new Date().toISOString(), new Date(Date.now() + 3600_000).toISOString());
+
+      const store = new TrustedSessionStore(db);
+
+      const cols = db.pragma('table_info(runtime_sessions)') as Array<{
+        name: string;
+        dflt_value: string | null;
+      }>;
+      expect(cols.some((col) => col.name === 'standing_admin')).toBe(true);
+      // Pre-existing rows default to non-standing and stay readable.
+      expect(store.isSessionStandingAdmin('ses_legacy')).toBe(false);
+      expect(store.getRuntimeSessionRow('ses_legacy')?.deck_id).toBe('deck-1');
+      expect(store.touchRuntimeSession('ses_legacy')?.mode).toBe('normal');
+      // Idempotent: a second open does not fail or duplicate the column.
+      new TrustedSessionStore(db);
+      const reopened = db.pragma('table_info(runtime_sessions)') as Array<{ name: string }>;
+      expect(reopened.filter((col) => col.name === 'standing_admin')).toHaveLength(1);
+    });
+  });
+
   it('reports the principal owning an id lineage (override, runtime row, or unknown)', () => {
     const store = new TrustedSessionStore(new Database(':memory:'));
     store.createRuntimeSession({ deckId: 'deck-a', mcpSessionId: 'mcp-local' });
