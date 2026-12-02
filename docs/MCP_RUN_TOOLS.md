@@ -20,6 +20,16 @@ adapters, run records, ordered events, cancellation, restart recovery, and
 playbook pins. Nothing executes in, clones into, or syncs with the caller's
 sandbox.
 
+## Worker environment: private TMPDIR, workspace for deliverables
+
+Every run gets a private scratch directory,
+`<daemon-tmp>/agent-deck-run-<runId>`, exported to the worker process as
+`TMPDIR`, `TMP`, and `TEMP`. Agent Deck deletes it when the run reaches a
+terminal state (`ended`, `error`, `died`, `canceled`) and sweeps leftovers
+from crashed runs, so test output, venvs, and build scratch never pile up in
+the shared `/tmp`. Anything the run must keep — code, reports, artifacts —
+belongs in the workspace (the run's cwd), never under `$TMPDIR`.
+
 ## Deck and workspace come from the session, not the caller
 
 | | Source | Not from |

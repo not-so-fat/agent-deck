@@ -509,6 +509,7 @@ describe('POST /api/agent-runs validation (NOT-480)', () => {
       tools: 'readonly',
       control: expect.objectContaining({ signal: expect.any(AbortSignal) }),
       runToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+      scratchDir: expect.stringContaining('agent-deck-run-'),
     });
 
     const first = await terminalStatus(app, created.runId);
@@ -526,6 +527,7 @@ describe('POST /api/agent-runs validation (NOT-480)', () => {
       resumedFrom: { runId: created.runId, sessionId: 'ses_1', tools: 'readonly' },
       control: expect.objectContaining({ signal: expect.any(AbortSignal) }),
       runToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+      scratchDir: expect.stringContaining('agent-deck-run-'),
     });
   });
 });

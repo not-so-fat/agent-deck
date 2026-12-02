@@ -21,13 +21,23 @@ export const DAEMON_ONLY_SECRET_ENV_VARS = [
 
 /**
  * A full copy of `base` (default `process.env`) minus the daemon-only
- * secrets. Always a complete env: callers pass it as `env`, which REPLACES
- * the child environment (node spawn and the Claude Agent SDK alike).
+ * secrets, plus `overrides`. The denylist applies after the overrides, so
+ * no caller can re-add a denylisted secret through them. Always a complete
+ * env: callers pass it as `env`, which REPLACES the child environment (node
+ * spawn and the Claude Agent SDK alike).
  */
-export function workerEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function workerEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  overrides?: Record<string, string>,
+): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(base)) {
     if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
       env[key] = value;
     }
   }
@@ -35,4 +45,24 @@ export function workerEnv(base: NodeJS.ProcessEnv = process.env): Record<string,
     delete env[name];
   }
   return env;
+}
+
+/**
+ * NOT-727: the `TMPDIR`/`TMP`/`TEMP` overrides pointing a worker child at
+ * its per-run scratch dir.
+ */
+export function runScratchEnv(scratchDir: string): Record<string, string> {
+  return { TMPDIR: scratchDir, TMP: scratchDir, TEMP: scratchDir };
+}
+
+/**
+ * NOT-727: a worker child's env — `workerEnv` plus the per-run scratch dir
+ * as `TMPDIR`/`TMP`/`TEMP`. An undefined scratch dir (direct adapter use
+ * outside the run service) is plain `workerEnv`.
+ */
+export function runWorkerEnv(
+  scratchDir: string | undefined,
+  base: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return scratchDir ? workerEnv(base, runScratchEnv(scratchDir)) : workerEnv(base);
 }

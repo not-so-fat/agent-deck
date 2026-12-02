@@ -81,7 +81,7 @@ import {
   type RunProcessControl,
   type RunToolsProfile,
 } from './adapter';
-import { workerEnv } from './worker-env';
+import { runWorkerEnv } from './worker-env';
 
 /** Enforcement flags re-verified against this build (`muse exec --help`). */
 export const MUSE_ENFORCEMENT_VERSION_NOTE = 'Muse Code 1.4.25';
@@ -165,11 +165,16 @@ export function museHelpTextSupportsEnforcement(helpText: string, tools: RunTool
  * default permissions. Help text, not a model call.
  */
 export function museEnforcementFlagsSupported(
-  probe: (bin: string, argv: string[]) => { code: number; stdout: string; stderr: string },
+  probe: (
+    bin: string,
+    argv: string[],
+    opts?: { scratchDir?: string },
+  ) => { code: number; stdout: string; stderr: string },
   bin: string,
   tools: RunToolsProfile,
+  opts?: { scratchDir?: string },
 ): boolean {
-  const help = probe(bin, ['exec', '--help']);
+  const help = probe(bin, ['exec', '--help'], opts);
   if (help.code !== 0) {
     return false;
   }
@@ -430,11 +435,24 @@ export function findMuseProjectAgentDeckEntries(
 }
 
 export type MuseProbeResult = { code: number; stdout: string; stderr: string };
-export type MuseProbe = (bin: string, argv: string[]) => MuseProbeResult;
+/** NOT-727: run-tied probes export `opts.scratchDir` as TMPDIR/TMP/TEMP. */
+export type MuseProbe = (
+  bin: string,
+  argv: string[],
+  opts?: { scratchDir?: string },
+) => MuseProbeResult;
 
-export function defaultMuseProbe(bin: string, argv: string[]): MuseProbeResult {
+export function defaultMuseProbe(
+  bin: string,
+  argv: string[],
+  opts?: { scratchDir?: string },
+): MuseProbeResult {
   try {
-    const probed = spawnSync(bin, argv, { encoding: 'utf8', timeout: 15000, env: workerEnv() });
+    const probed = spawnSync(bin, argv, {
+      encoding: 'utf8',
+      timeout: 15000,
+      env: runWorkerEnv(opts?.scratchDir),
+    });
     return { code: probed.status ?? 1, stdout: probed.stdout ?? '', stderr: probed.stderr ?? '' };
   } catch {
     return { code: 127, stdout: '', stderr: '' };
@@ -833,8 +851,8 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
   return {
     id: 'muse',
 
-    async preflight() {
-      const version = probe(bin, ['--version']);
+    async preflight(input?: { scratchDir?: string }) {
+      const version = probe(bin, ['--version'], input);
       if (version.code !== 0) {
         return {
           ok: false,
@@ -872,7 +890,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
 
     profileEnforcement(args: AdapterStartArgs) {
       // 1. The installed build must list every flag the profile needs.
-      if (!museEnforcementFlagsSupported(probe, bin, args.tools)) {
+      if (!museEnforcementFlagsSupported(probe, bin, args.tools, { scratchDir: args.scratchDir })) {
         const needed =
           args.tools === 'readonly'
             ? '--approval-mode, --disable-write, and --sandbox-network'
@@ -975,7 +993,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
           child = spawnFn(bin, argv, {
             cwd: args.cwd,
             ...(args.control ? { control: args.control } : {}),
-            env: { ...workerEnv(), XDG_CONFIG_HOME: workerConfig },
+            env: { ...runWorkerEnv(args.scratchDir), XDG_CONFIG_HOME: workerConfig },
           });
         } catch (error) {
           throw wrapSpawnError(error);

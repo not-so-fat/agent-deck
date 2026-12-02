@@ -123,6 +123,16 @@ export type RunMeta = {
   runTokenHash?: string;
   /** NOT-669: profile denials recorded on this run, oldest first. */
   denials?: RunDenial[];
+  /**
+   * NOT-727: the run's private scratch dir (`<daemonTmp>/agent-deck-run-<runId>`,
+   * mode 0700), exported to the worker as `TMPDIR`/`TMP`/`TEMP` and deleted at
+   * the terminal state. Absent on records written before NOT-727.
+   */
+  scratchDir?: string;
+  /** NOT-727: whether the terminal-state removal deleted `scratchDir`. */
+  scratchRemoved?: boolean;
+  /** NOT-727: why the scratch dir was not removed (removal failure, refusal, or the keep opt-out). */
+  scratchRemoveError?: string;
 };
 
 export type RunInspectState = RunMetaState;

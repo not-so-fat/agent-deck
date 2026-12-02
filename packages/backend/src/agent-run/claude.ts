@@ -30,7 +30,7 @@ import {
   type RunPlaybookPin,
   type RunToolsProfile,
 } from './adapter';
-import { workerEnv } from './worker-env';
+import { runWorkerEnv } from './worker-env';
 import {
   CLAUDE_WORKER_MCP_SERVER,
   CLAUDE_WORKER_PERMISSION_MODE,
@@ -363,8 +363,8 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
         options: {
           cwd: args.cwd,
           // Replaces (not merges) the subprocess env: a full copy minus the
-          // daemon-only secrets.
-          env: workerEnv(),
+          // daemon-only secrets, plus the run's scratch dir as TMPDIR/TMP/TEMP.
+          env: runWorkerEnv(args.scratchDir),
           ...(args.resumeId ? { resume: args.resumeId } : {}),
           settingSources: [...CLAUDE_WORKER_SETTING_SOURCES],
           permissionMode: CLAUDE_WORKER_PERMISSION_MODE,

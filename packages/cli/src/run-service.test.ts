@@ -121,7 +121,13 @@ describe('agent-deck run on the shared run service (NOT-479)', () => {
     expect(errors).toEqual([]);
     expect(code).toBe(0);
     expect(first.starts).toEqual([
-      { cwd, prompt: 'brief', tools: 'readonly', runToken: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      {
+        cwd,
+        prompt: 'brief',
+        tools: 'readonly',
+        runToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+        scratchDir: expect.stringContaining('agent-deck-run-'),
+      },
     ]);
     const runId = runIdFromLog(logs[0]);
     const logPath = path.join(home, 'runs', runId, 'run.jsonl');
@@ -157,6 +163,8 @@ describe('agent-deck run on the shared run service (NOT-479)', () => {
       state: 'ended',
       sessionId: 'thread-1',
       runTokenHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+      scratchDir: expect.stringContaining('agent-deck-run-'),
+      scratchRemoved: true,
     });
 
     // Observe through the CLI poll commands...
@@ -199,6 +207,7 @@ describe('agent-deck run on the shared run service (NOT-479)', () => {
         resumeId: 'thread-1',
         resumedFrom: { runId, sessionId: 'thread-1', tools: 'readonly' },
         runToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+        scratchDir: expect.stringContaining('agent-deck-run-'),
       },
     ]);
     const resumedId = runIdFromLog(logs[0]);
@@ -343,6 +352,7 @@ describe('agent-deck run --playbook-version (NOT-537)', () => {
         tools: 'readonly',
         playbookPin: { playbookId: 'pb_baseline', versionId: VERSION },
         runToken: expect.stringMatching(/^[0-9a-f]{64}$/),
+        scratchDir: expect.stringContaining('agent-deck-run-'),
       },
     ]);
   });

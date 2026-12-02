@@ -54,7 +54,7 @@ export function registerRunTools(host: McpToolHost): void {
   r('start_run', {
     title: 'Start Agent Run',
     description:
-      'Start (or resume with resumeSessionId) one coding-agent run on the Agent Deck host, in the workspace this session was launched for and on this session\'s current deck. Takes no deck or cwd. tools defaults to "readonly"; prepareFinalization needs tools "edit"; playbookVersion pins one playbook version for the run. Returns { runId, state } — follow with get_run.',
+      'Start (or resume with resumeSessionId) one coding-agent run on the Agent Deck host, in the workspace this session was launched for and on this session\'s current deck. Takes no deck or cwd. tools defaults to "readonly"; prepareFinalization needs tools "edit"; playbookVersion pins one playbook version for the run. The worker gets a private TMPDIR that is deleted when the run ends, so deliverables belong in the workspace, not $TMPDIR. Returns { runId, state } — follow with get_run.',
     inputSchema: StartSessionAgentRunRequestSchema,
   }, async (input: StartSessionAgentRunRequest) => {
     if (!executionWorkspace()) {

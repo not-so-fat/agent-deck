@@ -14,11 +14,13 @@
  * launch a real model.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import {
   RUN_CLIENT_PROFILES,
   RUN_SUPPORTED_CLIENTS,
+  type AdapterPreflightInput,
   type AdapterStartArgs,
   type ClientAdapter,
   type RunClient,
@@ -64,9 +66,26 @@ import {
   type RunResumeOrigin,
   type RunStatusInfo,
 } from './records';
+import {
+  cleanupRunScratch,
+  createRunScratchDir,
+  isValidRunScratchId,
+  removeRunScratchDir,
+  scratchDirForRun,
+  shouldKeepRunScratch,
+  sweepRunScratchOrphans,
+  KEEP_RUN_SCRATCH_ENV_VAR,
+} from './scratch';
 
 /** Grace between SIGTERM and SIGKILL for a canceled run's process group. */
 export const RUN_CANCEL_KILL_GRACE_MS = 5000;
+
+/**
+ * NOT-727: delay after a cross-process cancel before the run's scratch dir is
+ * re-deleted. Past the SIGKILL grace the signaled worker is dead and can no
+ * longer recreate the known path, so the second deletion guarantees absence.
+ */
+export const RUN_CANCEL_SCRATCH_RECLEANUP_DELAY_MS = RUN_CANCEL_KILL_GRACE_MS + 1000;
 
 /**
  * Stop one run-owned process group: SIGTERM, then SIGKILL after a grace
@@ -137,6 +156,25 @@ export type AgentRunServiceDeps = {
     versionId: string;
     deckId: string;
   }) => Promise<PlaybookPinResolution>;
+  /**
+   * NOT-727: the daemon's tmp dir; per-run scratch dirs live directly under
+   * it (`<tmpDir>/agent-deck-run-<runId>`). Defaults to `os.tmpdir()`.
+   */
+  tmpDir?: string;
+  /** NOT-727: clock for the scratch orphan sweep's one-hour age gate; defaults to `Date.now`. */
+  scratchNow?: () => number;
+  /**
+   * NOT-727: where scratch lifecycle notes go (kept dirs, sweep outcomes).
+   * Defaults to `console.warn`.
+   */
+  scratchLog?: (message: string) => void;
+  /**
+   * NOT-727: delay after a cross-process cancel before the run's scratch dir
+   * is re-deleted (the signaled worker can recreate the known path during
+   * the kill grace). Defaults to
+   * {@link RUN_CANCEL_SCRATCH_RECLEANUP_DELAY_MS}.
+   */
+  cancelRecleanupDelayMs?: number;
 };
 
 export type AgentRunRequest = {
@@ -281,8 +319,13 @@ export type RunReconciliation = {
 export type RunClientCapability = { client: RunClient } & RunClientProfiles;
 
 export type AgentRunService = {
-  /** Everything a run must prove before it may start (shared with detached starters). */
-  validate(request: AgentRunRequest): Promise<AgentRunValidation>;
+  /**
+   * Everything a run must prove before it may start (shared with detached starters).
+   * NOT-727: `start`/`launch` pass the pre-allocated run's scratch dir so the
+   * Claude client probe is run-tied; standalone callers pass nothing — no run
+   * exists that early — and the probe runs without a run scratch dir.
+   */
+  validate(request: AgentRunRequest, runContext?: AdapterPreflightInput): Promise<AgentRunValidation>;
   /** Client preflight, start plan, record, and stream one validated run to a terminal state. */
   execute(prepared: PreparedRun, launch?: RunLaunchOptions): Promise<AgentRunOutcome>;
   /** validate + execute. */
@@ -329,11 +372,18 @@ type LiveRun = {
   stopped: 'canceled' | 'abandoned' | null;
 };
 
-function recordCanceled(meta: RunMeta, metaPath: string, logPath: string, sessionId: string | null): void {
+function recordCanceled(
+  meta: RunMeta,
+  metaPath: string,
+  logPath: string,
+  sessionId: string | null,
+  scratch: { daemonTmpDir: string; log: (message: string) => void },
+): void {
   const ts = new Date().toISOString();
   appendRunLogLine(logPath, { t: 'canceled', ts, sessionId });
   meta.state = 'canceled';
   meta.canceledAt = ts;
+  cleanupRunScratch(meta, { daemonTmpDir: scratch.daemonTmpDir, log: scratch.log });
   writeRunMeta(metaPath, meta);
 }
 
@@ -356,6 +406,73 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     deps.createAdapter ?? ((client: RunClient) => createRunAdapter(client, deps.adapters));
   const killGroup = deps.killProcessGroup ?? defaultKillProcessGroup;
   const liveRuns = new Map<string, LiveRun>();
+  // NOT-727: per-run scratch lives directly under the daemon tmp dir, so the
+  // existing tmpdir sandbox allowances already cover it.
+  const daemonTmpDir = deps.tmpDir ?? os.tmpdir();
+  const scratchLog = deps.scratchLog ?? ((message: string): void => console.warn(message));
+  // NOT-727: drop a scratch dir no meta.json records yet (a rejection or a
+  // throw before the run record is written). Idempotent: removing an
+  // already-absent dir still reports removed.
+  const dropUnrecordedScratch = (runId: string, scratchDir: string): void => {
+    if (shouldKeepRunScratch()) {
+      scratchLog(
+        `agent-deck run ${runId}: keeping scratch dir ${scratchDir} (${KEEP_RUN_SCRATCH_ENV_VAR}=1)`,
+      );
+      return;
+    }
+    removeRunScratchDir({ daemonTmpDir, runId, scratchDir });
+  };
+  // NOT-727: re-delete one run's scratch dir once a cross-process cancel's
+  // kill grace has passed. The signaled worker can recreate the known path
+  // during the grace, and this service has no completion callback for a
+  // foreign run — so the second deletion, past the SIGKILL point, is what
+  // guarantees absence. Best-effort: failures only log; the orphan sweep is
+  // the final backstop. Skipped entirely under the keep opt-out.
+  const schedulePostCancelScratchCleanup = (runId: string): void => {
+    if (shouldKeepRunScratch()) {
+      return;
+    }
+    const delay = deps.cancelRecleanupDelayMs ?? RUN_CANCEL_SCRATCH_RECLEANUP_DELAY_MS;
+    const timer = setTimeout(() => {
+      try {
+        const { metaPath } = runPaths(deps.homeDir, runId);
+        const read = readRunMeta(metaPath);
+        if (!read.ok) {
+          // The record vanished mid-grace: still drop the known path for
+          // this run id (an invalid id is never derivable, so never deleted).
+          if (isValidRunScratchId(runId)) {
+            removeRunScratchDir({
+              daemonTmpDir,
+              runId,
+              scratchDir: scratchDirForRun(daemonTmpDir, runId),
+            });
+          }
+          return;
+        }
+        const current = read.meta;
+        if (!current.scratchDir) {
+          return;
+        }
+        try {
+          fs.lstatSync(current.scratchDir);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+            // Nothing was recreated: leave the canceled record untouched.
+            return;
+          }
+        }
+        cleanupRunScratch(current, { daemonTmpDir, log: scratchLog });
+        writeRunMeta(metaPath, current);
+      } catch (error) {
+        scratchLog(
+          `agent-deck run ${runId}: post-cancel scratch re-cleanup failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      }
+    }, delay);
+    timer.unref();
+  };
 
   const allocate = (logPath?: string): { runId: string; logPath: string; metaPath: string } => {
     const runId = newRunId();
@@ -363,7 +480,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     return { runId, logPath: resolvedLog, metaPath: metaPathForLog(resolvedLog) };
   };
 
-  const validate: AgentRunService['validate'] = async (request) => {
+  const validate: AgentRunService['validate'] = async (request, runContext) => {
     if (!request.prompt.trim()) {
       return {
         ok: false,
@@ -469,9 +586,11 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     // the Claude Code client must be installed and signed in before any model
     // call (NOT-405). Other clients skip this probe; their adapters own their
     // preflight. Shared by every starter, so all fail closed with the same
-    // one-line remedy instead of an SDK stack trace.
+    // one-line remedy instead of an SDK stack trace. NOT-727: the probe is
+    // run-tied when the starter pre-allocated a scratch dir, so the spawned
+    // `claude auth status` child sees the run's TMPDIR.
     if (request.client === 'claude') {
-      const client = await claudeProbe();
+      const client = await claudeProbe(runContext);
       if (!client.ok) {
         return {
           ok: false,
@@ -511,75 +630,105 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     { request, deck, resumedFrom, launchDeckId }: PreparedRun,
     launch: RunLaunchOptions = {},
   ): Promise<RejectedRun | LaunchedRun> => {
-    const adapter = createAdapter(request.client);
-    const preflight = await adapter.preflight();
-    if (!preflight.ok) {
-      return { kind: 'rejected', code: 'client_unavailable', message: preflight.remedy };
-    }
-    const startArgs: AdapterStartArgs = {
-      cwd: request.cwd,
-      prompt: request.prompt,
-      tools: request.tools,
-      ...(request.resumeId ? { resumeId: request.resumeId } : {}),
-      ...(resumedFrom ? { resumedFrom } : {}),
-      ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
-      ...(launchDeckId ? { launchDeckId } : {}),
-    };
-    const startPlan = adapter.planStart(startArgs);
-    if (!startPlan.ok) {
-      return { kind: 'rejected', code: 'profile_unsupported', message: startPlan.remedy };
-    }
-    // NOT-669: the enforcement gate, for start and resume alike and before
-    // any spawn. An adapter that cannot enforce the requested profile
-    // refuses here with its remedy; nothing is recorded and no process
-    // starts.
-    const enforcement = adapter.profileEnforcement(startArgs);
-    if (!enforcement.ok) {
-      return { kind: 'rejected', code: 'profile_unsupported', message: enforcement.remedy };
-    }
-    if (launch.beforeStart) {
-      const gate = await launch.beforeStart();
-      if (!gate.ok) {
-        return { kind: 'rejected', code: gate.code, message: gate.message };
-      }
-    }
-
+    // NOT-727: the run id and its scratch dir exist before preflight, so
+    // run-tied probes export the scratch dir as TMPDIR/TMP/TEMP. (`start` and
+    // `launch` pre-allocate both even earlier so the validation probe is
+    // run-tied too; the create below is idempotent.) Until the run record is
+    // written, every rejection — and every throw, including a throwing
+    // adapter factory — removes the still-unrecorded dir at once.
     const runId = launch.runId ?? newRunId();
-    const logPath = launch.logPath ?? runPaths(deps.homeDir, runId).logPath;
-    const metaPath = metaPathForLog(logPath);
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    const scratchDir = scratchDirForRun(daemonTmpDir, runId);
+    createRunScratchDir(scratchDir);
+    const drop = (): void => dropUnrecordedScratch(runId, scratchDir);
+    let adapter: ClientAdapter;
+    let startArgs: AdapterStartArgs;
+    let meta: RunMeta;
+    let logPath: string;
+    let metaPath: string;
+    try {
+      adapter = createAdapter(request.client);
+      const preflight = await adapter.preflight({ scratchDir });
+      if (!preflight.ok) {
+        drop();
+        return { kind: 'rejected', code: 'client_unavailable', message: preflight.remedy };
+      }
+      startArgs = {
+        cwd: request.cwd,
+        prompt: request.prompt,
+        tools: request.tools,
+        ...(request.resumeId ? { resumeId: request.resumeId } : {}),
+        ...(resumedFrom ? { resumedFrom } : {}),
+        ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
+        ...(launchDeckId ? { launchDeckId } : {}),
+        scratchDir,
+      };
+      const startPlan = adapter.planStart(startArgs);
+      if (!startPlan.ok) {
+        drop();
+        return { kind: 'rejected', code: 'profile_unsupported', message: startPlan.remedy };
+      }
+      // NOT-669: the enforcement gate, for start and resume alike and before
+      // any spawn. An adapter that cannot enforce the requested profile
+      // refuses here with its remedy; nothing is recorded and no process
+      // starts.
+      const enforcement = adapter.profileEnforcement(startArgs);
+      if (!enforcement.ok) {
+        drop();
+        return { kind: 'rejected', code: 'profile_unsupported', message: enforcement.remedy };
+      }
+      if (launch.beforeStart) {
+        const gate = await launch.beforeStart();
+        if (!gate.ok) {
+          drop();
+          return { kind: 'rejected', code: gate.code, message: gate.message };
+        }
+      }
 
-    const canonical = canonicalCwd(request.cwd);
-    // NOT-669: a fresh unguessable worker token for this launch/resume —
-    // always, including custom-`--log` runs (unlike resume provenance, which
-    // cannot discover those records, worker enforcement must reach every
-    // headless run, so the token pointer below makes custom locations
-    // resolvable). The record keeps only the hash; the plaintext travels to
-    // the adapter only.
-    const runToken = mintRunToken();
-    startArgs.runToken = runToken;
-    const meta: RunMeta = {
-      runId,
-      deck: deck.id,
-      deckName: deck.name,
-      client: request.client,
-      tools: request.tools,
-      cwd: request.cwd,
-      ...(canonical ? { canonicalCwd: canonical } : {}),
-      pid: launch.pid ?? process.pid,
-      startedAt: new Date().toISOString(),
-      state: 'running',
-      ...(startPlan.trustOverride ? { trustOverride: true as const } : {}),
-      ...(resumedFrom ? { resumedFrom } : {}),
-      ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
-      ...(request.startedBySessionId ? { startedBySessionId: request.startedBySessionId } : {}),
-      runTokenHash: hashRunToken(runToken),
-    };
-    writeRunMeta(metaPath, meta);
-    // NOT-669: the token pointer makes this run resolvable from its worker
-    // token whatever the record location — without it a custom-`--log` run
-    // would reach the MCP server as an unenforced leader session.
-    writeRunTokenPointer(deps.homeDir, hashRunToken(runToken), runId, metaPath);
+      logPath = launch.logPath ?? runPaths(deps.homeDir, runId).logPath;
+      metaPath = metaPathForLog(logPath);
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+
+      const canonical = canonicalCwd(request.cwd);
+      // NOT-669: a fresh unguessable worker token for this launch/resume —
+      // always, including custom-`--log` runs (unlike resume provenance, which
+      // cannot discover those records, worker enforcement must reach every
+      // headless run, so the token pointer below makes custom locations
+      // resolvable). The record keeps only the hash; the plaintext travels to
+      // the adapter only.
+      const runToken = mintRunToken();
+      startArgs.runToken = runToken;
+      meta = {
+        runId,
+        deck: deck.id,
+        deckName: deck.name,
+        client: request.client,
+        tools: request.tools,
+        cwd: request.cwd,
+        ...(canonical ? { canonicalCwd: canonical } : {}),
+        pid: launch.pid ?? process.pid,
+        startedAt: new Date().toISOString(),
+        state: 'running',
+        ...(startPlan.trustOverride ? { trustOverride: true as const } : {}),
+        ...(resumedFrom ? { resumedFrom } : {}),
+        ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
+        ...(request.startedBySessionId ? { startedBySessionId: request.startedBySessionId } : {}),
+        runTokenHash: hashRunToken(runToken),
+        scratchDir,
+      };
+      writeRunMeta(metaPath, meta);
+      // NOT-669: the token pointer makes this run resolvable from its worker
+      // token whatever the record location — without it a custom-`--log` run
+      // would reach the MCP server as an unenforced leader session.
+      writeRunTokenPointer(deps.homeDir, hashRunToken(runToken), runId, metaPath);
+    } catch (error) {
+      // The run never started streaming, so no terminal state will ever clean
+      // the scratch dir: remove the still-untracked dir at once, then
+      // rethrow. (If the token-pointer write above is what threw, a `running`
+      // record exists naming the dir; reconciliation later moves it to `died`
+      // and the absent dir then records as removed.)
+      drop();
+      throw error;
+    }
 
     const live: LiveRun = {
       meta,
@@ -611,16 +760,27 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           appendRunLogLine(logPath, line);
         }
       };
-      const stoppedResult = (): FinishedRun => ({
-        kind: 'finished',
-        runId,
-        logPath,
-        metaPath,
-        state: live.stopped === 'canceled' ? 'canceled' : 'died',
-        sessionId,
-        receiptMismatch: null,
-        failure: null,
-      });
+      const stoppedResult = (): FinishedRun => {
+        if (live.stopped === 'canceled') {
+          // NOT-727: cancel deletes the scratch dir before aborting the
+          // worker, so a worker that recreates the known path during the
+          // termination window would otherwise leave it behind. The stream
+          // ends only after the worker stopped, so clean up a second time
+          // here: the final state guarantees absence.
+          cleanupRunScratch(meta, { daemonTmpDir, log: scratchLog });
+          writeRunMeta(metaPath, meta);
+        }
+        return {
+          kind: 'finished',
+          runId,
+          logPath,
+          metaPath,
+          state: live.stopped === 'canceled' ? 'canceled' : 'died',
+          sessionId,
+          receiptMismatch: null,
+          failure: null,
+        };
+      };
 
       let sessionId: string | null = request.resumeId ?? null;
       let metaSessionWritten = false;
@@ -701,6 +861,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         if (sessionId) {
           meta.sessionId = sessionId;
         }
+        cleanupRunScratch(meta, { daemonTmpDir, log: scratchLog });
         writeRunMeta(metaPath, meta);
         return {
           kind: 'finished',
@@ -726,6 +887,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       if (sessionId) {
         meta.sessionId = sessionId;
       }
+      cleanupRunScratch(meta, { daemonTmpDir, log: scratchLog });
       writeRunMeta(metaPath, meta);
       return {
         kind: 'finished',
@@ -766,8 +928,11 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     return begun.kind === 'rejected' ? begun : begun.completion;
   };
 
-  const prepare = async (request: AgentRunRequest): Promise<PreparedRun | RejectedRun> => {
-    const validation = await validate(request);
+  const prepare = async (
+    request: AgentRunRequest,
+    runContext?: AdapterPreflightInput,
+  ): Promise<PreparedRun | RejectedRun> => {
+    const validation = await validate(request, runContext);
     if (!validation.ok) {
       return { kind: 'rejected', code: validation.code, message: validation.error };
     }
@@ -779,16 +944,57 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     };
   };
 
+  /**
+   * NOT-727: validate, then delegate, with the run id and its scratch dir
+   * allocated first — so the validation probe (the spawned `claude auth
+   * status` for claude runs) is run-tied and sees the run's TMPDIR. A
+   * validation rejection or throw drops the still-unrecorded dir at once;
+   * the delegate re-derives the same dir idempotently and owns it from
+   * there (it drops it on its own rejections and throws, and records it in
+   * meta.json on success). The delegated call is wrapped too: a throw from
+   * `next` — for example a throwing adapter factory before the delegate's
+   * own drop handler exists — still drops the pre-allocated dir instead of
+   * leaking it until the orphan sweep's age threshold.
+   */
+  const startWithScratch = async <T>(
+    request: AgentRunRequest,
+    launch: RunLaunchOptions | undefined,
+    next: (prepared: PreparedRun, launchWithId: RunLaunchOptions) => Promise<RejectedRun | T>,
+  ): Promise<RejectedRun | T> => {
+    const runId = launch?.runId ?? newRunId();
+    const scratchDir = scratchDirForRun(daemonTmpDir, runId);
+    createRunScratchDir(scratchDir);
+    let prepared: PreparedRun | RejectedRun;
+    try {
+      prepared = await prepare(request, { scratchDir });
+    } catch (error) {
+      dropUnrecordedScratch(runId, scratchDir);
+      throw error;
+    }
+    if ('kind' in prepared) {
+      dropUnrecordedScratch(runId, scratchDir);
+      return prepared;
+    }
+    try {
+      return await next(prepared, { ...launch, runId });
+    } catch (error) {
+      dropUnrecordedScratch(runId, scratchDir);
+      throw error;
+    }
+  };
+
   return {
     validate,
     execute,
     async start(request, launch) {
-      const prepared = await prepare(request);
-      return 'kind' in prepared ? prepared : execute(prepared, launch);
+      return startWithScratch(request, launch, (prepared, launchWithId) =>
+        execute(prepared, launchWithId),
+      );
     },
     async launch(request, launch) {
-      const prepared = await prepare(request);
-      return 'kind' in prepared ? prepared : begin(prepared, launch);
+      return startWithScratch(request, launch, (prepared, launchWithId) =>
+        begin(prepared, launchWithId),
+      );
     },
     allocate,
     status: (runId) => collectRunStatus(runId, deps.homeDir),
@@ -812,7 +1018,10 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       }
       if (live && !live.stopped) {
         live.stopped = 'canceled';
-        recordCanceled(live.meta, live.metaPath, live.logPath, live.sessionId);
+        recordCanceled(live.meta, live.metaPath, live.logPath, live.sessionId, {
+          daemonTmpDir,
+          log: scratchLog,
+        });
         live.controller.abort();
         if (live.meta.pgid !== undefined) {
           killGroup(live.meta.pgid);
@@ -836,8 +1045,16 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       }
       // Live under another process: cancel only through the group it recorded.
       if (meta.pgid !== undefined && isRunPidAlive(meta.pgid, meta.pgidStartedAt ?? meta.startedAt)) {
-        recordCanceled(meta, metaPath, logPath, meta.sessionId ?? log.lastSessionId);
+        recordCanceled(meta, metaPath, logPath, meta.sessionId ?? log.lastSessionId, {
+          daemonTmpDir,
+          log: scratchLog,
+        });
         killGroup(meta.pgid);
+        // NOT-727: the worker can recreate the known scratch path during the
+        // kill grace, and this service has no completion callback for a
+        // foreign run — re-delete past the SIGKILL point instead. (The
+        // in-process branch re-cleans when its stream completes.)
+        schedulePostCancelScratchCleanup(runId);
         return { kind: 'canceled' };
       }
       return { kind: 'not_cancelable' };
@@ -847,7 +1064,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       try {
         entries = fs.readdirSync(runsRoot(deps.homeDir));
       } catch {
-        return [];
+        entries = [];
       }
       const reconciled: RunReconciliation[] = [];
       for (const runId of entries.sort()) {
@@ -870,8 +1087,22 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           killGroup(meta.pgid);
           orphanSignaled = true;
         }
-        writeRunMeta(metaPath, { ...meta, state });
+        const next = { ...meta, state };
+        cleanupRunScratch(next, { daemonTmpDir, log: scratchLog });
+        writeRunMeta(metaPath, next);
         reconciled.push({ runId, state, orphanSignaled });
+      }
+      // NOT-727: the same pass sweeps scratch orphans left by crashes and
+      // daemon restarts (best-effort; failures never fail reconciliation).
+      try {
+        sweepRunScratchOrphans({
+          daemonTmpDir,
+          homeDir: deps.homeDir,
+          ...(deps.scratchNow ? { now: deps.scratchNow } : {}),
+          log: scratchLog,
+        });
+      } catch {
+        // Best effort only.
       }
       return reconciled;
     },

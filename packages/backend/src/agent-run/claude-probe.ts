@@ -6,14 +6,23 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { workerEnv } from './worker-env';
+import { runWorkerEnv } from './worker-env';
 
 /** Outcome of the Claude Code client probe: installed and signed in, or why not. */
 export type ClaudeClientStatus =
   | { ok: true }
   | { ok: false; reason: 'not-installed' | 'not-signed-in' };
 
-export type ClaudeClientProbe = () => Promise<ClaudeClientStatus> | ClaudeClientStatus;
+/**
+ * NOT-727: a run-tied probe call passes the run's scratch dir, which the
+ * probe child sees as `TMPDIR`/`TMP`/`TEMP`. The run service's `start` and
+ * `launch` pre-allocate the scratch dir so their validation probe is
+ * run-tied; standalone `validate` and capability discovery pass nothing —
+ * no run exists that early.
+ */
+export type ClaudeClientProbe = (
+  input?: { scratchDir?: string },
+) => Promise<ClaudeClientStatus> | ClaudeClientStatus;
 
 /** The one fix command both preflight remedies name. Verified against `claude auth --help`. */
 export const CLAUDE_AUTH_LOGIN_COMMAND = 'claude auth login';
@@ -62,7 +71,9 @@ export function claudeAuthStatusShowsLogin(stdout: string): boolean {
  * logged out, unparseable output, a hung or crashed `claude` — reads as
  * not signed in; re-running the login is the remedy in every case.
  */
-export async function defaultClaudeClientProbe(): Promise<ClaudeClientStatus> {
+export async function defaultClaudeClientProbe(input?: {
+  scratchDir?: string;
+}): Promise<ClaudeClientStatus> {
   const claudePath = findExecutableOnPath('claude');
   if (!claudePath) {
     return { ok: false, reason: 'not-installed' };
@@ -75,7 +86,7 @@ export async function defaultClaudeClientProbe(): Promise<ClaudeClientStatus> {
       encoding: 'utf8',
       timeout: 15_000,
       stdio: ['ignore', 'pipe', 'ignore'],
-      env: workerEnv(),
+      env: runWorkerEnv(input?.scratchDir),
     });
     return claudeAuthStatusShowsLogin(out)
       ? { ok: true }

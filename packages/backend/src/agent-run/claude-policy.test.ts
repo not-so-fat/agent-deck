@@ -425,6 +425,16 @@ describe('claude tool-call decisions (NOT-672)', () => {
     expect(isEditFileWriteInScope('/etc/hostname', edit)).toBe(false);
   });
 
+  it('NOT-727: the tmp allowance is still the daemon tmpdir, covering per-run scratch beneath it', () => {
+    const edit = CTX('edit');
+    // An edit worker can still write /tmp paths when the daemon tmpdir is /tmp...
+    expect(isEditFileWriteInScope('/tmp/tool-output.txt', { ...edit, tmpDir: '/tmp' })).toBe(true);
+    // ...and the per-run scratch dir under the daemon tmpdir is allowed with no policy widening.
+    expect(
+      isEditFileWriteInScope(path.join(edit.tmpDir, 'agent-deck-run-run-1', 'out.txt'), edit),
+    ).toBe(true);
+  });
+
   it('readonly denies subagents, tasks, and Monitor; edit allows them', () => {
     for (const tool of ['Agent', 'Monitor', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList']) {
       expect(decideClaudeToolCall(tool, {}, CTX('readonly'))).toMatchObject({ decision: 'deny', kind: 'client_tool' });

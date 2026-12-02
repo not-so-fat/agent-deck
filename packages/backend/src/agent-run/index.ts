@@ -12,6 +12,7 @@ export * from './cursor';
 export * from './muse';
 export * from './provenance';
 export * from './records';
+export * from './scratch';
 export * from './service';
 export * from './worker-env';
 // Named (not `export *`): `RUN_TOOL_PROFILES`/`RunToolsProfile` already come
