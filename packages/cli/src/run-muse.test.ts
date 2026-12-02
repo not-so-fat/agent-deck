@@ -34,6 +34,26 @@
  * login <server>` is the OAuth login command; the agent-deck entry is named
  * `agent-deck`), `muse config --help` (profiles live in enterprise plane
  * documents, not user settings).
+ *
+ * Isolated trust (NOT-735): Muse Code 1.4.25 (1.4.25-R9361.1) withholds
+ * EVERY MCP server at startup in an untrusted workspace — the session log
+ * records `mcp.startup` status "MCP startup withheld N servers: workspace
+ * is untrusted." (never on stdout/stderr) and the worker has only `muse.*`
+ * tools, so `get_session_context` is unavailable. Observed cause: a
+ * production `start_run` Muse worker (run entry discovered —
+ * `mcp.config.resolve` showed `server_count=1` from user settings —
+ * `trust.resolve` `untrusted` via `missing_store`) whose model reported
+ * Agent Deck MCP absent; reproduced in-sandbox with `--provider echo`
+ * (the withhold is observable without provider, network, or credentials).
+ * User-settings entries and `-c` host-admitted entries are withheld alike;
+ * only a trusted workspace loads them, and `disabledMcpjsonServers` is not
+ * a user setting (startup reports it `unknown_member`), so project
+ * suppression cannot come from settings. The worker config therefore also
+ * carries an isolated `trust.json` trusting ONLY the run cwd (host trust
+ * untouched, no `--trust-workspace` flag in argv), and the profile gate
+ * fails closed on any project `.mcp.json` server (foreign or same-name
+ * `agent-deck`, which would shadow the token-bearing run entry) or
+ * unparseable project file. planStart records `trustOverride: true`.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -48,6 +68,7 @@ import {
   buildMuseArgv,
   buildMuseWorkerMcpEntry,
   buildMuseWorkerSettingsDocument,
+  buildMuseWorkerTrustDocument,
   cleanupMuseWorkerConfig,
   createMuseAdapter,
   createRunAdapter,
@@ -63,6 +84,7 @@ import {
   museEventsFromLine,
   museHelpTextSupportsEnforcement,
   museNoticeFromStderr,
+  museWorkerTrustPaths,
   setupMuseWorkerConfig,
   type MuseFileReader,
   type MuseLineContext,
@@ -767,16 +789,17 @@ describe('muse preflight and trust (NOT-407)', () => {
     expect(deps.calls).toHaveLength(1);
   });
 
-  it('a successful run records no trustOverride in meta.json', async () => {
+  it('a successful run records trustOverride in meta.json (isolated trust, NOT-735)', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir);
 
     expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
 
+    // Trust comes from the isolated worker trust.json, never from argv.
     expect(deps.calls[0].argv).not.toContain('--trust-workspace');
     expect(deps.calls[0].argv).not.toContain('--yolo');
-    expect(readMeta(logPathFromStdout())).not.toHaveProperty('trustOverride');
+    expect(readMeta(logPathFromStdout())).toMatchObject({ trustOverride: true });
   });
 });
 
@@ -940,7 +963,7 @@ describe('muse line parser edges (NOT-407)', () => {
     expect(await adapter.preflight()).toEqual({ ok: true });
     expect(adapter.planStart({ cwd: '/tmp/x', prompt: 'p', tools: 'readonly' })).toEqual({
       ok: true,
-      trustOverride: false,
+      trustOverride: true,
     });
   });
 });
@@ -1063,26 +1086,37 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
     }
   });
 
-  it('a project config with a foreign MCP server does not block start or resume: the untrusted worker never loads it', async () => {
-    for (const extra of [[], ['--resume', MUSE_SESSION_ID]] as string[][]) {
-      const cwd = makeDir('agent-deck-muse-cwd-');
-      const homeDir = makeDir('agent-deck-muse-home-');
-      const deps = makeDeps(cwd, homeDir, {
-        enforceProfile: true,
-        readFile: fakeMuseReadFile(cwd, {
-          projectSettings: JSON.stringify({
-            mcpServers: { 'agent-deck': { type: 'http', url: 'http://127.0.0.1:1110/mcp' }, other: {} },
+  it('a project config with a foreign MCP server fails closed on start and resume (NOT-735)', async () => {
+    // The worker cwd is trusted in the isolated config (or the run entry is
+    // withheld), so a foreign project server would load alongside the run
+    // entry — the gate rejects before spawn for both profiles.
+    for (const tools of ['readonly', 'edit'] as const) {
+      for (const extra of [[], ['--resume', MUSE_SESSION_ID]] as string[][]) {
+        const cwd = makeDir('agent-deck-muse-cwd-');
+        const homeDir = makeDir('agent-deck-muse-home-');
+        const deps = makeDeps(cwd, homeDir, {
+          enforceProfile: true,
+          readFile: fakeMuseReadFile(cwd, {
+            projectSettings: JSON.stringify({
+              mcpServers: {
+                'agent-deck': { type: 'http', url: 'http://127.0.0.1:1110/mcp' },
+                other: {},
+              },
+            }),
           }),
-        }),
-      });
+        });
 
-      expect(await runRunCommand(museArgs(cwd, extra), deps)).toBe(0);
-      expect(deps.calls).toHaveLength(1);
-      // The worker is never trusted, so project .mcp.json entries never load.
-      expect(deps.calls[0].argv).not.toContain('--trust-workspace');
-      expect(deps.calls[0].argv).not.toContain('--yolo');
-      logs = [];
-      errors = [];
+        const code = await runRunCommand(museArgs(cwd, [...extra, '--tools', tools]), deps);
+
+        expect(code).not.toBe(0);
+        expect(deps.calls).toHaveLength(0);
+        expect(errors.join('\n')).toMatch(/MCP isolation unavailable/);
+        expect(errors.join('\n')).toMatch(/"other"/);
+        expect(errors.join('\n')).toMatch(/no process was started/i);
+        expect(fs.existsSync(path.join(homeDir, 'runs'))).toBe(false);
+        logs = [];
+        errors = [];
+      }
     }
   });
 
@@ -1111,34 +1145,64 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
     ]);
   });
 
-  it('a project agent-deck entry does not block start or resume: the untrusted worker never loads it', async () => {
-    for (const extra of [[], ['--resume', MUSE_SESSION_ID]] as string[][]) {
-      const cwd = makeDir('agent-deck-muse-cwd-');
-      const homeDir = makeDir('agent-deck-muse-home-');
-      const deps = makeDeps(cwd, homeDir, {
-        enforceProfile: true,
-        readFile: fakeMuseReadFile(cwd, { projectSettings: SETTINGS_WITH_ENTRY }),
-      });
+  it('a project agent-deck entry fails closed on start and resume: it would shadow the run entry (NOT-735)', async () => {
+    // Same-name project entries shadow the user entry in a trusted
+    // workspace, and the worker cwd IS trusted in the isolated config — so
+    // a project entry would replace the run's token-bearing entry and the
+    // worker would connect without its run token and effective profile.
+    for (const tools of ['readonly', 'edit'] as const) {
+      for (const extra of [[], ['--resume', MUSE_SESSION_ID]] as string[][]) {
+        const cwd = makeDir('agent-deck-muse-cwd-');
+        const homeDir = makeDir('agent-deck-muse-home-');
+        const deps = makeDeps(cwd, homeDir, {
+          enforceProfile: true,
+          readFile: fakeMuseReadFile(cwd, { projectSettings: SETTINGS_WITH_ENTRY }),
+        });
 
-      expect(await runRunCommand(museArgs(cwd, extra), deps)).toBe(0);
-      expect(deps.calls).toHaveLength(1);
-      // The worker is never trusted, so project .mcp.json entries never load.
-      expect(deps.calls[0].argv).not.toContain('--trust-workspace');
-      expect(deps.calls[0].argv).not.toContain('--yolo');
-      logs = [];
-      errors = [];
+        const code = await runRunCommand(museArgs(cwd, [...extra, '--tools', tools]), deps);
+
+        expect(code).not.toBe(0);
+        expect(deps.calls).toHaveLength(0);
+        expect(errors.join('\n')).toMatch(/MCP isolation unavailable/);
+        expect(errors.join('\n')).toMatch(/"agent-deck"/);
+        expect(errors.join('\n')).toMatch(/run token and effective profile/);
+        expect(errors.join('\n')).toMatch(/no process was started/i);
+        expect(fs.existsSync(path.join(homeDir, 'runs'))).toBe(false);
+        logs = [];
+        errors = [];
+      }
     }
   });
 
-  it('the per-run worker config carries no persisted trust (settings.json and auth.json only)', () => {
+  it('an unparseable project config fails closed: it cannot be proven isolated (NOT-735)', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      enforceProfile: true,
+      readFile: fakeMuseReadFile(cwd, { projectSettings: 'not json {' }),
+    });
+
+    const code = await runRunCommand(museArgs(cwd), deps);
+
+    expect(code).not.toBe(0);
+    expect(deps.calls).toHaveLength(0);
+    expect(errors.join('\n')).toMatch(/MCP isolation unavailable/);
+    expect(errors.join('\n')).toMatch(/unparseable/);
+    expect(fs.existsSync(path.join(homeDir, 'runs'))).toBe(false);
+  });
+
+  it('the per-run worker config trusts only the run cwd (settings.json, trust.json, and auth.json)', () => {
     const configHome = makeDir('agent-deck-muse-worker-config-');
     setupMuseWorkerConfig({
       configHome,
       settingsDocument: buildMuseWorkerSettingsDocument(buildMuseWorkerMcpEntry({ workspaceRoot: '/w' })),
+      trustDocument: buildMuseWorkerTrustDocument(museWorkerTrustPaths('/w')),
     });
     const entries = fs.readdirSync(path.join(configHome, 'muse')).sort();
-    expect(entries.filter((name) => name !== 'auth.json')).toEqual(['settings.json']);
-    expect(entries).not.toContain('trust.json');
+    expect(entries).toEqual(['settings.json', 'trust.json']);
+    expect(
+      JSON.parse(fs.readFileSync(path.join(configHome, 'muse', 'trust.json'), 'utf8')),
+    ).toEqual({ schema_version: 1, projects: { '/w': { decision: 'trusted' } } });
   });
 
   it('project agent-deck entries are found up the tree and unparseable files stay foreign', () => {
@@ -1193,7 +1257,7 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
         playbookPin: { playbookId: 'pb', versionId: 'v' },
         launchDeckId: 'deck-other',
       }),
-    ).toEqual({ ok: true, trustOverride: false });
+    ).toEqual({ ok: true, trustOverride: true });
   });
 });
 
@@ -1243,16 +1307,51 @@ describe('muse worker MCP identity (NOT-671)', () => {
     const document = buildMuseWorkerSettingsDocument(
       buildMuseWorkerMcpEntry({ workspaceRoot: '/w' }),
     );
+    const trustDocument = buildMuseWorkerTrustDocument(museWorkerTrustPaths('/w'));
 
-    expect(setupMuseWorkerConfig({ configHome, settingsDocument: document, authText: AUTH_JSON })).toBe(
-      configHome,
-    );
+    expect(
+      setupMuseWorkerConfig({ configHome, settingsDocument: document, trustDocument, authText: AUTH_JSON }),
+    ).toBe(configHome);
     expect(JSON.parse(fs.readFileSync(path.join(configHome, 'muse', 'settings.json'), 'utf8'))).toEqual(
       document,
+    );
+    expect(JSON.parse(fs.readFileSync(path.join(configHome, 'muse', 'trust.json'), 'utf8'))).toEqual(
+      trustDocument,
     );
     expect(fs.readFileSync(path.join(configHome, 'muse', 'auth.json'), 'utf8')).toBe(AUTH_JSON);
     cleanupMuseWorkerConfig(configHome);
     expect(fs.existsSync(configHome)).toBe(false);
+  });
+
+  it('trust paths cover a symlinked cwd twice and a plain cwd once (NOT-735)', () => {
+    const real = makeDir('agent-deck-muse-real-');
+    // Portable: os.tmpdir() itself may be symlinked (macOS /var), so the
+    // "plain" dir expects the unique resolved/real pair, whatever it is.
+    expect(museWorkerTrustPaths(real).sort()).toEqual(
+      [...new Set([real, fs.realpathSync(real)])].sort(),
+    );
+    const linkParent = makeDir('agent-deck-muse-linkparent-');
+    const link = path.join(linkParent, 'w');
+    fs.symlinkSync(real, link);
+    expect(museWorkerTrustPaths(link).sort()).toEqual(
+      [...new Set([link, fs.realpathSync(real)])].sort(),
+    );
+    expect(museWorkerTrustPaths(link)).toHaveLength(2);
+    // A missing cwd never throws: the resolved form is trusted.
+    expect(museWorkerTrustPaths(path.join(linkParent, 'gone'))).toEqual([
+      path.join(linkParent, 'gone'),
+    ]);
+  });
+
+  it('the trust document trusts only the given paths with schema_version 1 (NOT-735)', () => {
+    expect(buildMuseWorkerTrustDocument(['/w'])).toEqual({
+      schema_version: 1,
+      projects: { '/w': { decision: 'trusted' } },
+    });
+    expect(buildMuseWorkerTrustDocument(['/a', '/b'])).toEqual({
+      schema_version: 1,
+      projects: { '/a': { decision: 'trusted' }, '/b': { decision: 'trusted' } },
+    });
   });
 
   it('start spawns with XDG_CONFIG_HOME pointed at a cleaned-up worker config', async () => {

@@ -1,5 +1,5 @@
 /**
- * Muse adapter for `agent-deck run` (NOT-407; worker-profile enforcement NOT-671).
+ * Muse adapter for `agent-deck run` (NOT-407; worker-profile enforcement NOT-671; isolated trust NOT-735).
  *
  * Drives `muse exec --json` (start) and `muse exec --json --session-id <id>`
  * (resume) as a child process and maps the JSONL stream onto normalized
@@ -46,12 +46,24 @@
  *   ONLY the run's `agent-deck` entry (daemon URL plus the workspace,
  *   launch-deck, playbook-pin, and worker-token headers), with the real
  *   `muse/auth.json` copied in so sign-in survives the isolation. Sessions
- *   live outside the config home, so resume is unaffected. A project
- *   `.mcp.json` (cwd up to the filesystem root) defining any non-`agent-deck`
- *   server is allowed, and so is a project `agent-deck` entry: same-name project entries shadow the user entry only in a
- *   trusted workspace, and a worker is never trusted (no `--trust-workspace`
- *   in argv, no persisted trust in the per-run config, which holds only
- *   settings.json and auth.json).
+ *   live outside the config home, so resume is unaffected.
+ * - Isolated trust (NOT-735): Muse Code 1.4.25 withholds EVERY MCP server at
+ *   startup in an untrusted workspace — the session log records
+ *   `mcp.startup` status "MCP startup withheld N servers: workspace is
+ *   untrusted." (never on stdout/stderr) and the worker has only `muse.*`
+ *   tools. User-settings entries and `-c` host-admitted entries are withheld
+ *   alike (both verified with `--provider echo`); only a trusted workspace
+ *   loads them. The worker config therefore also carries an isolated
+ *   `muse/trust.json` trusting ONLY the run cwd — the host trust store is
+ *   never read or written, and no `--trust-workspace`/`--yolo` flag appears
+ *   in argv. A trusted workspace WOULD load project `.mcp.json` servers, so
+ *   the profile gate fails closed before spawn when any project config in
+ *   the chain (cwd up to the filesystem root) defines a server: a foreign
+ *   server would be workspace-controlled code, and a project `agent-deck`
+ *   entry would shadow the run's token-bearing user entry by same-name
+ *   precedence, dropping the run token and effective profile. Unparseable
+ *   project files fail closed too. planStart records `trustOverride: true`
+ *   (Cursor precedent).
  * - Signed-in preflight is `providers.meta` in the Muse auth file (or
  *   META_API_KEY), which makes no model call; there is no `login status`
  *   subcommand.
@@ -292,8 +304,44 @@ export function buildMuseWorkerSettingsDocument(
 }
 
 /**
- * Write the per-run worker config (NOT-671): `<configHome>/muse/settings.json`
- * holding only the run's entry, plus `<configHome>/muse/auth.json` when the
+ * Canonical trust paths for the run cwd (NOT-735): Muse matches the trust
+ * store against the canonical workspace path, so both the resolved and the
+ * real path are trusted when they differ (a symlinked cwd, e.g. /tmp on
+ * macOS), and a single row otherwise. Never throws: an unresolvable cwd is
+ * trusted by its resolved form (the run service already proved it is a
+ * directory before the adapter runs).
+ */
+export function museWorkerTrustPaths(cwd: string): string[] {
+  const resolved = path.resolve(cwd);
+  let real = resolved;
+  try {
+    real = fs.realpathSync(resolved);
+  } catch {
+    real = resolved;
+  }
+  return real === resolved ? [resolved] : [resolved, real];
+}
+
+/**
+ * Full `muse/trust.json` document trusting ONLY the given paths (NOT-735).
+ * The schema version is the exact value Muse requires; `decision` accepts
+ * only `trusted`/`untrusted`. Isolated to the per-run worker config — the
+ * host trust store is never read or written.
+ */
+export function buildMuseWorkerTrustDocument(paths: string[]): Record<string, unknown> {
+  const projects: Record<string, { decision: string }> = {};
+  for (const trustPath of paths) {
+    projects[trustPath] = { decision: 'trusted' };
+  }
+  return { schema_version: 1, projects };
+}
+
+/**
+ * Write the per-run worker config (NOT-671; trust NOT-735):
+ * `<configHome>/muse/settings.json` holding only the run's entry,
+ * `<configHome>/muse/trust.json` trusting only the run cwd (load-bearing:
+ * without it Muse 1.4.25 withholds the run entry at startup and the worker
+ * has no Agent Deck tools), plus `<configHome>/muse/auth.json` when the
  * caller passes the real auth text through, so sign-in survives the
  * isolation. Throws with an actionable message when the config cannot be
  * written; the caller removes the directory afterwards (best effort).
@@ -301,14 +349,20 @@ export function buildMuseWorkerSettingsDocument(
 export function setupMuseWorkerConfig(input: {
   configHome: string;
   settingsDocument: Record<string, unknown>;
+  trustDocument: Record<string, unknown>;
   authText?: string;
 }): string {
-  const { configHome, settingsDocument, authText } = input;
+  const { configHome, settingsDocument, trustDocument, authText } = input;
   try {
     fs.mkdirSync(path.join(configHome, 'muse'), { recursive: true });
     fs.writeFileSync(
       path.join(configHome, 'muse', 'settings.json'),
       `${JSON.stringify(settingsDocument, null, 2)}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(configHome, 'muse', 'trust.json'),
+      `${JSON.stringify(trustDocument, null, 2)}\n`,
       'utf8',
     );
     if (authText !== undefined) {
@@ -368,15 +422,15 @@ function museMcpServerNames(documentText: string): string[] | null {
 }
 
 /**
- * Non-`agent-deck` servers defined by project MCP configs for `cwd` (NOT-671).
- * Any entry here fails the run closed before spawn: in a trusted workspace
- * Muse would load it alongside the run entry, so the worker MCP session
- * cannot be proven isolated to the run entry. A project `agent-deck` entry
- * is NOT covered here — it is allowed (see
- * `findMuseProjectAgentDeckEntries`): same-name project entries shadow the
- * user-settings entry only in a trusted workspace, and the worker is never
- * trusted. Unparseable project files fail closed too — an unreadable config
- * cannot be proven isolated.
+ * Non-`agent-deck` servers defined by project MCP configs for `cwd` (NOT-671
+ * finder; enforced NOT-735). Any entry here fails the run closed before
+ * spawn: the worker cwd is trusted in the isolated config (or the run entry
+ * would be withheld), so Muse would load the foreign server alongside the
+ * run entry and the worker MCP session cannot be proven isolated to the run
+ * entry. A project `agent-deck` entry is NOT covered here — see
+ * `findMuseProjectAgentDeckEntries`, which fails closed for the shadowing
+ * reason instead. Unparseable project files fail closed too — an unreadable
+ * config cannot be proven isolated.
  */
 export function findMuseForeignProjectServers(
   cwd: string,
@@ -404,14 +458,14 @@ export function findMuseForeignProjectServers(
 
 /**
  * Project MCP configs for `cwd` that define their own `agent-deck` server
- * (NOT-671). Informational only: same-name project entries shadow the
- * user-settings entry (`docs/design/muse-pure-mcp-connection.md`) solely in
- * a trusted workspace, and the worker is never trusted (no
- * `--trust-workspace`/`--yolo` in argv, per-run config holds only
- * settings.json and auth.json with no persisted trust), so a project entry
- * cannot shadow the run's token-bearing entry — start and resume allow it.
- * Unparseable project files are NOT reported here (the foreign finder above
- * already fails closed on those).
+ * (NOT-671 finder; enforced NOT-735). Any entry here fails the run closed
+ * before spawn: same-name project entries shadow the user-settings entry
+ * (`docs/design/muse-pure-mcp-connection.md`) in a trusted workspace, and
+ * the worker cwd IS trusted in the isolated config (or the run entry would
+ * be withheld) — so a project entry would shadow the run's token-bearing
+ * entry and the worker would connect without its run token and effective
+ * profile, on resume as well as start. Unparseable project files are NOT
+ * reported here (the foreign finder above already fails closed on those).
  */
 export function findMuseProjectAgentDeckEntries(
   cwd: string,
@@ -882,10 +936,12 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
       // agent-deck MCP entry is written per run into the worker config (no
       // pre-registration needed); the playbook pin and the launch deck
       // travel as headers in that entry. No rejection here.
-      // Never trust the workspace from run: no --trust-workspace/--yolo, so
-      // trustOverride stays false and the untrusted warning surfaces as a
-      // notice (agent delegation unavailable is a known limit).
-      return { ok: true, trustOverride: false };
+      // NOT-735: the run cwd is trusted in the isolated worker config (or
+      // Muse 1.4.25 withholds the run entry at startup and the worker has
+      // no Agent Deck tools) — no --trust-workspace/--yolo flag in argv, and
+      // the host trust store is untouched — so trustOverride records the
+      // grant (Cursor precedent).
+      return { ok: true, trustOverride: true };
     },
 
     profileEnforcement(args: AdapterStartArgs) {
@@ -903,16 +959,38 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
             `Refusing to run --tools ${args.tools} without enforceable approval, sandbox, and network boundaries; no process was started.`,
         };
       }
-      // 2. Project `.mcp.json` servers (foreign or `agent-deck`) are NOT
-      // rejected: Muse loads the project MCP layer only in a trusted
-      // workspace, and a worker is never trusted (see 3).
-      // 3. A project `agent-deck` entry is NOT rejected: Muse loads project
-      // `.mcp.json` servers only in a trusted workspace, worker argv never
-      // carries `--trust-workspace`/`--yolo` (MUSE_FORBIDDEN_FLAGS), and the
-      // per-run worker config holds only settings.json and auth.json — no
-      // persisted trust — so the project entry cannot shadow the run entry.
+      // 2. MCP isolation must hold for the run entry: the worker cwd is
+      // trusted in the isolated config (or the run entry is withheld), so a
+      // project config contributing any foreign server would load it too.
+      const foreign = findMuseForeignProjectServers(args.cwd, readFile);
+      if (foreign.length > 0) {
+        const first = foreign[0];
+        return {
+          ok: false,
+          remedy:
+            `muse MCP isolation unavailable: ${first.configPath} defines MCP server "${first.server}" outside the run entry, ` +
+            'and the trusted worker would load it too. Remove the foreign server from the project MCP config (or run in a folder without one), ' +
+            'then retry; no process was started.',
+        };
+      }
+      // 3. A project agent-deck entry would shadow the run's authenticated
+      // entry (Muse prefers project over user in a trusted workspace), so
+      // the worker would connect without its run token and effective
+      // profile — on resume as well as start. Reject before spawn.
+      const shadowed = findMuseProjectAgentDeckEntries(args.cwd, readFile);
+      if (shadowed.length > 0) {
+        return {
+          ok: false,
+          remedy:
+            `muse MCP isolation unavailable: ${shadowed[0]} defines its own MCP server "agent-deck", ` +
+            'which Muse prefers over the run entry (project-over-user precedence in the trusted worker), so the worker would connect ' +
+            'without its run token and effective profile. Remove the project agent-deck entry (or run in a folder without one), ' +
+            'then retry; no process was started.',
+        };
+      }
       // 4. The worker config must be writable on this host (a dry run with a
-      // tokenless entry — the token is minted after the gate).
+      // tokenless entry — the token is minted after the gate — plus the
+      // isolated trust row for the run cwd).
       let dryRunHome: string | null = null;
       try {
         dryRunHome = makeWorkerConfig();
@@ -921,6 +999,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
           settingsDocument: buildMuseWorkerSettingsDocument(
             buildMuseWorkerMcpEntry({ workspaceRoot: args.cwd }),
           ),
+          trustDocument: buildMuseWorkerTrustDocument(museWorkerTrustPaths(args.cwd)),
         });
       } catch (error) {
         return {
@@ -979,6 +1058,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
               runToken: args.runToken,
             }),
           ),
+          trustDocument: buildMuseWorkerTrustDocument(museWorkerTrustPaths(args.cwd)),
           ...(authText ? { authText } : {}),
         });
       } catch (error) {

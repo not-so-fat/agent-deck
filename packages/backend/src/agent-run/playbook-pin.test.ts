@@ -250,7 +250,7 @@ describe('playbook pin carriage (NOT-537)', () => {
     const adapter = createMuseAdapter({ readFile: () => null });
     expect(
       adapter.planStart({ cwd: '/tmp', prompt: 'hi', tools: 'readonly', playbookPin: PIN }),
-    ).toEqual({ ok: true, trustOverride: false });
+    ).toEqual({ ok: true, trustOverride: true });
     expect(adapter.planStart({ cwd: '/tmp', prompt: 'hi', tools: 'readonly' }).ok).toBe(true);
     expect(buildMuseWorkerMcpEntry({ workspaceRoot: '/tmp', playbookPin: PIN })).toEqual({
       type: 'http',
@@ -370,7 +370,7 @@ describe('launch deck carriage for runs started from an MCP session', () => {
         tools: 'readonly',
         launchDeckId: DECK_ID,
       }),
-    ).toEqual({ ok: true, trustOverride: false });
+    ).toEqual({ ok: true, trustOverride: true });
     expect(buildMuseWorkerMcpEntry({ workspaceRoot: '/work', launchDeckId: DECK_ID })).toEqual({
       type: 'http',
       url: 'http://127.0.0.1:1110/mcp',
