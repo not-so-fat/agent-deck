@@ -155,9 +155,10 @@ describe('workerEnv strips daemon-only secrets from run children', () => {
       spawn: (_bin, _argv, opts) => {
         seen.push(opts.env);
         return {
+          stdin: { write: () => true, end: () => {} } as unknown as NodeJS.WritableStream,
           stdout: emptyLines(),
-          stderr: emptyLines(),
           wait: async () => ({ code: 0, stderrTail: '' }),
+          kill: () => {},
         };
       },
     });

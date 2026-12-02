@@ -5,7 +5,7 @@
  * carries the pin as a `-c mcp_servers.agent-deck` argv override; Claude
  * passes an inline `mcpServers` entry to the SDK; Cursor carries it as a
  * header in the worker home's per-run MCP entry and Muse as a header in the
- * worker config's per-run entry (NOT-671). NOT-566: the codex/claude
+ * per-session admission entry (NOT-671, NOT-735). NOT-566: the codex/claude
  * overrides are pure HTTP (workspace + pin headers), with no launcher
  * process involved.
  */
@@ -36,13 +36,13 @@ import {
   CURSOR_WORKER_PLAYBOOK_PIN_HEADER,
   CURSOR_WORKER_WORKSPACE_HEADER,
 } from './cursor';
+import { createMuseAdapter } from './muse';
 import {
-  buildMuseWorkerMcpEntry,
-  createMuseAdapter,
+  buildMuseSessionMcpEntry,
   MUSE_WORKER_LAUNCH_DECK_HEADER,
   MUSE_WORKER_PLAYBOOK_PIN_HEADER,
   MUSE_WORKER_WORKSPACE_HEADER,
-} from './muse';
+} from './muse-serve';
 
 const PIN = { playbookId: 'pb_baseline', versionId: '123e4567-e89b-42d3-a456-426614174000' };
 const PIN_VALUE = 'pb_baseline=123e4567-e89b-42d3-a456-426614174000';
@@ -246,14 +246,14 @@ describe('playbook pin carriage (NOT-537)', () => {
     });
   });
 
-  it('muse accepts a pin and carries it in the worker MCP entry (NOT-671)', () => {
+  it('muse accepts a pin and carries it in the session MCP entry (NOT-671, admission NOT-735)', () => {
     const adapter = createMuseAdapter({ readFile: () => null });
     expect(
       adapter.planStart({ cwd: '/tmp', prompt: 'hi', tools: 'readonly', playbookPin: PIN }),
-    ).toEqual({ ok: true, trustOverride: true });
+    ).toEqual({ ok: true, trustOverride: false });
     expect(adapter.planStart({ cwd: '/tmp', prompt: 'hi', tools: 'readonly' }).ok).toBe(true);
-    expect(buildMuseWorkerMcpEntry({ workspaceRoot: '/tmp', playbookPin: PIN })).toEqual({
-      type: 'http',
+    expect(buildMuseSessionMcpEntry({ workspaceRoot: '/tmp', playbookPin: PIN })).toEqual({
+      transport: 'streamableHttp',
       url: 'http://127.0.0.1:1110/mcp',
       headers: {
         [MUSE_WORKER_WORKSPACE_HEADER]: '/tmp',
@@ -361,7 +361,7 @@ describe('launch deck carriage for runs started from an MCP session', () => {
     });
   });
 
-  it('muse carries the launch deck in the worker MCP entry (NOT-671)', () => {
+  it('muse carries the launch deck in the session MCP entry (NOT-671, admission NOT-735)', () => {
     const muse = createMuseAdapter({ readFile: () => null });
     expect(
       muse.planStart({
@@ -370,9 +370,9 @@ describe('launch deck carriage for runs started from an MCP session', () => {
         tools: 'readonly',
         launchDeckId: DECK_ID,
       }),
-    ).toEqual({ ok: true, trustOverride: true });
-    expect(buildMuseWorkerMcpEntry({ workspaceRoot: '/work', launchDeckId: DECK_ID })).toEqual({
-      type: 'http',
+    ).toEqual({ ok: true, trustOverride: false });
+    expect(buildMuseSessionMcpEntry({ workspaceRoot: '/work', launchDeckId: DECK_ID })).toEqual({
+      transport: 'streamableHttp',
       url: 'http://127.0.0.1:1110/mcp',
       headers: {
         [MUSE_WORKER_WORKSPACE_HEADER]: '/work',

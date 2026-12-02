@@ -29,7 +29,7 @@ import {
   type CursorSpawn,
   type MuseFileReader,
   type MuseProbe,
-  type MuseSpawn,
+  type MuseServeSpawn,
   type NormalizedEvent,
   type RunClient,
   type RunQueryFn,
@@ -55,17 +55,65 @@ const CURSOR_FIXTURE_TEXT = fs
   .trim();
 const CURSOR_SESSION_ID = (JSON.parse(CURSOR_FIXTURE_TEXT) as { session_id: string }).session_id;
 
-// Verbatim capture from the owner's Mac (Muse Code 1.4.4, echo provider,
-// /tmp/smoke, "remember kiwi"): every record carries
-// stream {kind: "session", id}, one run.output.delta carries the answer, the
-// final run.terminal.completed carries the result.
-const MUSE_FIXTURE_LINES = fs
-  .readFileSync(fileURLToPath(new URL('./run-muse.fixture.jsonl', import.meta.url)), 'utf8')
-  .trim()
-  .split('\n');
-const MUSE_SESSION_ID = (
-  JSON.parse(MUSE_FIXTURE_LINES[0]) as { stream: { kind: string; id: string } }
-).stream.id;
+// Scripted `muse serve` session (Muse Code 1.4.25 shapes, see
+// run-muse.test.ts): handshake, admission, empty global roster, exact
+// session roster, turn ack, one streamed + completed agent message, and the
+// completed terminal.
+const MUSE_SESSION_ID = '01a23644-3122-7903-ad39-15f6b4824c65';
+const MUSE_TURN_ID = '01a23644-31a6-7a6b-afb6-c65e2b10eb9a';
+const MUSE_ROSTER_ROW = {
+  name: 'agent-deck',
+  oauth: 'notSupported',
+  source: 'session',
+  transport: 'streamableHttp',
+};
+const MUSE_SERVE_LINES = [
+  JSON.stringify({ jsonrpc: '2.0', id: 1, result: { grantedCapabilities: ['sessionMcp'] } }),
+  JSON.stringify({
+    jsonrpc: '2.0',
+    id: 2,
+    result: {
+      admittedSessionMcpServers: ['agent-deck'],
+      session: { sessionId: MUSE_SESSION_ID, approvalMode: { mode: 'denyUnmatched' } },
+      viewCursor: 'v:1',
+    },
+  }),
+  JSON.stringify({ jsonrpc: '2.0', id: 3, result: { servers: [] } }),
+  JSON.stringify({ jsonrpc: '2.0', id: 4, result: { servers: [MUSE_ROSTER_ROW] } }),
+  JSON.stringify({
+    jsonrpc: '2.0',
+    id: 5,
+    result: { commandId: 'cmd', disposition: 'started', startedNewTurn: true, status: 'accepted', turnId: MUSE_TURN_ID },
+  }),
+  JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'item/started',
+    params: {
+      sessionId: MUSE_SESSION_ID,
+      viewCursor: 'v',
+      item: { itemId: 'item-1', kind: 'agentMessage', status: 'inProgress', turnId: MUSE_TURN_ID },
+    },
+  }),
+  JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'item/delta',
+    params: { sessionId: MUSE_SESSION_ID, viewCursor: 'v', itemId: 'item-1', delta: 'contract hello' },
+  }),
+  JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'item/completed',
+    params: {
+      sessionId: MUSE_SESSION_ID,
+      viewCursor: 'v',
+      item: { itemId: 'item-1', kind: 'agentMessage', status: 'completed', turnId: MUSE_TURN_ID, text: 'contract hello' },
+    },
+  }),
+  JSON.stringify({
+    jsonrpc: '2.0',
+    method: 'turn/completed',
+    params: { sessionId: MUSE_SESSION_ID, viewCursor: 'v', turnId: MUSE_TURN_ID, terminal: 'completed' },
+  }),
+];
 
 const CLAUDE_SESSION_ID = 'ses_contract';
 
@@ -170,24 +218,42 @@ function okCursorProbe(): CursorProbe {
       : { code: 0, stdout: '{"status":"authenticated","isAuthenticated":true}\n', stderr: '' };
 }
 
-function fakeMuseSpawn(
-  lines: string[] = MUSE_FIXTURE_LINES,
+function museServeLinesFor(sessionId: string): string[] {
+  return MUSE_SERVE_LINES.map((line) => line.replaceAll(MUSE_SESSION_ID, sessionId));
+}
+
+function fakeMuseServe(
+  lines: string[] = MUSE_SERVE_LINES,
   code = 0,
-): { spawn: MuseSpawn; calls: Array<{ bin: string; argv: string[]; cwd: string }> } {
+): {
+  spawn: MuseServeSpawn;
+  calls: Array<{ bin: string; argv: string[]; cwd: string }>;
+  sent: Array<Record<string, unknown>>;
+} {
   const calls: Array<{ bin: string; argv: string[]; cwd: string }> = [];
+  const sent: Array<Record<string, unknown>> = [];
   const spawn = vi.fn((bin: string, argv: string[], opts: { cwd: string }) => {
     calls.push({ bin, argv, cwd: opts.cwd });
     return {
+      stdin: {
+        write: (chunk: unknown): boolean => {
+          for (const line of String(chunk).split('\n')) {
+            if (line.trim()) {
+              sent.push(JSON.parse(line) as Record<string, unknown>);
+            }
+          }
+          return true;
+        },
+        end: (): void => {},
+      },
       stdout: (async function* (): AsyncGenerator<string> {
         yield* lines;
       })(),
-      stderr: (async function* (): AsyncGenerator<string> {
-        // No stderr output; warnings are covered in run-muse.test.ts.
-      })(),
       wait: async () => ({ code, stderrTail: '' }),
+      kill: (): void => {},
     };
   });
-  return { spawn: spawn as unknown as MuseSpawn, calls };
+  return { spawn: spawn as unknown as MuseServeSpawn, calls, sent };
 }
 
 function okMuseProbe(): MuseProbe {
@@ -195,11 +261,11 @@ function okMuseProbe(): MuseProbe {
     if (argv[0] === '--version') {
       return { code: 0, stdout: 'Muse Code 1.4.25 (1.4.25-R9361.1)\n', stderr: '' };
     }
-    if (argv[0] === 'exec' && argv[1] === '--help') {
+    if (argv[0] === 'serve' && argv[1] === '--help') {
       return {
         code: 0,
         stdout:
-          'Usage: muse exec [options]\n  --approval-mode <MODE>  Tool approval mode\n  --sandbox-network <MODE>  Sandbox network mode\n  --disable-write  Disable non-shell workspace file writes\n  --disable-sandbox  Disable the filesystem sandbox\n',
+          'muse serve — serve an MSP session host over stdio\n  --sandbox-network <MODE>  Sandbox network mode\n  --disable-write  Disable non-shell workspace file writes\n  --disable-sandbox  Disable the filesystem sandbox\n',
         stderr: '',
       };
     }
@@ -212,10 +278,6 @@ function okMuseReadFile(): MuseFileReader {
     if (filePath.endsWith(`${path.sep}muse${path.sep}auth.json`)) {
       return JSON.stringify({ schema_version: 1, providers: { meta: { mechanism: 'oauth' } } });
     }
-    // NOT-735: the contract covers adapter mapping, not project-MCP
-    // admission, so the workspace holds no project .mcp.json — a project
-    // agent-deck entry here would (correctly) fail the fail-closed
-    // isolation check at the gate and again at spawn.
     return null;
   };
 }
@@ -224,7 +286,7 @@ type ClientLaunchRecord =
   | { client: 'claude'; prompt: string; options: Record<string, unknown> }
   | { client: 'codex'; bin: string; argv: string[]; cwd: string }
   | { client: 'cursor'; bin: string; argv: string[]; cwd: string }
-  | { client: 'muse'; bin: string; argv: string[]; cwd: string };
+  | { client: 'muse'; bin: string; argv: string[]; cwd: string; sent: Array<Record<string, unknown>> };
 
 type ContractCase = {
   id: RunClient;
@@ -368,7 +430,7 @@ function makeCursorCase(): ContractCase {
 }
 
 function makeMuseCase(): ContractCase {
-  const { spawn, calls } = fakeMuseSpawn();
+  const { spawn, calls } = fakeMuseServe();
   const adapter = createMuseAdapter({ probe: okMuseProbe(), spawn, readFile: okMuseReadFile() });
   const baseArgs: AdapterStartArgs = {
     cwd: '/tmp/contract',
@@ -383,15 +445,23 @@ function makeMuseCase(): ContractCase {
     expectedSessionId: MUSE_SESSION_ID,
     clientInvocations: () => calls.length,
     launch: async (overrides = {}) => {
-      for await (const _event of adapter.start({ ...baseArgs, ...overrides })) {
+      // A fresh host per launch so session/resume echoes the requested id.
+      const sessionId = overrides.resumeId ?? MUSE_SESSION_ID;
+      const fresh = fakeMuseServe(museServeLinesFor(sessionId));
+      const freshAdapter = createMuseAdapter({
+        probe: okMuseProbe(),
+        spawn: fresh.spawn,
+        readFile: okMuseReadFile(),
+      });
+      for await (const _event of freshAdapter.start({ ...baseArgs, ...overrides })) {
         // Drain; the launch record is the assertion surface.
       }
-      const last = calls.at(-1) ?? { bin: '', argv: [] as string[], cwd: '' };
-      return { client: 'muse', bin: last.bin, argv: last.argv, cwd: last.cwd };
+      const last = fresh.calls.at(-1) ?? { bin: '', argv: [] as string[], cwd: '' };
+      return { client: 'muse', bin: last.bin, argv: last.argv, cwd: last.cwd, sent: fresh.sent };
     },
     runArgs: (cwd, extra = []) => ['planner', '--client', 'muse', '--cwd', cwd, ...extra],
     runDeps: (cwd, homeDir) => {
-      const { spawn: runSpawn } = fakeMuseSpawn();
+      const { spawn: runSpawn } = fakeMuseServe();
       const muse = { probe: okMuseProbe(), spawn: runSpawn, readFile: okMuseReadFile() };
       return {
         muse,
@@ -529,14 +599,20 @@ describe.each(CASES)('adapter contract: $id', ({ make }) => {
       expect(sep).toBeGreaterThan(flag);
       expect(record.argv.slice(sep + 1)).toEqual(['brief']);
     } else if (record.client === 'muse') {
-      expect(record.argv[0]).toBe('exec');
-      expect(record.argv).toContain('--session-id');
-      expect(record.argv[record.argv.indexOf('--session-id') + 1]).toBe('resume_contract_1');
-      // The prompt is a positional after the `--` terminator, so it can
-      // never be parsed as a muse option.
-      const sep = record.argv.indexOf('--');
-      expect(sep).toBeGreaterThan(0);
-      expect(record.argv.slice(sep + 1)).toEqual(['brief']);
+      expect(record.argv[0]).toBe('serve');
+      const resume = record.sent.find((line) => line.method === 'session/resume')?.params as Record<
+        string,
+        unknown
+      >;
+      expect(resume?.sessionId).toBe('resume_contract_1');
+      // The prompt travels in turn input, so it can never be parsed as a
+      // muse option; the serve argv is posture-only.
+      const turn = record.sent.find((line) => line.method === 'turn/start')?.params as {
+        input: Array<{ type: string; text: string }>;
+      };
+      expect(turn?.input).toEqual([{ type: 'text', text: 'brief' }]);
+      expect(record.argv).not.toContain('brief');
+      expect(record.argv).not.toContain('resume_contract_1');
     } else {
       expect.unreachable('unknown client record');
     }
@@ -582,17 +658,23 @@ describe.each(CASES)('adapter contract: $id', ({ make }) => {
         expect(record.argv).not.toContain('--yolo');
       }
     } else if (readonlyRecord.client === 'muse' && editRecord.client === 'muse') {
-      expect(readonlyRecord.argv).toContain('--approval-mode');
-      expect(readonlyRecord.argv).toContain('never');
+      expect(readonlyRecord.argv[0]).toBe('serve');
       expect(readonlyRecord.argv).toContain('--disable-write');
       expect(readonlyRecord.argv).toContain('--sandbox-network');
       expect(readonlyRecord.argv).toContain('restricted');
       expect(readonlyRecord.argv).not.toContain('--disable-sandbox');
-      expect(editRecord.argv).toContain('--approval-mode');
+      expect(editRecord.argv[0]).toBe('serve');
       expect(editRecord.argv).toContain('--disable-sandbox');
       expect(editRecord.argv).not.toContain('--sandbox-network');
       expect(editRecord.argv).not.toContain('--disable-write');
       for (const record of [readonlyRecord, editRecord]) {
+        // Approval is wire-selected denyUnmatched, never an argv flag.
+        expect(record.argv).not.toContain('--approval-mode');
+        const start = record.sent.find((line) => line.method === 'session/start')?.params as Record<
+          string,
+          unknown
+        >;
+        expect(start?.approvalMode).toBe('denyUnmatched');
         for (const forbidden of [
           '--yolo',
           '--trust-workspace',
@@ -653,7 +735,7 @@ describe.each(CASES)('adapter contract: $id', ({ make }) => {
       return;
     }
     if (kase.id === 'muse') {
-      const { spawn } = fakeMuseSpawn();
+      const { spawn } = fakeMuseServe();
       const probe = vi.fn(() => ({ code: 127, stdout: '', stderr: '' }));
       deps = {
         muse: { probe, spawn, readFile: okMuseReadFile() },
