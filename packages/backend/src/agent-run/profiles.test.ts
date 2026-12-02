@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   isMcpToolDeniedByProfile,
+  mcpToolReadOnlyHint,
   RUN_TOOL_PROFILES,
   WORKER_ADMIN_ONLY_MCP_TOOLS,
   WORKER_DASHBOARD_ONLY_MUTATING_MCP_TOOLS,
@@ -10,6 +11,7 @@ import {
   WORKER_LEGACY_DECK_CARD_MUTATING_MCP_TOOLS,
   WORKER_LEGACY_READ_MCP_TOOLS,
   WORKER_PROFILES,
+  WORKER_READ_ONLY_HINT_MCP_TOOLS,
   WORKER_READONLY_ALLOW_MCP_TOOLS,
   WORKER_READONLY_DENY_MCP_TOOLS,
   WORKER_SHARED_DENY_MCP_TOOLS,
@@ -141,5 +143,59 @@ describe('worker profiles (NOT-669)', () => {
     }
     expect(new Set(WORKER_EDIT_ALLOW_MCP_TOOLS).size).toBe(WORKER_EDIT_ALLOW_MCP_TOOLS.length);
     expect(new Set(WORKER_READONLY_ALLOW_MCP_TOOLS).size).toBe(WORKER_READONLY_ALLOW_MCP_TOOLS.length);
+  });
+});
+
+describe('readOnlyHint advertisement (NOT-735 repair round 6)', () => {
+  it('the hint set is exactly the readonly allow set minus call_service_tool', () => {
+    expect([...WORKER_READ_ONLY_HINT_MCP_TOOLS].sort()).toEqual(
+      WORKER_READONLY_ALLOW_MCP_TOOLS.filter((tool) => tool !== 'call_service_tool').sort(),
+    );
+    expect(WORKER_READ_ONLY_HINT_MCP_TOOLS).not.toContain('call_service_tool');
+  });
+
+  it('permits get_session_context for the readonly worker (the NOT-735 repair)', () => {
+    // The five tools the Muse readonly session must reach (host smoke on
+    // Muse Code 1.4.25 denied get_session_context with deny_unmatched
+    // before the daemon advertised the hint).
+    for (const tool of [
+      'get_session_context',
+      'get_bound_deck',
+      'get_playbook',
+      'get_session_binding',
+      'call_service_tool',
+    ]) {
+      expect(mcpToolReadOnlyHint('readonly', tool), `readonly ${tool}`).toBe(true);
+    }
+  });
+
+  it('hints pure reads on every session kind, including leaders', () => {
+    for (const tool of WORKER_READ_ONLY_HINT_MCP_TOOLS) {
+      expect(mcpToolReadOnlyHint('readonly', tool), `readonly ${tool}`).toBe(true);
+      expect(mcpToolReadOnlyHint('edit', tool), `edit ${tool}`).toBe(true);
+      expect(mcpToolReadOnlyHint(null, tool), `leader ${tool}`).toBe(true);
+    }
+  });
+
+  it('hints call_service_tool for readonly workers only', () => {
+    // Readonly workers are server-side gated to readOnlyHint downstream
+    // targets, so the hint holds for what they can reach; edit workers and
+    // leaders may route mutations through it, so the hint stays off.
+    expect(mcpToolReadOnlyHint('readonly', 'call_service_tool')).toBe(true);
+    expect(mcpToolReadOnlyHint('edit', 'call_service_tool')).toBe(false);
+    expect(mcpToolReadOnlyHint(null, 'call_service_tool')).toBe(false);
+  });
+
+  it('never hints mutating, denied, or unknown tools', () => {
+    for (const tool of [
+      ...WORKER_READONLY_DENY_MCP_TOOLS,
+      ...WORKER_DASHBOARD_ONLY_MUTATING_MCP_TOOLS,
+      'no_such_tool',
+      '',
+    ]) {
+      expect(mcpToolReadOnlyHint('readonly', tool), `readonly ${tool}`).toBe(false);
+      expect(mcpToolReadOnlyHint('edit', tool), `edit ${tool}`).toBe(false);
+      expect(mcpToolReadOnlyHint(null, tool), `leader ${tool}`).toBe(false);
+    }
   });
 });

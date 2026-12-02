@@ -44,6 +44,24 @@
  * `denyUnmatched`. `--disable-shell` is never passed (it would block
  * readonly shell reads). The gate fails closed unless `muse serve --help`
  * lists every flag the requested profile needs.
+ *
+ * Repair round 6 cause (Muse Code 1.4.25, 1.4.25-R9361.1): a host smoke
+ * with loopback access started cleanly and admitted only `agent-deck`,
+ * then the readonly session denied `get_session_context` with
+ * `deny_unmatched` ("no policy rule allows this action"). There is no
+ * launcher-side MCP tool allowlist on this build — the session entry
+ * ignores `enabled_tools`/`disabled_tools` and every camelCase spelling
+ * (inventory stays unfiltered), a same-named settings entry conflicts
+ * (`session_mcp_name_conflict`), `approvalRules` is shell-prefix-only and
+ * unserved, `allowedBuiltInTools` is unserved
+ * (`built_in_tool_restriction_unserved`), `approval-policy.json` holds
+ * only computer-use app lists, and a flag-fixed session cannot select a
+ * profile — so the allow rule Muse honors is the MCP `readOnlyHint` tool
+ * annotation (`mcp_read_only_hint_admissible` trigger). The daemon now
+ * advertises the readonly-allowed reads (and `call_service_tool` for
+ * readonly workers, server-side gated to read-only targets) with the hint,
+ * derived from the shared worker profile; the launcher half is unchanged
+ * (untrusted workspace, `denyUnmatched`, admission entry, launch headers).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -76,6 +94,7 @@ import {
   MUSE_FORBIDDEN_FLAGS,
   MUSE_SERVE_ADMISSION_ENV_VAR,
   MUSE_SERVE_APPROVAL_MODE,
+  mcpToolReadOnlyHint,
   museAdmissionUnservedRemedy,
   museCommandId,
   museDenialFromToolItem,
@@ -1269,6 +1288,29 @@ describe('muse session admission verification (NOT-735)', () => {
       sessionId: 's',
       config: { admitSessionMcpServers: true, mcpServers: { 'agent-deck': { e: 1 } } },
     });
+  });
+
+  it('the readonly worker policy permits get_session_context (NOT-735 repair round 6)', () => {
+    // The launcher half pins denyUnmatched + the run admission entry
+    // above; the daemon half must advertise the reads the Muse readonly
+    // session has to reach, or the turn dies with deny_unmatched. The hint
+    // set derives from the shared worker profile (profiles.ts), not from a
+    // Muse-side list, so both halves stay classified in one place.
+    for (const tool of [
+      'get_session_context',
+      'get_bound_deck',
+      'get_playbook',
+      'get_session_binding',
+      'call_service_tool',
+    ]) {
+      expect(mcpToolReadOnlyHint('readonly', tool), `readonly ${tool}`).toBe(true);
+    }
+    // Mutations stay unhinted: the hint must never over-claim a write.
+    for (const tool of ['update_playbook', 'bind_workspace', 'switch_deck', 'cancel_run']) {
+      expect(mcpToolReadOnlyHint('readonly', tool), `readonly ${tool}`).toBe(false);
+      expect(mcpToolReadOnlyHint('edit', tool), `edit ${tool}`).toBe(false);
+      expect(mcpToolReadOnlyHint(null, tool), `leader ${tool}`).toBe(false);
+    }
   });
 
   it('the session entry carries the daemon URL and the workspace, pin, deck, and token headers', () => {

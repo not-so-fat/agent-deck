@@ -40,6 +40,7 @@ import {
   hashRunToken,
   isRunTokenFormat,
   mcpToolDenialReason,
+  mcpToolReadOnlyHint,
   WORKER_PROFILES,
   type RunToolsProfile,
 } from './agent-run';
@@ -1521,9 +1522,15 @@ export class AgentDeckMCPServer {
     sessionId: string,
     opts: { unassigned: boolean; skipExisting: boolean },
   ): void {
+    const workerProfile = this.sessionBinding.getWorkerSession(sessionId)?.profile ?? null;
     const registerTool = (
       name: string,
-      config: { title: string; description: string; inputSchema: McpToolInputSchema },
+      config: {
+        title: string;
+        description: string;
+        inputSchema: McpToolInputSchema;
+        annotations?: { readOnlyHint?: boolean };
+      },
       handler: (...args: any[]) => Promise<any>,
     ): void => {
       // NOT-669: every tool — runtime, editing, legacy, run, unassigned —
@@ -1531,10 +1538,18 @@ export class AgentDeckMCPServer {
       // on any registration path is still gated on worker sessions.
       const enforced = (...args: any[]): Promise<any> =>
         this.invokeToolWithWorkerEnforcement(sessionId, name, handler, args);
+      // NOT-735 repair round 6: advertise pure reads with MCP
+      // `readOnlyHint`, so read-only clients whose policy admits hinted
+      // tools (Muse 1.4.25 `denyUnmatched`) can call them. Advisory only —
+      // enforcement stays server-side above.
+      const annotated =
+        config.annotations !== undefined || !mcpToolReadOnlyHint(workerProfile, name)
+          ? config
+          : { ...config, annotations: { readOnlyHint: true as const } };
       try {
         (elicitingServer as { registerTool: (...args: unknown[]) => unknown }).registerTool(
           name,
-          config,
+          annotated,
           enforced,
         );
       } catch (error) {

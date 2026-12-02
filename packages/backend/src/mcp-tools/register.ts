@@ -40,7 +40,12 @@ export type McpToolInputSchema = Record<string, z.ZodTypeAny> | z.AnyZodObject;
 
 type RegisterToolFn = (
   name: string,
-  config: { title: string; description: string; inputSchema: McpToolInputSchema },
+  config: {
+    title: string;
+    description: string;
+    inputSchema: McpToolInputSchema;
+    annotations?: { readOnlyHint?: boolean };
+  },
   handler: (...args: any[]) => Promise<any>,
 ) => void;
 
