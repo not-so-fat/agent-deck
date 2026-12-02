@@ -54,6 +54,11 @@
  * fails closed on any project `.mcp.json` server (foreign or same-name
  * `agent-deck`, which would shadow the token-bearing run entry) or
  * unparseable project file. planStart records `trustOverride: true`.
+ * Repair round 2: the admission check is shared (`checkMuseProjectMcpIsolation`)
+ * and rechecked in `start()` immediately before spawn (a config created after
+ * the gate — beforeStart, metadata, deferred start — must not load), and the
+ * project chain covers the canonical (real) cwd as well as the resolved one
+ * (a symlinked cwd must not skip repository-level configs).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -69,11 +74,14 @@ import {
   buildMuseWorkerMcpEntry,
   buildMuseWorkerSettingsDocument,
   buildMuseWorkerTrustDocument,
+  checkMuseProjectMcpIsolation,
   cleanupMuseWorkerConfig,
   createMuseAdapter,
   createRunAdapter,
+  defaultMuseFileReader,
   findMuseForeignProjectServers,
   findMuseProjectAgentDeckEntries,
+  museProjectMcpPaths,
   MUSE_APPROVAL_FLAGS,
   MUSE_EDIT_ONLY_FLAGS,
   MUSE_FLAGS_FOR_PROFILE,
@@ -139,6 +147,23 @@ function makeDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   tmpDirs.push(dir);
   return dir;
+}
+
+/**
+ * A symlinked cwd into a repository (NOT-735 repair round 2): `alias ->
+ * realRoot/a/b` with the given `.mcp.json` at the repository root.
+ * Returns the symlinked cwd plus the canonical config path the scan must
+ * find (the lexical `/alias` ancestors never contain it).
+ */
+function aliasIntoRepo(configText: string): { cwd: string; expected: string } {
+  const realRoot = makeDir('agent-deck-muse-realrepo-');
+  const realCwd = path.join(realRoot, 'a', 'b');
+  fs.mkdirSync(realCwd, { recursive: true });
+  fs.writeFileSync(path.join(realRoot, '.mcp.json'), configText);
+  const linkParent = makeDir('agent-deck-muse-alias-');
+  const alias = path.join(linkParent, 'work');
+  fs.symlinkSync(realCwd, alias);
+  return { cwd: alias, expected: path.join(fs.realpathSync(realRoot), '.mcp.json') };
 }
 
 function matchingPlan(cwd: string): McpLaunchPlan {
@@ -775,7 +800,13 @@ describe('muse preflight and trust (NOT-407)', () => {
     expect(deps.calls).toHaveLength(1);
   });
 
-  it('a project .mcp.json agent-deck entry does not break runs (NOT-671)', async () => {
+  it('a project .mcp.json agent-deck entry fails at spawn even with the gate bypassed (NOT-735 repair round 2)', async () => {
+    // NOT-671 allowed project entries (the worker was never trusted); NOT-735
+    // trusts the run cwd in the isolated config, so a same-name project
+    // entry would shadow the run entry. This harness bypasses
+    // profileEnforcement (argv/event coverage), but start() rechecks
+    // admission immediately before spawn — the run still fails closed with
+    // no process started, and the error lands on the log.
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir, {
@@ -785,8 +816,13 @@ describe('muse preflight and trust (NOT-407)', () => {
       }),
     });
 
-    expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
-    expect(deps.calls).toHaveLength(1);
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    expect(deps.calls).toHaveLength(0);
+    const lines = readJsonLines(logPathFromStdout());
+    expect(lines.map((line) => line.t)).toEqual(['error']);
+    expect(String(lines[0]['message'])).toMatch(/MCP isolation unavailable/);
+    expect(String(lines[0]['message'])).toMatch(/"agent-deck"/);
+    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'error' });
   });
 
   it('a successful run records trustOverride in meta.json (isolated trust, NOT-735)', async () => {
@@ -1189,6 +1225,136 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
     expect(errors.join('\n')).toMatch(/MCP isolation unavailable/);
     expect(errors.join('\n')).toMatch(/unparseable/);
     expect(fs.existsSync(path.join(homeDir, 'runs'))).toBe(false);
+  });
+
+  it('a .mcp.json created after the gate fails at spawn on start and resume (NOT-735 repair round 2)', async () => {
+    // The service runs beforeStart, writes metadata, and defers start()
+    // consumption after profileEnforcement, so a project config created or
+    // changed in between must fail at the spawn-time recheck — foreign,
+    // shadowing, and unparseable alike, on resume as well as start — with
+    // no process started and the worker config removed.
+    const hostile: Array<{ kind: string; text: string; match: RegExp }> = [
+      {
+        kind: 'foreign',
+        text: JSON.stringify({ mcpServers: { stranger: { type: 'http' } } }),
+        match: /"stranger"/,
+      },
+      {
+        kind: 'shadowing',
+        text: JSON.stringify({ mcpServers: { 'agent-deck': { type: 'http' } } }),
+        match: /"agent-deck"/,
+      },
+      { kind: 'unparseable', text: 'not json {', match: /unparseable/ },
+    ];
+    for (const { kind, text, match } of hostile) {
+      for (const resume of [false, true]) {
+        const cwd = makeDir('agent-deck-muse-cwd-');
+        let armed = false;
+        const readFile: MuseFileReader = (filePath) => {
+          if (filePath.endsWith(`${path.sep}muse${path.sep}auth.json`)) {
+            return AUTH_JSON;
+          }
+          return filePath.endsWith('.mcp.json') && armed ? text : null;
+        };
+        const { spawn, calls } = fakeMuseSpawn();
+        const workerConfigs: string[] = [];
+        const adapter = createMuseAdapter({
+          probe: okMuseProbe(),
+          spawn,
+          readFile,
+          makeWorkerConfig: () => {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-muse-worker-'));
+            workerConfigs.push(dir);
+            return dir;
+          },
+        });
+
+        expect(adapter.profileEnforcement({ cwd, prompt: 'p', tools: 'readonly' })).toEqual({
+          ok: true,
+        });
+        armed = true;
+        await expect(
+          (async () => {
+            for await (const _event of adapter.start({
+              cwd,
+              prompt: 'p',
+              tools: 'readonly',
+              runToken: 'test-run-token',
+              ...(resume ? { resumeId: MUSE_SESSION_ID } : {}),
+            })) {
+              // Drain.
+            }
+          })(),
+          `${kind} project config on ${resume ? 'resume' : 'start'}`,
+        ).rejects.toThrow(/MCP isolation unavailable/);
+        expect(calls).toHaveLength(0);
+        for (const dir of workerConfigs) {
+          expect(fs.existsSync(dir)).toBe(false);
+        }
+        // The remedy names the offending entry, like the gate's.
+        await expect(
+          (async () => {
+            for await (const _event of adapter.start({
+              cwd,
+              prompt: 'p',
+              tools: 'readonly',
+              runToken: 'test-run-token',
+            })) {
+              // Drain.
+            }
+          })(),
+        ).rejects.toThrow(match);
+        expect(calls).toHaveLength(0);
+      }
+    }
+  });
+
+  it('a foreign repository-level server is found through a symlinked cwd (NOT-735 repair round 2)', () => {
+    // /alias/work -> /repo/a/b: the lexical /alias ancestors never contain
+    // /repo/.mcp.json, but Muse resolves project paths canonically and the
+    // worker trusts the real path — so the scan must cover the real chain.
+    const { cwd, expected } = aliasIntoRepo(
+      JSON.stringify({ mcpServers: { stranger: { type: 'http' } } }),
+    );
+    expect(museProjectMcpPaths(cwd)).toContain(expected);
+    expect(findMuseForeignProjectServers(cwd, defaultMuseFileReader)).toContainEqual({
+      configPath: expected,
+      server: 'stranger',
+    });
+    const gate = createMuseAdapter({
+      probe: okMuseProbe(),
+      spawn: fakeMuseSpawn().spawn,
+      readFile: defaultMuseFileReader,
+    }).profileEnforcement({ cwd, prompt: 'p', tools: 'readonly' });
+    expect(gate.ok).toBe(false);
+    if (!gate.ok) {
+      expect(gate.remedy).toMatch(/MCP isolation unavailable/);
+      expect(gate.remedy).toMatch(/"stranger"/);
+    }
+  });
+
+  it('a same-name repository-level entry is found through a symlinked cwd (NOT-735 repair round 2)', () => {
+    const { cwd, expected } = aliasIntoRepo(
+      JSON.stringify({ mcpServers: { 'agent-deck': { type: 'http' } } }),
+    );
+    expect(museProjectMcpPaths(cwd)).toContain(expected);
+    expect(findMuseProjectAgentDeckEntries(cwd, defaultMuseFileReader)).toContainEqual(expected);
+    expect(checkMuseProjectMcpIsolation(cwd, defaultMuseFileReader).ok).toBe(false);
+  });
+
+  it('the project chain covers the resolved and real cwd without duplicates (NOT-735 repair round 2)', () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const plain = museProjectMcpPaths(cwd);
+    expect(new Set(plain).size).toBe(plain.length);
+    expect(plain[0]).toBe(path.join(path.resolve(cwd), '.mcp.json'));
+    const real = makeDir('agent-deck-muse-real-');
+    const linkParent = makeDir('agent-deck-muse-linkparent-');
+    const alias = path.join(linkParent, 'w');
+    fs.symlinkSync(real, alias);
+    const linked = museProjectMcpPaths(alias);
+    expect(new Set(linked).size).toBe(linked.length);
+    expect(linked).toContain(path.join(path.resolve(alias), '.mcp.json'));
+    expect(linked).toContain(path.join(fs.realpathSync(real), '.mcp.json'));
   });
 
   it('the per-run worker config trusts only the run cwd (settings.json, trust.json, and auth.json)', () => {

@@ -62,8 +62,10 @@
  *   server would be workspace-controlled code, and a project `agent-deck`
  *   entry would shadow the run's token-bearing user entry by same-name
  *   precedence, dropping the run token and effective profile. Unparseable
- *   project files fail closed too. planStart records `trustOverride: true`
- *   (Cursor precedent).
+ *   project files fail closed too, the chain covers the canonical (real)
+ *   cwd as well as the resolved one, and `start()` rechecks immediately
+ *   before spawn (a `.mcp.json` created after the gate must not load).
+ *   planStart records `trustOverride: true` (Cursor precedent).
  * - Signed-in preflight is `providers.meta` in the Muse auth file (or
  *   META_API_KEY), which makes no model call; there is no `login status`
  *   subcommand.
@@ -388,20 +390,41 @@ export function cleanupMuseWorkerConfig(configHome: string): void {
 
 /**
  * Project MCP config paths that can contribute servers to a run in `cwd`
- * (NOT-671): `cwd` itself up to the filesystem root, since Muse loads
- * project entries from the repository root down to the cwd.
+ * (NOT-671; canonical chain NOT-735 repair round 2): `cwd` itself up to the
+ * filesystem root, since Muse loads project entries from the repository
+ * root down to the cwd. Muse resolves project paths and trust canonically
+ * and the worker trusts the real path (`museWorkerTrustPaths`), so the
+ * chain covers BOTH the resolved and the real cwd (`/alias/work ->
+ * /repo/a/b` must scan `/repo/a/.mcp.json` and `/repo/.mcp.json`, not just
+ * the lexical `/alias` ancestors), deduplicated. Never throws: an
+ * unresolvable cwd scans its resolved chain only.
  */
 export function museProjectMcpPaths(cwd: string): string[] {
-  const paths: string[] = [];
-  let dir = path.resolve(cwd);
-  for (;;) {
-    paths.push(path.join(dir, '.mcp.json'));
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      return paths;
-    }
-    dir = parent;
+  const resolved = path.resolve(cwd);
+  let real = resolved;
+  try {
+    real = fs.realpathSync(resolved);
+  } catch {
+    real = resolved;
   }
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const root of real === resolved ? [resolved] : [resolved, real]) {
+    let dir = root;
+    for (;;) {
+      const candidate = path.join(dir, '.mcp.json');
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        paths.push(candidate);
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) {
+        break;
+      }
+      dir = parent;
+    }
+  }
+  return paths;
 }
 
 function museMcpServerNames(documentText: string): string[] | null {
@@ -486,6 +509,48 @@ export function findMuseProjectAgentDeckEntries(
     }
   }
   return shadowed;
+}
+
+export type MuseProjectMcpIsolation = { ok: true } | { ok: false; remedy: string };
+
+/**
+ * Shared project-MCP admission check (NOT-735 repair round 2): the worker
+ * cwd is trusted in the isolated config (or the run entry is withheld), so
+ * any project config contributing a foreign server, a same-name
+ * `agent-deck` entry (which would shadow the run's token-bearing entry), or
+ * an unparseable file fails closed. Called from `profileEnforcement` AND
+ * rechecked in `start()` immediately before spawn: the service runs
+ * `beforeStart`, writes metadata, and defers `start()` consumption after the
+ * first scan, so a `.mcp.json` created or changed in between — on resume as
+ * well as start — must not load in the trusted worker.
+ */
+export function checkMuseProjectMcpIsolation(
+  cwd: string,
+  readFile: MuseFileReader,
+): MuseProjectMcpIsolation {
+  const foreign = findMuseForeignProjectServers(cwd, readFile);
+  if (foreign.length > 0) {
+    const first = foreign[0];
+    return {
+      ok: false,
+      remedy:
+        `muse MCP isolation unavailable: ${first.configPath} defines MCP server "${first.server}" outside the run entry, ` +
+        'and the trusted worker would load it too. Remove the foreign server from the project MCP config (or run in a folder without one), ' +
+        'then retry; no process was started.',
+    };
+  }
+  const shadowed = findMuseProjectAgentDeckEntries(cwd, readFile);
+  if (shadowed.length > 0) {
+    return {
+      ok: false,
+      remedy:
+        `muse MCP isolation unavailable: ${shadowed[0]} defines its own MCP server "agent-deck", ` +
+        'which Muse prefers over the run entry (project-over-user precedence in the trusted worker), so the worker would connect ' +
+        'without its run token and effective profile. Remove the project agent-deck entry (or run in a folder without one), ' +
+        'then retry; no process was started.',
+    };
+  }
+  return { ok: true };
 }
 
 export type MuseProbeResult = { code: number; stdout: string; stderr: string };
@@ -959,36 +1024,18 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
             `Refusing to run --tools ${args.tools} without enforceable approval, sandbox, and network boundaries; no process was started.`,
         };
       }
-      // 2. MCP isolation must hold for the run entry: the worker cwd is
-      // trusted in the isolated config (or the run entry is withheld), so a
-      // project config contributing any foreign server would load it too.
-      const foreign = findMuseForeignProjectServers(args.cwd, readFile);
-      if (foreign.length > 0) {
-        const first = foreign[0];
-        return {
-          ok: false,
-          remedy:
-            `muse MCP isolation unavailable: ${first.configPath} defines MCP server "${first.server}" outside the run entry, ` +
-            'and the trusted worker would load it too. Remove the foreign server from the project MCP config (or run in a folder without one), ' +
-            'then retry; no process was started.',
-        };
+      // 2+3. Project-MCP admission (`checkMuseProjectMcpIsolation`,
+      // rechecked in `start()` immediately before spawn): the worker cwd
+      // is trusted in the isolated config (or the run entry is withheld),
+      // so a foreign project server would load alongside the run entry
+      // and a project agent-deck entry would shadow the run's
+      // authenticated entry (Muse prefers project over user in a trusted
+      // workspace) — on resume as well as start. Reject before spawn.
+      const isolation = checkMuseProjectMcpIsolation(args.cwd, readFile);
+      if (!isolation.ok) {
+        return isolation;
       }
-      // 3. A project agent-deck entry would shadow the run's authenticated
-      // entry (Muse prefers project over user in a trusted workspace), so
-      // the worker would connect without its run token and effective
-      // profile — on resume as well as start. Reject before spawn.
-      const shadowed = findMuseProjectAgentDeckEntries(args.cwd, readFile);
-      if (shadowed.length > 0) {
-        return {
-          ok: false,
-          remedy:
-            `muse MCP isolation unavailable: ${shadowed[0]} defines its own MCP server "agent-deck", ` +
-            'which Muse prefers over the run entry (project-over-user precedence in the trusted worker), so the worker would connect ' +
-            'without its run token and effective profile. Remove the project agent-deck entry (or run in a folder without one), ' +
-            'then retry; no process was started.',
-        };
-      }
-      // 4. The worker config must be writable on this host (a dry run with a
+      // 3. The worker config must be writable on this host (a dry run with a
       // tokenless entry — the token is minted after the gate — plus the
       // isolated trust row for the run cwd).
       let dryRunHome: string | null = null;
@@ -1068,6 +1115,16 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
         throw wrapSpawnError(error);
       }
       try {
+        // Project-MCP admission recheck, immediately before spawn (NOT-735
+        // repair round 2): the gate above ran before `beforeStart`,
+        // metadata writes, and deferred `start()` consumption, so a
+        // `.mcp.json` created or changed since — on resume as well as
+        // start — must fail here, with no process started (the finally
+        // below still removes the worker config).
+        const spawnIsolation = checkMuseProjectMcpIsolation(args.cwd, readFile);
+        if (!spawnIsolation.ok) {
+          throw new Error(spawnIsolation.remedy);
+        }
         let child: MuseChild;
         try {
           child = spawnFn(bin, argv, {
