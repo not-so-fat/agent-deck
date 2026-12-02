@@ -238,7 +238,7 @@ folder's assignment must already name the deck; `run` never rewrites it:
 - claude (`agent-run/claude-probe.ts`): ``Claude Code is not installed (no `claude` on PATH). Install Claude Code, then run `claude auth login` to sign in, then retry.`` or ``Claude Code is not signed in. Run `claude auth login` to sign in with your own account, then retry.`` A missing SDK adds (`agent-run/claude.ts`): ``The Claude Agent SDK is not installed. Reinstall the CLI (`agent-deck upgrade` or `npm install -g @agent-deck/cli@latest`) so @anthropic-ai/claude-agent-sdk is present, then retry.``
 - codex (`agent-run/codex.ts`): ``codex CLI not found (tried "<bin>"): install codex-cli 0.157+ and ensure 'codex' is on PATH (or set CODEX_BIN=/path/to/codex), then retry.`` or ``codex is not signed in: run `codex login`, then retry.``
 - cursor (`agent-run/cursor.ts`): ``cursor-agent CLI not found (tried "<bin>"): install cursor-agent 2026.10+ and ensure 'cursor-agent' is on PATH (or set CURSOR_BIN=/path/to/cursor-agent), then retry.`` or ``cursor-agent is not signed in: run `cursor-agent login`, then retry.``
-- muse (`agent-run/muse.ts`): ``muse CLI not found (tried "<bin>"): install Muse Code 1.4+ and ensure 'muse' is on PATH (or set MUSE_BIN=/path/to/muse), then retry.`` or ``muse is not signed in: run `muse login`, then retry.`` No pre-registered MCP entry is needed: the run writes its own `agent-deck` entry into a per-run worker config.
+- muse (`agent-run/muse.ts`): ``muse CLI not found (tried "<bin>"): install Muse Code 1.4+ and ensure 'muse' is on PATH (or set MUSE_BIN=/path/to/muse), then retry.`` or ``muse is not signed in: run `muse login`, then retry.`` The launcher admits its own `agent-deck` entry for the session. Global and project registrations are unnecessary for worker runs.
 
 **Untrusted workspace** (per client):
 
@@ -247,16 +247,12 @@ folder's assignment must already name the deck; `run` never rewrites it:
 - cursor: `--trust` is always passed (`trustOverride: true`), but output
   containing `Workspace Trust Required` still fails the run as `error`
   (`agent-run/cursor.ts` `cursorEventsFromOutput`): `cursor-agent reported "Workspace Trust Required": open the folder in Cursor and accept the workspace trust prompt, then retry.` An empty result at exit 0 fails the same way.
-- muse: the per-run worker config trusts ONLY the run cwd (`trustOverride:
-  true`; host trust store untouched, no `--trust-workspace` flag) — without
-  it Muse 1.4.25 withholds the run entry at startup and the worker has no
-  Agent Deck tools (operator-verified on Muse Code 1.4.25). A trusted
-  workspace would load project `.mcp.json` servers, so any project server
-  (foreign, same-name `agent-deck`, or unparseable file) fails closed before
-  spawn and is rechecked at spawn (`agent-run/muse.ts`
-  `checkMuseProjectMcpIsolation`). Stderr lines matching
-  `warning|untrusted|delegation|error|fail` (`MUSE_STDERR_NOTICE_PATTERN`)
-  still surface as log notices and never fail the run.
+- muse: the workspace stays untrusted. The launcher starts `muse serve`
+  with an isolated worker config and admits its own `agent-deck` server
+  through the session protocol. It verifies the empty startup roster and
+  exact admitted session roster before sending the first turn. Launch
+  fails closed if the installed Muse build cannot prove admission or if
+  Agent Deck cannot connect (`agent-run/muse-serve.ts`).
 - claude: no workspace-trust gate in the adapter (`trustOverride` always
   false; `agent-run/claude.ts`).
 
