@@ -63,9 +63,12 @@
  *   entry would shadow the run's token-bearing user entry by same-name
  *   precedence, dropping the run token and effective profile. Unparseable
  *   project files fail closed too, the chain covers the canonical (real)
- *   cwd as well as the resolved one, and `start()` rechecks immediately
- *   before spawn (a `.mcp.json` created after the gate must not load).
- *   planStart records `trustOverride: true` (Cursor precedent).
+ *   cwd as well as the resolved one, admission classifies from one snapshot
+ *   per file (one enumeration, one read/parse — a switching reader cannot
+ *   pass the foreign and shadowing views different documents), and `start()`
+ *   rechecks immediately before spawn (a `.mcp.json` created after the gate
+ *   must not load). planStart records `trustOverride: true` (Cursor
+ *   precedent).
  * - Signed-in preflight is `providers.meta` in the Muse auth file (or
  *   META_API_KEY), which makes no model call; there is no `login status`
  *   subcommand.
@@ -444,22 +447,25 @@ function museMcpServerNames(documentText: string): string[] | null {
   return Object.keys(servers as Record<string, unknown>);
 }
 
+export type MuseProjectMcpSnapshot = {
+  foreign: Array<{ configPath: string; server: string }>;
+  shadowed: string[];
+};
+
 /**
- * Non-`agent-deck` servers defined by project MCP configs for `cwd` (NOT-671
- * finder; enforced NOT-735). Any entry here fails the run closed before
- * spawn: the worker cwd is trusted in the isolated config (or the run entry
- * would be withheld), so Muse would load the foreign server alongside the
- * run entry and the worker MCP session cannot be proven isolated to the run
- * entry. A project `agent-deck` entry is NOT covered here — see
- * `findMuseProjectAgentDeckEntries`, which fails closed for the shadowing
- * reason instead. Unparseable project files fail closed too — an unreadable
- * config cannot be proven isolated.
+ * Single-snapshot classification of project MCP configs for `cwd` (NOT-735
+ * repair round 3): one path enumeration and one read/parse per file. Both
+ * the foreign and the same-name `agent-deck` classifications derive from
+ * that one snapshot, so a workspace-controlled file cannot return an
+ * agent-deck-only document to the foreign pass and a foreign-only document
+ * to the shadowing pass and slip through admission. Unparseable files land
+ * in `foreign` (they cannot be proven isolated); files defining both a
+ * foreign server and `agent-deck` land in both lists and the admission check
+ * reports the foreign entry first.
  */
-export function findMuseForeignProjectServers(
-  cwd: string,
-  readFile: MuseFileReader,
-): Array<{ configPath: string; server: string }> {
+function snapshotMuseProjectMcp(cwd: string, readFile: MuseFileReader): MuseProjectMcpSnapshot {
   const foreign: Array<{ configPath: string; server: string }> = [];
+  const shadowed: string[] = [];
   for (const configPath of museProjectMcpPaths(cwd)) {
     const text = readFile(configPath);
     if (text === null) {
@@ -475,8 +481,30 @@ export function findMuseForeignProjectServers(
         foreign.push({ configPath, server: name });
       }
     }
+    if (names.includes('agent-deck')) {
+      shadowed.push(configPath);
+    }
   }
-  return foreign;
+  return { foreign, shadowed };
+}
+
+/**
+ * Non-`agent-deck` servers defined by project MCP configs for `cwd` (NOT-671
+ * finder; enforced NOT-735). Any entry here fails the run closed before
+ * spawn: the worker cwd is trusted in the isolated config (or the run entry
+ * would be withheld), so Muse would load the foreign server alongside the
+ * run entry and the worker MCP session cannot be proven isolated to the run
+ * entry. A project `agent-deck` entry is NOT covered here — see
+ * `findMuseProjectAgentDeckEntries`, which fails closed for the shadowing
+ * reason instead. Unparseable project files fail closed too — an unreadable
+ * config cannot be proven isolated. Single-snapshot view over
+ * `snapshotMuseProjectMcp`: one enumeration, one read/parse per file.
+ */
+export function findMuseForeignProjectServers(
+  cwd: string,
+  readFile: MuseFileReader,
+): Array<{ configPath: string; server: string }> {
+  return snapshotMuseProjectMcp(cwd, readFile).foreign;
 }
 
 /**
@@ -489,46 +517,37 @@ export function findMuseForeignProjectServers(
  * entry and the worker would connect without its run token and effective
  * profile, on resume as well as start. Unparseable project files are NOT
  * reported here (the foreign finder above already fails closed on those).
+ * Single-snapshot view over `snapshotMuseProjectMcp`: one enumeration, one
+ * read/parse per file.
  */
 export function findMuseProjectAgentDeckEntries(
   cwd: string,
   readFile: MuseFileReader,
 ): string[] {
-  const shadowed: string[] = [];
-  for (const configPath of museProjectMcpPaths(cwd)) {
-    const text = readFile(configPath);
-    if (text === null) {
-      continue;
-    }
-    const names = museMcpServerNames(text);
-    if (names === null) {
-      continue;
-    }
-    if (names.includes('agent-deck')) {
-      shadowed.push(configPath);
-    }
-  }
-  return shadowed;
+  return snapshotMuseProjectMcp(cwd, readFile).shadowed;
 }
 
 export type MuseProjectMcpIsolation = { ok: true } | { ok: false; remedy: string };
 
 /**
- * Shared project-MCP admission check (NOT-735 repair round 2): the worker
- * cwd is trusted in the isolated config (or the run entry is withheld), so
- * any project config contributing a foreign server, a same-name
- * `agent-deck` entry (which would shadow the run's token-bearing entry), or
- * an unparseable file fails closed. Called from `profileEnforcement` AND
- * rechecked in `start()` immediately before spawn: the service runs
- * `beforeStart`, writes metadata, and defers `start()` consumption after the
- * first scan, so a `.mcp.json` created or changed in between — on resume as
- * well as start — must not load in the trusted worker.
+ * Shared project-MCP admission check (NOT-735 repair round 2, single
+ * snapshot repair round 3): the worker cwd is trusted in the isolated
+ * config (or the run entry is withheld), so any project config contributing
+ * a foreign server, a same-name `agent-deck` entry (which would shadow the
+ * run's token-bearing entry), or an unparseable file fails closed. One path
+ * enumeration and one read/parse per file — both classifications come from
+ * the same `snapshotMuseProjectMcp` snapshot, never from two sequential
+ * scans. Called from `profileEnforcement` AND rechecked in `start()`
+ * immediately before spawn: the service runs `beforeStart`, writes metadata,
+ * and defers `start()` consumption after the first scan, so a `.mcp.json`
+ * created or changed in between — on resume as well as start — must not load
+ * in the trusted worker.
  */
 export function checkMuseProjectMcpIsolation(
   cwd: string,
   readFile: MuseFileReader,
 ): MuseProjectMcpIsolation {
-  const foreign = findMuseForeignProjectServers(cwd, readFile);
+  const { foreign, shadowed } = snapshotMuseProjectMcp(cwd, readFile);
   if (foreign.length > 0) {
     const first = foreign[0];
     return {
@@ -539,7 +558,6 @@ export function checkMuseProjectMcpIsolation(
         'then retry; no process was started.',
     };
   }
-  const shadowed = findMuseProjectAgentDeckEntries(cwd, readFile);
   if (shadowed.length > 0) {
     return {
       ok: false,

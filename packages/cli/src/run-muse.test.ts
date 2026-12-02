@@ -59,6 +59,9 @@
  * the gate — beforeStart, metadata, deferred start — must not load), and the
  * project chain covers the canonical (real) cwd as well as the resolved one
  * (a symlinked cwd must not skip repository-level configs).
+ * Repair round 3: admission classifies from one snapshot per file (one path
+ * enumeration, one read/parse) so a switching reader cannot return
+ * agent-deck-only to the foreign pass and foreign-only to the shadowing pass.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1388,6 +1391,50 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
     expect(findMuseForeignProjectServers(cwd, garbage)).toEqual([
       { configPath: path.join(cwd, '.mcp.json'), server: '<unparseable .mcp.json>' },
     ]);
+  });
+
+  it('admission snapshots each project file once: a switching reader cannot slip through (NOT-735 repair round 3)', () => {
+    // Two-pass admission (foreign scan, then shadowing scan) reads every
+    // candidate twice: a workspace-controlled file returning agent-deck-only
+    // on the first read and foreign-only on the second would pass both
+    // passes and return ok while the final foreign document loads. The
+    // single-snapshot check classifies both views from one read, so either
+    // first document fails closed and each candidate is read exactly once.
+    const agentDeckOnly = JSON.stringify({ mcpServers: { 'agent-deck': { type: 'http' } } });
+    const foreignOnly = JSON.stringify({ mcpServers: { stranger: { type: 'http' } } });
+    const cases: Array<{ first: string; second: string; match: RegExp; label: string }> = [
+      { first: agentDeckOnly, second: foreignOnly, match: /"agent-deck"/, label: 'agent-deck-only first' },
+      { first: foreignOnly, second: agentDeckOnly, match: /"stranger"/, label: 'foreign-only first' },
+    ];
+    for (const { first, second, match, label } of cases) {
+      const cwd = makeDir('agent-deck-muse-cwd-');
+      const candidates = museProjectMcpPaths(cwd);
+      const projectPath = candidates[0];
+      const reads = new Map<string, number>();
+      let projectReads = 0;
+      const switching: MuseFileReader = (filePath) => {
+        reads.set(filePath, (reads.get(filePath) ?? 0) + 1);
+        if (filePath !== projectPath) {
+          return null;
+        }
+        projectReads += 1;
+        return projectReads === 1 ? first : second;
+      };
+
+      const result = checkMuseProjectMcpIsolation(cwd, switching);
+
+      expect(result.ok, label).toBe(false);
+      if (!result.ok) {
+        expect(result.remedy, label).toMatch(/MCP isolation unavailable/);
+        expect(result.remedy, label).toMatch(match);
+      }
+      // One path enumeration and one read/parse per file: two passes would
+      // read every candidate twice.
+      expect([...reads.keys()].sort(), label).toEqual([...candidates].sort());
+      for (const candidate of candidates) {
+        expect(reads.get(candidate), `${label}: ${candidate}`).toBe(1);
+      }
+    }
   });
 
   it('an unwritable worker config fails the gate with a remedy', () => {
