@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.8.1 — 2026-12-02
+
+Clean up worker scratch
+
+- NOT-727: Agent Deck: give every start_run worker a per-run scratch root (TMPDIR) that is removed when the run ends (#284)
+
 ## 2.8.0 — 2026-11-30
 
 standing deck-admin for leader launch sessions via the x-agent-deck-standing-admin header
