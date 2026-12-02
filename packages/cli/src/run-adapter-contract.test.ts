@@ -212,9 +212,10 @@ function okMuseReadFile(): MuseFileReader {
     if (filePath.endsWith(`${path.sep}muse${path.sep}auth.json`)) {
       return JSON.stringify({ schema_version: 1, providers: { meta: { mechanism: 'oauth' } } });
     }
-    if (filePath.endsWith('settings.json') || filePath.endsWith('.mcp.json')) {
-      return JSON.stringify({ mcpServers: { 'agent-deck': { command: 'agent-deck' } } });
-    }
+    // NOT-735: the contract covers adapter mapping, not project-MCP
+    // admission, so the workspace holds no project .mcp.json — a project
+    // agent-deck entry here would (correctly) fail the fail-closed
+    // isolation check at the gate and again at spawn.
     return null;
   };
 }
