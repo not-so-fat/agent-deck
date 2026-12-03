@@ -1552,7 +1552,8 @@ describe('upgrade migration-first, codex timeout, add-failure recovery (NOT-576)
     expect(elapsed).toBeLessThan(10_000);
     const text = output.join('\n');
     expect(text).toContain('timed out after 200ms');
-    expect(text).toContain('codex plugin list --available --json');
+    // NOT-749: the failure names the exact (remote-discovery-disabled) subcommand.
+    expect(text).toContain('codex --disable remote_plugin plugin list --available --json timed out after 200ms');
     const rewritten = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(rewritten.mcpServers['agent-deck'].type).toBe('http');
     const rewrittenIdx = output.findIndex((line) => line.includes('rewrote legacy launcher entry'));
@@ -1583,7 +1584,10 @@ describe('upgrade migration-first, codex timeout, add-failure recovery (NOT-576)
     );
 
     const calls: string[][] = [];
-    const runner = async (args: string[]) => {
+    const runner = async (rawArgs: string[]) => {
+      // NOT-749: every plugin subcommand arrives with the per-subprocess override.
+      expect(rawArgs.slice(0, 2)).toEqual(['--disable', 'remote_plugin']);
+      const args = rawArgs.slice(2);
       calls.push(args);
       if (args[0] === 'plugin' && args[1] === 'list') {
         return {
