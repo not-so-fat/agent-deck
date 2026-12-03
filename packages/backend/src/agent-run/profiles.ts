@@ -240,3 +240,41 @@ export function mcpToolDenialReason(profile: RunToolsProfile, tool: string): str
 export function isMcpToolDeniedByProfile(profile: RunToolsProfile, tool: string): boolean {
   return mcpToolDenialReason(profile, tool) !== null;
 }
+
+/**
+ * Agent Deck MCP tools that never mutate state (NOT-735 repair round 6):
+ * exactly the `readonly` allow set minus `call_service_tool`, whose effect
+ * depends on its target. The daemon advertises these with MCP
+ * `annotations: { readOnlyHint: true }` on every session, so clients whose
+ * read-only policy admits hint-annotated tools — Muse Code 1.4.25
+ * (`mcp_read_only_hint_admissible`: a `denyUnmatched` session denies
+ * `get_session_context` with "no policy rule allows this action" unless the
+ * tool carries the hint) — can call them. The hint is advisory metadata
+ * only: server-side profile enforcement (`mcpToolDenialReason`) is
+ * unchanged, and other clients ignore annotations they do not gate on.
+ */
+export const WORKER_READ_ONLY_HINT_MCP_TOOLS: readonly string[] =
+  WORKER_READONLY_ALLOW_MCP_TOOLS.filter((tool) => tool !== 'call_service_tool');
+
+/**
+ * Whether the daemon advertises `tool` with `readOnlyHint: true` on a
+ * session whose worker profile is `profile` (`null` for leaders and other
+ * non-worker sessions). Pure reads (`WORKER_READ_ONLY_HINT_MCP_TOOLS`) are
+ * hinted on every session — the claim is true in every context.
+ * `call_service_tool` is hinted ONLY for `readonly` workers, where the
+ * server-side `call_service_tool` gate restricts every call to a target
+ * service tool annotated `readOnlyHint: true`, so the hint holds for what
+ * such a session can actually reach. `edit` workers and leaders may route
+ * mutating downstream tools through it, so the hint stays off there rather
+ * than over-claim. Unknown tools are never hinted (fail-closed, mirroring
+ * the deny-by-default profile sets).
+ */
+export function mcpToolReadOnlyHint(profile: RunToolsProfile | null, tool: string): boolean {
+  if (WORKER_READ_ONLY_HINT_MCP_TOOLS.includes(tool)) {
+    return true;
+  }
+  if (tool === 'call_service_tool' && profile === 'readonly') {
+    return true;
+  }
+  return false;
+}

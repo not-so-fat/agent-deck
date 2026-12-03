@@ -1,93 +1,234 @@
 /**
- * Muse adapter tests (NOT-407): the real `muse exec --json` fixture
- * captured on the owner's Mac (Muse Code 1.4.4, echo provider, /tmp/smoke,
- * "remember kiwi"), tool-profile argv mapping, resume, preflight, workspace
- * trust, and the session-receipt deck check.
+ * Muse adapter tests (NOT-407): the `muse serve` session flow over stdio,
+ * tool-profile serve argv, resume, preflight, the entryless worker config,
+ * per-session MCP admission verification, and the session-receipt deck check.
  *
- * The fixture file is byte-identical to the captured smoke output (36
- * records): every record carries `stream: {kind: "session", id}`, one
- * `run.output.delta` carries the answer text, and the final
- * `run.terminal.completed` carries the result text. The untrusted-workspace
- * warning is stderr-only, so it is fed through the fake child's stderr lines
- * (verbatim strings from the same capture), never through the fixture.
+ * The scripted host streams below mirror the echo-provider captures on Muse
+ * Code 1.4.25 (1.4.25-R9361.1): `initialize` grants `sessionMcp`, then
+ * `initialized`; `session/start` (or `session/resume`) with the admission
+ * config echoes `admittedSessionMcpServers: ["agent-deck"]` plus the
+ * session (`approvalMode.mode: "denyUnmatched"`); the host-global
+ * `mcpServer/list` is `[]` and the session-effective list is exactly the
+ * `agent-deck` session row; `turn/start` answers `disposition: "started"`;
+ * text streams as `item/delta` on the open `agentMessage`, the authoritative
+ * reply is that item's `item/completed` text, and our `turn/completed`
+ * carries the terminal.
  *
- * Synthetic records (tool events, receipts, garbage, terminal variants) are
- * labeled inline. Permission finding (a): 1.4.4 ships with NO named
- * permission profiles — `--permission-profile` only selects enterprise-plane
- * profiles and every candidate id errors "profile does not exist" — so tool
- * profiles map to Muse's own enforcement flags instead of profile ids, and
- * `--permission-profile` is never emitted. Enforcement (NOT-671): both
- * profiles pass `--approval-mode never`; readonly adds `--disable-write`
- * plus `--sandbox-network restricted` (sandbox on); edit adds
- * `--disable-sandbox` (sandbox off, so agent-home writes work).
- * `--disable-shell` is never passed (it would block readonly shell reads).
- * The gate fails closed unless `muse exec --help` lists every flag the
- * requested profile needs.
+ * Observed cause (NOT-735): a production `start_run` Muse worker (run entry
+ * discovered in user settings, workspace untrusted) had no Agent Deck
+ * tools, because Muse 1.4.25 withholds EVERY MCP server at startup in an
+ * untrusted workspace — user-settings entries and `-c` host-admitted
+ * entries alike — so an `exec`-based worker can never bind its run entry
+ * there. Repair round 5 replaces `exec` with a `serve` session host plus
+ * native per-session admission (`MUSE_EXPERIMENTAL_SESSION_MCP_ADMISSION=1`
+ * in the child env only): the workspace stays untrusted (no `trust.json`,
+ * no `--trust-workspace`, `trustOverride: false`), the worker settings
+ * carry no MCP entry at all, and the run's `agent-deck` entry (daemon URL
+ * plus workspace, launch-deck, playbook-pin, and worker-token headers)
+ * travels in the session admission config. Suppression is structural —
+ * verified live with a foreign project `.mcp.json` in a scratch git repo
+ * (effective roster exactly `[agent-deck source=session]`, global roster
+ * `[]`) — and the run-token header never lands on disk (marker-header
+ * probe: no on-disk hit under the serve home, session log included).
+ * Without the child opt-in the host explicitly refuses
+ * (`session_mcp_admission_unserved`); the adapter fails closed there, on a
+ * missing `sessionMcp` grant, and on any inexact echo or roster — always
+ * before a turn is sent.
  *
- * Mapping evidence (Muse Code 1.4.4, 1.4.4-R5419.1, enforcement re-verified
- * on 1.4.25): `muse --version`, `muse --help` (approval on-request default,
- * `--permission-profile` selects a named profile), `muse exec --help`
- * (`--approval-mode` never, `--sandbox-network` restricted,
- * `--disable-write` blocks non-shell workspace writes, `--disable-sandbox`
- * lifts the filesystem sandbox; approval and sandbox ON by default),
- * `muse mcp --help` / `muse mcp login --help` (`muse mcp
- * login <server>` is the OAuth login command; the agent-deck entry is named
- * `agent-deck`), `muse config --help` (profiles live in enterprise plane
- * documents, not user settings).
+ * Permission finding: no named permission profile exists (1.4.4 shipped
+ * none and user settings accept none), so `--permission-profile` is never
+ * emitted. Enforcement (NOT-671): the serve host spawns with the profile's
+ * sandbox posture — readonly adds `--disable-write` plus `--sandbox-network
+ * restricted` (sandbox on); edit adds `--disable-sandbox` (sandbox off, so
+ * agent-home writes work) — and every session runs wire approval
+ * `denyUnmatched`. `--disable-shell` is never passed (it would block
+ * readonly shell reads). The gate fails closed unless `muse serve --help`
+ * lists every flag the requested profile needs.
+ *
+ * Repair round 6 cause (Muse Code 1.4.25, 1.4.25-R9361.1): a host smoke
+ * with loopback access started cleanly and admitted only `agent-deck`,
+ * then the readonly session denied `get_session_context` with
+ * `deny_unmatched` ("no policy rule allows this action"). There is no
+ * launcher-side MCP tool allowlist on this build — the session entry
+ * ignores `enabled_tools`/`disabled_tools` and every camelCase spelling
+ * (inventory stays unfiltered), a same-named settings entry conflicts
+ * (`session_mcp_name_conflict`), `approvalRules` is shell-prefix-only and
+ * unserved, `allowedBuiltInTools` is unserved
+ * (`built_in_tool_restriction_unserved`), `approval-policy.json` holds
+ * only computer-use app lists, and a flag-fixed session cannot select a
+ * profile — so the allow rule Muse honors is the MCP `readOnlyHint` tool
+ * annotation (`mcp_read_only_hint_admissible` trigger). The daemon now
+ * advertises the readonly-allowed reads (and `call_service_tool` for
+ * readonly workers, server-side gated to read-only targets) with the hint,
+ * derived from the shared worker profile; the launcher half is unchanged
+ * (untrusted workspace, `denyUnmatched`, admission entry, launch headers).
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { McpLaunchPlan } from './mcp-launcher';
 import type { RunToolsProfile } from '@agent-deck/backend/agent-run';
 import {
+  assertMuseAdmissionEcho,
+  assertMuseApprovalEcho,
+  assertMuseHostMcpEmpty,
+  assertMuseSessionMcpGranted,
+  assertMuseSessionRoster,
   assertSafeMuseResumeId,
-  buildMuseArgv,
-  buildMuseWorkerMcpEntry,
+  buildMuseServeArgv,
+  buildMuseSessionMcpEntry,
+  buildMuseSessionResumeParams,
+  buildMuseSessionStartParams,
+  buildMuseTurnStartParams,
   buildMuseWorkerSettingsDocument,
   cleanupMuseWorkerConfig,
   createMuseAdapter,
+  createMuseServeStreamContext,
   createRunAdapter,
-  findMuseForeignProjectServers,
-  findMuseProjectAgentDeckEntries,
-  MUSE_APPROVAL_FLAGS,
+  isMuseAdmissionUnserved,
+  isMuseServeTurnCompleted,
   MUSE_EDIT_ONLY_FLAGS,
   MUSE_FLAGS_FOR_PROFILE,
   MUSE_FORBIDDEN_FLAGS,
-  mergeMuseLines,
-  museDenialFromPayload,
-  museEnforcementFlagsSupported,
-  museEventsFromLine,
-  museHelpTextSupportsEnforcement,
-  museNoticeFromStderr,
+  MUSE_SERVE_ADMISSION_ENV_VAR,
+  MUSE_SERVE_APPROVAL_MODE,
+  mcpToolReadOnlyHint,
+  museAdmissionUnservedRemedy,
+  museCommandId,
+  museDenialFromToolItem,
+  museDenialFromTurnFailure,
+  museServeEnforcementSupported,
+  museServeEventsFromNotification,
+  museServeHelpSupportsEnforcement,
+  MUSE_SERVE_VERSION_NOTE,
   setupMuseWorkerConfig,
   type MuseFileReader,
-  type MuseLineContext,
   type MuseProbe,
-  type MuseSpawn,
+  type MuseServeSpawn,
+  type MuseServeStreamContext,
 } from '@agent-deck/backend/agent-run';
 import { runRunCommand, type RunDeps, type RunMeta } from './run';
 
 const DECK = { id: 'deck-planner', name: 'planner' };
 
-const MUSE_FIXTURE_LINES = fs
-  .readFileSync(fileURLToPath(new URL('./run-muse.fixture.jsonl', import.meta.url)), 'utf8')
-  .trim()
-  .split('\n');
-const MUSE_SESSION_ID = (
-  JSON.parse(MUSE_FIXTURE_LINES[0]) as { stream: { kind: string; id: string } }
-).stream.id;
+const MUSE_SESSION_ID = '01a23644-3122-7903-ad39-15f6b4824c65';
+const MUSE_TURN_ID = '01a23644-31a6-7a6b-afb6-c65e2b10eb9a';
 
-// Verbatim stderr from the /tmp/smoke capture (Muse Code 1.4.4): the first
-// line is routine diagnostics (ignored), the second is the
-// untrusted-workspace warning (notice).
-const MUSE_FIXTURE_STDERR = [
-  'muse: workspace root: /private/tmp/smoke (cwd default)',
-  'muse: Agent delegation: auto unavailable: workspace is untrusted.',
-];
+const json = (value: unknown): string => JSON.stringify(value);
+const response = (id: number, result: unknown): string =>
+  json({ jsonrpc: '2.0', id, result });
+const responseError = (id: number, error: unknown): string =>
+  json({ jsonrpc: '2.0', id, error });
+const notif = (method: string, params: unknown): string =>
+  json({ jsonrpc: '2.0', method, params });
+
+function initResultLine(id = 1, granted: string[] = ['sessionMcp']): string {
+  return response(id, { grantedCapabilities: granted });
+}
+
+function sessionObject(sessionId: string, approvalMode = 'denyUnmatched'): Record<string, unknown> {
+  return { sessionId, approvalMode: { mode: approvalMode, source: 'startup' } };
+}
+
+function startResultLine(
+  id: number,
+  sessionId: string,
+  opts: { admitted?: unknown; approvalMode?: string } = {},
+): string {
+  // An explicit `admitted: undefined` omits the member (the pre-feature
+  // host shape); an absent option echoes the run entry.
+  const result: Record<string, unknown> = {
+    session: sessionObject(sessionId, opts.approvalMode),
+    viewCursor: 'v:1',
+  };
+  result.admittedSessionMcpServers = 'admitted' in opts ? opts.admitted : ['agent-deck'];
+  return response(id, result);
+}
+
+function resumeResultLine(
+  id: number,
+  sessionId: string,
+  opts: { admitted?: unknown; approvalMode?: string } = {},
+): string {
+  const result: Record<string, unknown> = {
+    session: sessionObject(sessionId, opts.approvalMode),
+    viewCursor: 'v:2',
+  };
+  result.admittedSessionMcpServers = 'admitted' in opts ? opts.admitted : ['agent-deck'];
+  return response(id, result);
+}
+
+const AGENT_DECK_ROSTER_ROW = {
+  name: 'agent-deck',
+  oauth: 'notSupported',
+  source: 'session',
+  transport: 'streamableHttp',
+};
+
+function listResultLine(id: number, servers: unknown[]): string {
+  return response(id, { servers });
+}
+
+function turnAckLine(id: number, turnId: string, disposition = 'started'): string {
+  return response(id, {
+    commandId: 'cmd-1',
+    disposition,
+    startedNewTurn: disposition === 'started',
+    status: 'accepted',
+    turnId,
+  });
+}
+
+function itemStartedLine(sessionId: string, item: Record<string, unknown>): string {
+  return notif('item/started', { sessionId, viewCursor: 'v', item });
+}
+
+function itemDeltaLine(sessionId: string, itemId: string, delta: string, field?: string): string {
+  return notif('item/delta', {
+    sessionId,
+    viewCursor: 'v',
+    itemId,
+    delta,
+    ...(field ? { field } : {}),
+  });
+}
+
+function itemCompletedLine(sessionId: string, item: Record<string, unknown>): string {
+  return notif('item/completed', { sessionId, viewCursor: 'v', item });
+}
+
+function turnCompletedLine(
+  sessionId: string,
+  turnId: string,
+  terminal: string,
+  extra: Record<string, unknown> = {},
+): string {
+  return notif('turn/completed', { sessionId, turnId, viewCursor: 'v', terminal, ...extra });
+}
+
+/**
+ * A full successful launch: handshake, admission, empty global roster,
+ * exact session roster, turn ack, one agent message streamed + completed,
+ * and the completed terminal. Request ids are sequential (1..5) because
+ * the driver awaits each RPC before sending the next.
+ */
+function successScript(sessionId: string, turnId: string, text: string, middle: string[] = []): string[] {
+  const itemId = 'item-agent-1';
+  return [
+    initResultLine(1),
+    startResultLine(2, sessionId),
+    listResultLine(3, []),
+    listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+    turnAckLine(5, turnId),
+    itemStartedLine(sessionId, { itemId, kind: 'agentMessage', status: 'inProgress', turnId, text: '' }),
+    ...middle,
+    itemDeltaLine(sessionId, itemId, text),
+    itemCompletedLine(sessionId, { itemId, kind: 'agentMessage', status: 'completed', turnId, text }),
+    turnCompletedLine(sessionId, turnId, 'completed'),
+  ];
+}
 
 const tmpDirs: string[] = [];
 let logs: string[];
@@ -129,45 +270,67 @@ function matchingPlan(cwd: string): McpLaunchPlan {
   };
 }
 
-type MuseSpawnCall = { bin: string; argv: string[]; cwd: string; env?: NodeJS.ProcessEnv };
+type MuseServeCall = { bin: string; argv: string[]; cwd: string; env?: NodeJS.ProcessEnv };
 
-function fakeMuseSpawn(
-  lines: string[] = MUSE_FIXTURE_LINES,
-  opts: { stderrLines?: string[]; code?: number; stderrTail?: string } = {},
-): { spawn: MuseSpawn; calls: MuseSpawnCall[] } {
-  const calls: MuseSpawnCall[] = [];
-  const spawn = vi.fn(
-    (bin: string, argv: string[], spawnOpts: { cwd: string; env?: NodeJS.ProcessEnv }) => {
-      calls.push({ bin, argv, cwd: spawnOpts.cwd, ...(spawnOpts.env ? { env: spawnOpts.env } : {}) });
-      return {
-        stdout: (async function* (): AsyncGenerator<string> {
+function fakeMuseServe(
+  lines: string[] | (() => AsyncIterable<string>),
+  opts: { code?: number; stderrTail?: string } = {},
+): {
+  spawn: MuseServeSpawn;
+  calls: MuseServeCall[];
+  sent: Array<Record<string, unknown>>;
+  kills: () => number;
+} {
+  const calls: MuseServeCall[] = [];
+  const sent: Array<Record<string, unknown>> = [];
+  let killCount = 0;
+  const linesFor = (): AsyncIterable<string> =>
+    typeof lines === 'function'
+      ? lines()
+      : (async function* (): AsyncGenerator<string> {
           yield* lines;
-        })(),
-        stderr: (async function* (): AsyncGenerator<string> {
-          yield* (opts.stderrLines ?? []);
-        })(),
-        wait: async () => ({ code: opts.code ?? 0, stderrTail: opts.stderrTail ?? '' }),
-      };
-    },
-  );
-  return { spawn: spawn as unknown as MuseSpawn, calls };
+        })();
+  const spawn = vi.fn((bin: string, argv: string[], spawnOpts: MuseServeSpawnOpts) => {
+    calls.push({ bin, argv, cwd: spawnOpts.cwd, ...(spawnOpts.env ? { env: spawnOpts.env } : {}) });
+    const stdin = {
+      write: (chunk: unknown): boolean => {
+        for (const line of String(chunk).split('\n')) {
+          if (line.trim()) {
+            sent.push(JSON.parse(line) as Record<string, unknown>);
+          }
+        }
+        return true;
+      },
+      end: (): void => {},
+    };
+    return {
+      stdin,
+      stdout: linesFor(),
+      wait: async () => ({ code: opts.code ?? 0, stderrTail: opts.stderrTail ?? '' }),
+      kill: () => {
+        killCount += 1;
+      },
+    };
+  });
+  return { spawn: spawn as unknown as MuseServeSpawn, calls, sent, kills: () => killCount };
 }
 
-export const MUSE_EXEC_HELP_FIXTURE =
-  'Usage: muse exec [options]\n' +
-  '  --approval-mode <MODE>  Tool approval mode: untrusted|on-request|never\n' +
-  '  --sandbox-network <MODE>  Sandbox network mode\n' +
-  '  --disable-write  Disable non-shell workspace filesystem writes\n' +
-  '  --disable-sandbox  Disable the filesystem sandbox\n' +
-  '  --disable-shell  Disable workspace shell execution\n';
+type MuseServeSpawnOpts = { cwd: string; env?: NodeJS.ProcessEnv };
+
+export const MUSE_SERVE_HELP_FIXTURE =
+  'muse serve — serve an MSP session host over stdio\n' +
+  '      --sandbox-network <MODE>  Sandbox network mode (default: proxy-only)\n' +
+  '      --disable-write  Disable non-shell workspace filesystem writes\n' +
+  '      --disable-sandbox  Disable shell filesystem/network sandboxing for this host\n' +
+  '      --disable-shell  Disable workspace shell execution\n';
 
 function okMuseProbe(): MuseProbe {
   return (bin: string, argv: string[]) => {
     if (argv[0] === '--version') {
       return { code: 0, stdout: 'Muse Code 1.4.25 (1.4.25-R9361.1)\n', stderr: '' };
     }
-    if (argv[0] === 'exec' && argv[1] === '--help') {
-      return { code: 0, stdout: MUSE_EXEC_HELP_FIXTURE, stderr: '' };
+    if (argv[0] === 'serve' && argv[1] === '--help') {
+      return { code: 0, stdout: MUSE_SERVE_HELP_FIXTURE, stderr: '' };
     }
     return { code: 1, stdout: '', stderr: '' };
   };
@@ -177,67 +340,48 @@ const AUTH_JSON = JSON.stringify({
   schema_version: 1,
   providers: { meta: { mechanism: 'oauth', storage: 'keychain' } },
 });
-const SETTINGS_WITH_ENTRY = JSON.stringify({
-  schema_version: 1,
-  mcpServers: { 'agent-deck': { command: 'agent-deck', args: ['mcp-launch'] } },
-});
 
-/**
- * Canned Muse config files: signed in (auth records a meta provider) and
- * MCP-wired (global settings carry the agent-deck entry) unless overridden.
- */
-function fakeMuseReadFile(
-  cwd: string,
-  overrides: { auth?: string | null; globalSettings?: string | null; projectSettings?: string | null } = {},
-): MuseFileReader & { paths: string[] } {
-  const paths: string[] = [];
-  const readFile = ((filePath: string): string | null => {
-    paths.push(filePath);
+/** Canned auth: signed in unless overridden (nothing else is read). */
+function fakeMuseReadFile(overrides: { auth?: string | null } = {}): MuseFileReader {
+  return (filePath: string): string | null => {
     if (filePath.endsWith(`${path.sep}muse${path.sep}auth.json`)) {
       return overrides.auth === undefined ? AUTH_JSON : overrides.auth;
     }
-    if (filePath === path.join(cwd, '.mcp.json')) {
-      return overrides.projectSettings === undefined ? null : overrides.projectSettings;
-    }
-    if (filePath.endsWith(`${path.sep}muse${path.sep}settings.json`)) {
-      return overrides.globalSettings === undefined ? SETTINGS_WITH_ENTRY : overrides.globalSettings;
-    }
     return null;
-  }) as MuseFileReader & { paths: string[] };
-  readFile.paths = paths;
-  return readFile;
+  };
 }
 
 function makeDeps(
   cwd: string,
   homeDir: string,
   overrides: {
-    lines?: string[];
-    stderrLines?: string[];
+    lines?: string[] | (() => AsyncIterable<string>);
     code?: number;
     stderrTail?: string;
     probe?: MuseProbe;
     readFile?: MuseFileReader;
     plan?: McpLaunchPlan | null;
+    serveTimeoutMs?: number;
     /** When true the real NOT-671 profile gate runs instead of the bypass. */
     enforceProfile?: boolean;
   } = {},
-): RunDeps & { calls: MuseSpawnCall[] } {
-  const { spawn, calls } = fakeMuseSpawn(overrides.lines, {
-    ...(overrides.stderrLines !== undefined ? { stderrLines: overrides.stderrLines } : {}),
+): RunDeps & { calls: MuseServeCall[]; sent: Array<Record<string, unknown>> } {
+  const { spawn, calls, sent } = fakeMuseServe(overrides.lines ?? successScript(MUSE_SESSION_ID, MUSE_TURN_ID, 'echo: remember kiwi'), {
     ...(overrides.code !== undefined ? { code: overrides.code } : {}),
     ...(overrides.stderrTail !== undefined ? { stderrTail: overrides.stderrTail } : {}),
   });
-  const muse = {
+  const muse: RunDeps['muse'] = {
     probe: overrides.probe ?? okMuseProbe(),
     spawn,
-    readFile: overrides.readFile ?? fakeMuseReadFile(cwd),
+    readFile: overrides.readFile ?? fakeMuseReadFile(),
+    ...(overrides.serveTimeoutMs !== undefined ? { serveTimeoutMs: overrides.serveTimeoutMs } : {}),
   };
   return {
     calls,
+    sent,
     muse,
     // Real adapter behavior with the NOT-669 gate bypassed (unless the test
-    // asks for enforcement): these tests exercise argv/event mapping.
+    // asks for enforcement): these tests exercise mapping.
     ...(overrides.enforceProfile
       ? {}
       : {
@@ -274,49 +418,12 @@ function readMeta(logPath: string): RunMeta {
   ) as RunMeta;
 }
 
-const museLine = (value: unknown): string => JSON.stringify(value);
-
-function envelope(sessionId: string, payloadType: string, payload: unknown): string {
-  return museLine({
-    schema_version: 1,
-    stream: { kind: 'session', id: sessionId },
-    record_type: 'event',
-    payload_type: payloadType,
-    payload_schema_version: 1,
-    payload,
-  });
+function sentMethod(sent: Array<Record<string, unknown>>, method: string): Record<string, unknown> | undefined {
+  return sent.find((line) => line.method === method);
 }
 
-function deltaLine(sessionId: string, text: string): string {
-  return envelope(sessionId, 'run.output.delta', { kind: 'run_output_delta', text });
-}
-
-function toolLine(sessionId: string, toolName: string): string {
-  return envelope(sessionId, 'tool_batch.effect.started', {
-    kind: 'tool_batch_effect',
-    record: { kind: 'tool_batch_effect_start', tool_name: toolName, call_id: 'call_synth_1' },
-  });
-}
-
-function terminalLine(sessionId: string, text: string): string {
-  return envelope(sessionId, 'run.terminal.completed', {
-    kind: 'run_terminal',
-    terminal: 'completed',
-    text,
-    reason: null,
-  });
-}
-
-function successStream(sessionId: string, middle: string[] = []): string[] {
-  return [
-    envelope(sessionId, 'run.lifecycle.started', { kind: 'run_started' }),
-    ...middle,
-    terminalLine(sessionId, 'echo: remember kiwi'),
-  ];
-}
-
-describe('muse fixture mapping (NOT-407)', () => {
-  it('the session event yields sessionId on result and end', async () => {
+describe('muse serve mapping (NOT-407)', () => {
+  it('a successful turn yields text, result, and end with the session id', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir);
@@ -335,55 +442,64 @@ describe('muse fixture mapping (NOT-407)', () => {
       state: 'ended',
       sessionId: MUSE_SESSION_ID,
     });
+    // Launch order: initialize, session/start, two roster lists, turn/start.
+    expect(deps.sent.map((line) => line.method)).toEqual([
+      'initialize',
+      'initialized',
+      'session/start',
+      'mcpServer/list',
+      'mcpServer/list',
+      'turn/start',
+    ]);
   });
 
-  it('run.terminal.completed yields result and end', async () => {
+  it('the completed agent message is authoritative over streamed deltas', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
+    const itemId = 'item-agent-9';
     const deps = makeDeps(cwd, homeDir, {
-      lines: successStream('ses_terminal', [deltaLine('ses_terminal', 'hello')]),
+      lines: [
+        initResultLine(1),
+        startResultLine(2, MUSE_SESSION_ID),
+        listResultLine(3, []),
+        listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+        turnAckLine(5, MUSE_TURN_ID),
+        itemStartedLine(MUSE_SESSION_ID, { itemId, kind: 'agentMessage', status: 'inProgress', turnId: MUSE_TURN_ID }),
+        itemDeltaLine(MUSE_SESSION_ID, itemId, 'ec'),
+        itemDeltaLine(MUSE_SESSION_ID, itemId, 'ho'),
+        itemCompletedLine(MUSE_SESSION_ID, {
+          itemId,
+          kind: 'agentMessage',
+          status: 'completed',
+          turnId: MUSE_TURN_ID,
+          text: 'echo: remember kiwi',
+        }),
+        turnCompletedLine(MUSE_SESSION_ID, MUSE_TURN_ID, 'completed'),
+      ],
     });
 
     expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
 
     const lines = readJsonLines(logPathFromStdout());
-    expect(lines.map((line) => line.t)).toEqual(['text', 'result', 'end']);
-    expect(lines[1]).toMatchObject({
-      t: 'result',
-      sessionId: 'ses_terminal',
-      subtype: 'success',
-      result: 'echo: remember kiwi',
-    });
-    expect(lines[2]).toMatchObject({ t: 'end', sessionId: 'ses_terminal' });
+    expect(lines.map((line) => line.t)).toEqual(['text', 'text', 'result', 'end']);
+    expect(lines[0]['text']).toBe('ec');
+    expect(lines[1]['text']).toBe('ho');
+    expect(lines[2]).toMatchObject({ subtype: 'success', result: 'echo: remember kiwi' });
   });
 
-  it('the untrusted-workspace warning yields a notice and the run still ends ended', async () => {
-    const cwd = makeDir('agent-deck-muse-cwd-');
-    const homeDir = makeDir('agent-deck-muse-home-');
-    const deps = makeDeps(cwd, homeDir, { stderrLines: MUSE_FIXTURE_STDERR });
-
-    expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
-
-    const lines = readJsonLines(logPathFromStdout());
-    // The merge consumes both streams, so the startup warning surfaces
-    // before the streamed answer — the same order production shows.
-    expect(lines.map((line) => line.t)).toEqual(['notice', 'text', 'result', 'end']);
-    const notice = lines.find((line) => line.t === 'notice') ?? {};
-    expect(String(notice['message'])).toContain('workspace is untrusted');
-    expect(String(notice['message'])).toContain('Agent delegation');
-    expect(notice).toMatchObject({ sessionId: MUSE_SESSION_ID });
-    // The routine `workspace root` diagnostic stays out of the log.
-    expect(lines.filter((line) => line.t === 'notice')).toHaveLength(1);
-    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'ended' });
-  });
-
-  it('no terminal event yields error', async () => {
+  it('a failed turn yields a failed result and ends the run error', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir, {
       lines: [
-        envelope('ses_cut', 'run.lifecycle.started', { kind: 'run_started' }),
-        deltaLine('ses_cut', 'cut off'),
+        initResultLine(1),
+        startResultLine(2, MUSE_SESSION_ID),
+        listResultLine(3, []),
+        listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+        turnAckLine(5, MUSE_TURN_ID),
+        turnCompletedLine(MUSE_SESSION_ID, MUSE_TURN_ID, 'failed', {
+          reason: 'invalid run configuration: Required MCP server `agent-deck` failed during startup',
+        }),
       ],
     });
 
@@ -391,40 +507,59 @@ describe('muse fixture mapping (NOT-407)', () => {
 
     expect(code).not.toBe(0);
     const lines = readJsonLines(logPathFromStdout());
-    expect(lines.map((line) => line.t)).toEqual(['text', 'end']);
-    expect(lines[1]).toMatchObject({ t: 'end', sessionId: 'ses_cut' });
-    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'error' });
+    expect(lines.map((line) => line.t)).toEqual(['result', 'end']);
+    expect(lines[0]).toMatchObject({ t: 'result', subtype: 'failed', sessionId: MUSE_SESSION_ID });
+    expect(String(lines[0]['result'])).toContain('Required MCP server `agent-deck` failed');
+    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'error', sessionId: MUSE_SESSION_ID });
   });
 
-  it('a non-zero exit yields error even after run.terminal.completed', async () => {
+  it('stdout ending before the turn completes yields error', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
+    const itemId = 'item-agent-cut';
     const deps = makeDeps(cwd, homeDir, {
-      lines: successStream('ses_doomed', [deltaLine('ses_doomed', 'almost done')]),
+      lines: [
+        initResultLine(1),
+        startResultLine(2, MUSE_SESSION_ID),
+        listResultLine(3, []),
+        listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+        turnAckLine(5, MUSE_TURN_ID),
+        itemStartedLine(MUSE_SESSION_ID, { itemId, kind: 'agentMessage', status: 'inProgress', turnId: MUSE_TURN_ID }),
+        itemDeltaLine(MUSE_SESSION_ID, itemId, 'cut off'),
+      ],
       code: 1,
-      stderrTail: 'fatal: something broke',
+      stderrTail: 'host crashed',
     });
 
     const code = await runRunCommand(museArgs(cwd), deps);
 
     expect(code).not.toBe(0);
     const lines = readJsonLines(logPathFromStdout());
-    expect(lines.map((line) => line.t)).toEqual(['text', 'result', 'error']);
-    expect(String(lines[2]['message'])).toContain('muse exited with code 1');
-    expect(String(lines[2]['message'])).toContain('fatal: something broke');
-    expect(readMeta(logPathFromStdout())).toMatchObject({
-      state: 'error',
-      sessionId: 'ses_doomed',
-    });
+    expect(lines.map((line) => line.t)).toEqual(['text', 'error']);
+    expect(String(lines[1]['message'])).toContain('ended before the turn completed');
+    expect(String(lines[1]['message'])).toContain('host crashed');
+    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'error' });
   });
 
-  it('tool_batch.effect.started becomes tool lines (synthetic record)', async () => {
+  it('a toolCall item start becomes tool lines', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir, {
-      lines: successStream('ses_tools', [
-        toolLine('ses_tools', 'read_memory'),
-        deltaLine('ses_tools', 'done'),
+      lines: successScript('ses_tools', 'turn-tools', 'done', [
+        itemStartedLine('ses_tools', {
+          itemId: 'item-tool-1',
+          kind: 'toolCall',
+          status: 'inProgress',
+          turnId: 'turn-tools',
+          tool: 'read_memory',
+        }),
+        itemCompletedLine('ses_tools', {
+          itemId: 'item-tool-1',
+          kind: 'toolCall',
+          status: 'completed',
+          turnId: 'turn-tools',
+          tool: 'read_memory',
+        }),
       ]),
     });
 
@@ -435,46 +570,31 @@ describe('muse fixture mapping (NOT-407)', () => {
     expect(lines[0]).toMatchObject({ t: 'tool', name: 'read_memory' });
   });
 
-  it('unparseable stdout lines become notice and do not fail the run (synthetic)', async () => {
+  it('an unparseable host line fails the run closed (protocol)', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
-    const stream = successStream('ses_garbage', [deltaLine('ses_garbage', 'ok')]);
-    stream.splice(1, 0, 'NOT JSON {{{');
-    const deps = makeDeps(cwd, homeDir, { lines: stream });
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [initResultLine(1), 'NOT JSON {{{'],
+    });
 
-    expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
 
     const lines = readJsonLines(logPathFromStdout());
-    expect(lines.map((line) => line.t)).toEqual(['notice', 'text', 'result', 'end']);
-    expect(String(lines[0]['message'])).toContain('unparseable muse output');
+    expect(lines.map((line) => line.t)).toEqual(['error']);
+    expect(String(lines[0]['message'])).toContain('unparseable');
+    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'error' });
   });
 });
 
-describe('muse argv and tool profiles (NOT-407, enforcement NOT-671)', () => {
-  const PROMPT = 'remember kiwi';
-
+describe('muse serve argv and tool profiles (NOT-407, enforcement NOT-671)', () => {
   it.each([
-    [
-      'readonly',
-      [
-        'exec',
-        '--json',
-        '--approval-mode',
-        'never',
-        '--disable-write',
-        '--sandbox-network',
-        'restricted',
-        '--',
-        PROMPT,
-      ],
-    ],
-    ['edit', ['exec', '--json', '--approval-mode', 'never', '--disable-sandbox', '--', PROMPT]],
-  ])('start argv for --tools %s', (tools, expected) => {
-    expect(buildMuseArgv({ prompt: PROMPT, tools: tools as RunToolsProfile })).toEqual(expected);
+    ['readonly', ['serve', '--disable-write', '--sandbox-network', 'restricted']],
+    ['edit', ['serve', '--disable-sandbox']],
+  ])('serve argv for --tools %s', (tools, expected) => {
+    expect(buildMuseServeArgv({ tools: tools as RunToolsProfile })).toEqual(expected);
   });
 
-  it('each tool profile produces its recorded permission flags (no --permission-profile id exists in 1.4.4)', async () => {
-    expect(MUSE_APPROVAL_FLAGS).toEqual(['--approval-mode', 'never']);
+  it('each tool profile spawns its recorded posture flags (approval is wire-selected)', async () => {
     expect(MUSE_FLAGS_FOR_PROFILE).toEqual({
       readonly: ['--disable-write', '--sandbox-network', 'restricted'],
       edit: ['--disable-sandbox'],
@@ -487,39 +607,27 @@ describe('muse argv and tool profiles (NOT-407, enforcement NOT-671)', () => {
       expect(await runRunCommand(museArgs(cwd, ['--tools', tools]), deps)).toBe(0);
 
       expect(deps.calls).toHaveLength(1);
-      const argv = deps.calls[0].argv;
-      expect(argv.slice(0, 4)).toEqual(['exec', '--json', '--approval-mode', 'never']);
-      expect(argv.slice(4, 4 + MUSE_FLAGS_FOR_PROFILE[tools].length)).toEqual([
-        ...MUSE_FLAGS_FOR_PROFILE[tools],
-      ]);
-      expect(argv.at(-2)).toBe('--');
-      expect(argv.at(-1)).toBe('remember kiwi');
+      expect(deps.calls[0].argv).toEqual(['serve', ...MUSE_FLAGS_FOR_PROFILE[tools]]);
       expect(deps.calls[0].cwd).toBe(cwd);
+      // Approval travels on the wire, never in argv.
+      const start = sentMethod(deps.sent, 'session/start')?.params as Record<string, unknown>;
+      expect(start?.approvalMode).toBe('denyUnmatched');
+      expect(MUSE_SERVE_APPROVAL_MODE).toBe('denyUnmatched');
       expect(readMeta(logPathFromStdout())).toMatchObject({ tools });
     }
   });
 
-  it('enforcement flags are unconditional on start and resume; shell reads stay available', () => {
-    // There is no read-only --permission-profile id to go missing (1.4.4
-    // ships none and user settings accept none), so enforcement is
-    // structural: every argv carries --approval-mode never plus its profile
-    // flags, on start and resume. --disable-shell is never passed: it would
-    // block readonly shell reads too.
-    for (const resumeId of [undefined, '01a13012-b2c8-7da0-8d3d-1397cfaf5952']) {
-      const argv = buildMuseArgv({
-        prompt: 'p',
-        tools: 'readonly',
-        ...(resumeId ? { resumeId } : {}),
-      });
-      expect(argv).toContain('--approval-mode');
-      expect(argv).toContain('never');
-      expect(argv).toContain('--disable-write');
-      expect(argv).toContain('--sandbox-network');
-      expect(argv).toContain('restricted');
-      expect(argv).not.toContain('--disable-shell');
-    }
-    const editArgv = buildMuseArgv({ prompt: 'p', tools: 'edit' });
-    expect(editArgv).toContain('--approval-mode');
+  it('enforcement flags are unconditional; shell reads stay available', () => {
+    // There is no read-only --permission-profile id to go missing, so
+    // enforcement is structural: every serve argv carries its profile
+    // flags. --disable-shell is never passed: it would block readonly
+    // shell reads too.
+    const argv = buildMuseServeArgv({ tools: 'readonly' });
+    expect(argv).toContain('--disable-write');
+    expect(argv).toContain('--sandbox-network');
+    expect(argv).toContain('restricted');
+    expect(argv).not.toContain('--disable-shell');
+    const editArgv = buildMuseServeArgv({ tools: 'edit' });
     expect(editArgv).toContain('--disable-sandbox');
     expect(editArgv).not.toContain('--sandbox-network');
     expect(editArgv).not.toContain('--disable-write');
@@ -527,24 +635,23 @@ describe('muse argv and tool profiles (NOT-407, enforcement NOT-671)', () => {
     expect(editArgv).not.toContain('--disable-shell');
   });
 
-  it('a build without the enforcement flags fails closed for both profiles before any model call', async () => {
+  it('a build without the enforcement flags fails closed for both profiles before any spawn', async () => {
     // The installed muse does not list the enforcement flags (older/newer
     // build): the profile gate fails closed with a remedy and the run never
-    // spawns — for readonly and edit alike, since both need --approval-mode
-    // and their own profile flags.
+    // spawns — for readonly and edit alike.
     const noFlagsProbe: MuseProbe = (bin, argv) => {
       if (argv[0] === '--version') {
         return { code: 0, stdout: 'Muse Code 1.4.4 (1.4.4-R5419.1)\n', stderr: '' };
       }
-      if (argv[0] === 'exec' && argv[1] === '--help') {
-        return { code: 0, stdout: 'Usage: muse exec [options]\n  --json  Output JSONL\n', stderr: '' };
+      if (argv[0] === 'serve' && argv[1] === '--help') {
+        return { code: 0, stdout: 'muse serve — serve an MSP session host over stdio\n', stderr: '' };
       }
       return { code: 1, stdout: '', stderr: '' };
     };
-    expect(museEnforcementFlagsSupported(okMuseProbe(), 'muse', 'readonly')).toBe(true);
-    expect(museEnforcementFlagsSupported(okMuseProbe(), 'muse', 'edit')).toBe(true);
-    expect(museEnforcementFlagsSupported(noFlagsProbe, 'muse', 'readonly')).toBe(false);
-    expect(museEnforcementFlagsSupported(noFlagsProbe, 'muse', 'edit')).toBe(false);
+    expect(museServeEnforcementSupported(okMuseProbe(), 'muse', 'readonly')).toBe(true);
+    expect(museServeEnforcementSupported(okMuseProbe(), 'muse', 'edit')).toBe(true);
+    expect(museServeEnforcementSupported(noFlagsProbe, 'muse', 'readonly')).toBe(false);
+    expect(museServeEnforcementSupported(noFlagsProbe, 'muse', 'edit')).toBe(false);
 
     for (const tools of ['readonly', 'edit'] as const) {
       const cwd = makeDir('agent-deck-muse-cwd-');
@@ -578,36 +685,31 @@ describe('muse argv and tool profiles (NOT-407, enforcement NOT-671)', () => {
     // writes need the sandbox off); readonly must never contain it.
     expect(MUSE_EDIT_ONLY_FLAGS).toEqual(['--disable-sandbox']);
     for (const tools of profiles) {
-      for (const resumeId of [undefined, 'ses_abc']) {
-        const argv = buildMuseArgv({ prompt: 'p', tools, ...(resumeId ? { resumeId } : {}) });
-        for (const forbidden of MUSE_FORBIDDEN_FLAGS) {
-          expect(argv).not.toContain(forbidden);
+      const argv = buildMuseServeArgv({ tools });
+      for (const forbidden of MUSE_FORBIDDEN_FLAGS) {
+        expect(argv).not.toContain(forbidden);
+      }
+      expect(argv.join('\n')).not.toMatch(/yolo|bypass|trust-workspace/i);
+      if (tools === 'edit') {
+        for (const flag of MUSE_EDIT_ONLY_FLAGS) {
+          expect(argv).toContain(flag);
         }
-        expect(argv.join('\n')).not.toMatch(/yolo|bypass|trust-workspace/i);
-        if (tools === 'edit') {
-          for (const flag of MUSE_EDIT_ONLY_FLAGS) {
-            expect(argv).toContain(flag);
-          }
-        } else {
-          for (const flag of MUSE_EDIT_ONLY_FLAGS) {
-            expect(argv).not.toContain(flag);
-          }
+      } else {
+        for (const flag of MUSE_EDIT_ONLY_FLAGS) {
+          expect(argv).not.toContain(flag);
         }
       }
     }
   });
 
   it.each(['--yolo', '--trust-workspace', '--session-id', '--disable-approval'])(
-    'a dash-leading resume id %j is rejected before any argv is generated',
+    'a dash-leading resume id %j is rejected before any spawn',
     (resumeId) => {
-      expect(() => buildMuseArgv({ prompt: 'p', tools: 'readonly', resumeId })).toThrow(
-        /never start with '-'/,
-      );
       expect(() => assertSafeMuseResumeId(resumeId)).toThrow(/never start with '-'/);
       const adapter = createMuseAdapter({
         probe: okMuseProbe(),
-        spawn: fakeMuseSpawn().spawn,
-        readFile: fakeMuseReadFile('/tmp/x'),
+        spawn: fakeMuseServe([]).spawn,
+        readFile: fakeMuseReadFile(),
       });
       const plan = adapter.planStart({ cwd: '/tmp/x', prompt: 'p', tools: 'readonly', resumeId });
       expect(plan.ok).toBe(false);
@@ -631,67 +733,69 @@ describe('muse argv and tool profiles (NOT-407, enforcement NOT-671)', () => {
   });
 
   it.each(['- bullet brief', '---\nfrontmatter brief', '--yolo', '--trust-workspace'])(
-    'a dash-leading prompt %j is passed after a -- terminator',
-    (prompt) => {
-      for (const resumeId of [undefined, 'ses_abc']) {
-        const argv = buildMuseArgv({
-          prompt,
-          tools: 'readonly',
-          ...(resumeId ? { resumeId } : {}),
-        });
-        expect(argv.at(-1)).toBe(prompt);
-        const sep = argv.indexOf('--');
-        expect(sep).toBeGreaterThan(0);
-        expect(argv.filter((arg) => arg === '--')).toHaveLength(1);
-        expect(argv.slice(sep + 1)).toEqual([prompt]);
-        expect(argv.slice(0, sep).filter((arg) => arg.startsWith('-'))).toEqual(
-          resumeId
-            ? ['--json', '--approval-mode', '--disable-write', '--sandbox-network', '--session-id']
-            : ['--json', '--approval-mode', '--disable-write', '--sandbox-network'],
-        );
-      }
+    'a dash-leading prompt %j travels in turn input, never in argv',
+    async (prompt) => {
+      const cwd = makeDir('agent-deck-muse-cwd-');
+      const homeDir = makeDir('agent-deck-muse-home-');
+      const deps = makeDeps(cwd, homeDir);
+
+      expect(
+        await runRunCommand(
+          ['planner', '--client', 'muse', '--cwd', cwd, '--prompt', prompt],
+          deps,
+        ),
+      ).toBe(0);
+
+      // No prompt bytes in argv at all: the serve argv is posture only.
+      expect(deps.calls[0].argv).toEqual(['serve', '--disable-write', '--sandbox-network', 'restricted']);
+      const turn = sentMethod(deps.sent, 'turn/start')?.params as {
+        input: Array<{ type: string; text: string }>;
+      };
+      expect(turn?.input).toEqual([{ type: 'text', text: prompt }]);
+      expect(buildMuseTurnStartParams({ commandId: 'c', sessionId: 's', prompt }).input).toEqual([
+        { type: 'text', text: prompt },
+      ]);
     },
   );
 
-  it('a dash-leading prompt reaches the spawned argv verbatim on a real run', async () => {
+  it('resume sends session/resume with the id and keeps the session', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
-    const deps = makeDeps(cwd, homeDir);
-
-    expect(
-      await runRunCommand(
-        ['planner', '--client', 'muse', '--cwd', cwd, '--prompt', '--yolo'],
-        deps,
-      ),
-    ).toBe(0);
-
-    expect(deps.calls[0].argv.at(-2)).toBe('--');
-    expect(deps.calls[0].argv.at(-1)).toBe('--yolo');
-  });
-
-  it('resume argv contains --session-id <id> and keeps the session id', async () => {
-    const cwd = makeDir('agent-deck-muse-cwd-');
-    const homeDir = makeDir('agent-deck-muse-home-');
+    const itemId = 'item-agent-resume';
     const deps = makeDeps(cwd, homeDir, {
-      lines: successStream(MUSE_SESSION_ID, [deltaLine(MUSE_SESSION_ID, 'kiwi')]),
+      lines: [
+        initResultLine(1),
+        resumeResultLine(2, MUSE_SESSION_ID),
+        listResultLine(3, []),
+        listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+        turnAckLine(5, MUSE_TURN_ID),
+        itemStartedLine(MUSE_SESSION_ID, { itemId, kind: 'agentMessage', status: 'inProgress', turnId: MUSE_TURN_ID }),
+        itemDeltaLine(MUSE_SESSION_ID, itemId, 'kiwi'),
+        itemCompletedLine(MUSE_SESSION_ID, {
+          itemId,
+          kind: 'agentMessage',
+          status: 'completed',
+          turnId: MUSE_TURN_ID,
+          text: 'kiwi',
+        }),
+        turnCompletedLine(MUSE_SESSION_ID, MUSE_TURN_ID, 'completed'),
+      ],
     });
 
     const code = await runRunCommand(museArgs(cwd, ['--resume', MUSE_SESSION_ID]), deps);
 
     expect(code).toBe(0);
-    expect(deps.calls[0].argv).toEqual([
-      'exec',
-      '--json',
-      '--approval-mode',
-      'never',
-      '--disable-write',
-      '--sandbox-network',
-      'restricted',
-      '--session-id',
-      MUSE_SESSION_ID,
-      '--',
-      'remember kiwi',
+    expect(deps.calls[0].argv).toEqual(['serve', '--disable-write', '--sandbox-network', 'restricted']);
+    expect(deps.sent.map((line) => line.method)).toEqual([
+      'initialize',
+      'initialized',
+      'session/resume',
+      'mcpServer/list',
+      'mcpServer/list',
+      'turn/start',
     ]);
+    const resume = sentMethod(deps.sent, 'session/resume')?.params as Record<string, unknown>;
+    expect(resume?.sessionId).toBe(MUSE_SESSION_ID);
     const lines = readJsonLines(logPathFromStdout());
     expect(lines.map((line) => line.t)).toEqual(['notice', 'text', 'result', 'end']);
     expect(String(lines[0]['message'])).toContain(`Resuming muse session ${MUSE_SESSION_ID}`);
@@ -699,7 +803,7 @@ describe('muse argv and tool profiles (NOT-407, enforcement NOT-671)', () => {
   });
 });
 
-describe('muse preflight and trust (NOT-407)', () => {
+describe('muse preflight and entryless config (NOT-407)', () => {
   it('a missing binary fails preflight with a one-line remedy before any spawn', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
@@ -719,7 +823,7 @@ describe('muse preflight and trust (NOT-407)', () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir, {
-      readFile: fakeMuseReadFile(cwd, { auth: null }),
+      readFile: fakeMuseReadFile({ auth: null }),
     });
 
     expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
@@ -732,42 +836,27 @@ describe('muse preflight and trust (NOT-407)', () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir, {
-      readFile: fakeMuseReadFile(cwd, { auth: null }),
+      readFile: fakeMuseReadFile({ auth: null }),
     });
 
     expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
     expect(deps.calls).toHaveLength(1);
   });
 
-  it('no pre-registered MCP entry is needed: the worker config carries the run entry (NOT-671)', async () => {
+  it('no pre-registered MCP entry is needed: the session admission carries the run entry (NOT-671)', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
-    const deps = makeDeps(cwd, homeDir, {
-      readFile: fakeMuseReadFile(cwd, {
-        globalSettings: JSON.stringify({ schema_version: 1, mcpServers: {} }),
-        projectSettings: null,
-      }),
-    });
+    // Nothing on disk but auth: no global entry, no project file is read.
+    const deps = makeDeps(cwd, homeDir, { readFile: () => null });
 
-    expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
-    expect(deps.calls).toHaveLength(1);
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    // ...unless signed in: with auth alone the run succeeds.
+    const authed = makeDeps(cwd, homeDir, { readFile: fakeMuseReadFile() });
+    expect(await runRunCommand(museArgs(cwd), authed)).toBe(0);
+    expect(authed.calls).toHaveLength(1);
   });
 
-  it('a project .mcp.json agent-deck entry does not break runs (NOT-671)', async () => {
-    const cwd = makeDir('agent-deck-muse-cwd-');
-    const homeDir = makeDir('agent-deck-muse-home-');
-    const deps = makeDeps(cwd, homeDir, {
-      readFile: fakeMuseReadFile(cwd, {
-        globalSettings: null,
-        projectSettings: SETTINGS_WITH_ENTRY,
-      }),
-    });
-
-    expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
-    expect(deps.calls).toHaveLength(1);
-  });
-
-  it('a successful run records no trustOverride in meta.json', async () => {
+  it('a successful run records no trustOverride in meta.json (untrusted worker, NOT-735)', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir);
@@ -778,16 +867,86 @@ describe('muse preflight and trust (NOT-407)', () => {
     expect(deps.calls[0].argv).not.toContain('--yolo');
     expect(readMeta(logPathFromStdout())).not.toHaveProperty('trustOverride');
   });
+
+  it('the worker config holds entryless settings, no trust store, and carries auth through', () => {
+    const configHome = makeDir('agent-deck-muse-worker-config-');
+    const document = buildMuseWorkerSettingsDocument();
+
+    expect(document).toEqual({ schema_version: 1 });
+    expect(setupMuseWorkerConfig({ configHome, settingsDocument: document, authText: AUTH_JSON })).toBe(
+      configHome,
+    );
+    expect(fs.readdirSync(path.join(configHome, 'muse')).sort()).toEqual(['auth.json', 'settings.json']);
+    expect(JSON.parse(fs.readFileSync(path.join(configHome, 'muse', 'settings.json'), 'utf8'))).toEqual({
+      schema_version: 1,
+    });
+    expect(fs.readFileSync(path.join(configHome, 'muse', 'auth.json'), 'utf8')).toBe(AUTH_JSON);
+    cleanupMuseWorkerConfig(configHome);
+    expect(fs.existsSync(configHome)).toBe(false);
+  });
+
+  it('start spawns with an isolated XDG_CONFIG_HOME, the admission opt-in, and a cleaned-up worker config', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir);
+
+    expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
+    expect(deps.calls).toHaveLength(1);
+    const childEnv = deps.calls[0].env;
+    const childConfigHome = childEnv?.XDG_CONFIG_HOME;
+    expect(childConfigHome).toBeTruthy();
+    expect(childConfigHome).not.toBe(process.env.XDG_CONFIG_HOME);
+    expect(childEnv?.[MUSE_SERVE_ADMISSION_ENV_VAR]).toBe('1');
+    expect(MUSE_SERVE_ADMISSION_ENV_VAR).toBe('MUSE_EXPERIMENTAL_SESSION_MCP_ADMISSION');
+    // The opt-in is child-only: never set globally.
+    expect(process.env[MUSE_SERVE_ADMISSION_ENV_VAR]).toBeUndefined();
+    // Per-run: removed after the stream ends.
+    expect(fs.existsSync(childConfigHome as string)).toBe(false);
+  });
+
+  it('start without a worker token fails closed before spawn', async () => {
+    const { spawn, calls } = fakeMuseServe([]);
+    const adapter = createMuseAdapter({
+      probe: okMuseProbe(),
+      spawn,
+      readFile: fakeMuseReadFile(),
+    });
+    await expect(async () => {
+      for await (const _event of adapter.start({ cwd: '/tmp/x', prompt: 'p', tools: 'readonly' })) {
+        // Drain.
+      }
+    }).rejects.toThrow(/without a worker token/);
+    expect(calls).toHaveLength(0);
+  });
 });
 
 describe('muse session receipt (NOT-407)', () => {
+  function receiptScript(sessionId: string, turnId: string, deltas: string[]): string[] {
+    const itemId = `item-${sessionId}`;
+    return [
+      initResultLine(1),
+      startResultLine(2, sessionId),
+      listResultLine(3, []),
+      listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+      turnAckLine(5, turnId),
+      itemStartedLine(sessionId, { itemId, kind: 'agentMessage', status: 'inProgress', turnId }),
+      ...deltas.map((delta) => itemDeltaLine(sessionId, itemId, delta)),
+      itemCompletedLine(sessionId, {
+        itemId,
+        kind: 'agentMessage',
+        status: 'completed',
+        turnId,
+        text: deltas.join(''),
+      }),
+      turnCompletedLine(sessionId, turnId, 'completed'),
+    ];
+  }
+
   it('a receipt showing a different deck ends the run error with a remedy', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir, {
-      lines: successStream('ses_receipt', [
-        deltaLine('ses_receipt', '◆ other · 1 MCP · 0 keys · 0 playbooks'),
-      ]),
+      lines: receiptScript('ses_receipt', 'turn-receipt', ['◆ other · 1 MCP · 0 keys · 0 playbooks']),
     });
 
     const code = await runRunCommand(museArgs(cwd), deps);
@@ -805,9 +964,7 @@ describe('muse session receipt (NOT-407)', () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const homeDir = makeDir('agent-deck-muse-home-');
     const deps = makeDeps(cwd, homeDir, {
-      lines: successStream('ses_receipt_ok', [
-        deltaLine('ses_receipt_ok', '◆ planner · 1 MCP · 0 keys · 1 playbooks'),
-      ]),
+      lines: receiptScript('ses_receipt_ok', 'turn-receipt-ok', ['◆ planner · 1 MCP · 0 keys · 1 playbooks']),
     });
 
     expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
@@ -820,9 +977,9 @@ describe('muse session receipt (NOT-407)', () => {
     // Token-level streaming: the deck token and the closing `·` land in
     // different deltas, so no single text event matches the receipt pattern.
     const deps = makeDeps(cwd, homeDir, {
-      lines: successStream('ses_split', [
-        deltaLine('ses_split', 'here is your context ◆ oth'),
-        deltaLine('ses_split', 'er · 1 MCP · 0 keys · 0 playbooks'),
+      lines: receiptScript('ses_split', 'turn-split', [
+        'here is your context ◆ oth',
+        'er · 1 MCP · 0 keys · 0 playbooks',
       ]),
     });
 
@@ -838,103 +995,494 @@ describe('muse session receipt (NOT-407)', () => {
   });
 });
 
-describe('muse line parser edges (NOT-407)', () => {
-  function parse(lines: string[]): ReturnType<typeof museEventsFromLine> {
-    const ctx: MuseLineContext = { sessionId: null };
-    return lines.flatMap((line) => museEventsFromLine(line, ctx));
+describe('muse session admission verification (NOT-735)', () => {
+  it('the admitted echo must be exactly ["agent-deck"]', () => {
+    expect(() => assertMuseAdmissionEcho(['agent-deck'], 'session/start')).not.toThrow();
+    for (const admitted of [undefined, null, [], ['agent-deck', 'other'], ['other'], 'agent-deck']) {
+      expect(() => assertMuseAdmissionEcho(admitted, 'session/start')).toThrow(
+        /MCP isolation unavailable/,
+      );
+      expect(() => assertMuseAdmissionEcho(admitted, 'session/start')).toThrow(/no turn was sent/);
+    }
+  });
+
+  it('the host-global roster must be empty', () => {
+    expect(() => assertMuseHostMcpEmpty({ servers: [] })).not.toThrow();
+    expect(() => assertMuseHostMcpEmpty({ servers: [AGENT_DECK_ROSTER_ROW] })).toThrow(
+      /loaded MCP servers at startup/,
+    );
+    expect(() =>
+      assertMuseHostMcpEmpty({
+        servers: [{ name: 'foreign-probe', source: 'settings', transport: 'streamableHttp' }],
+      }),
+    ).toThrow(/"foreign-probe"/);
+    expect(() => assertMuseHostMcpEmpty({ servers: null })).toThrow(/MCP isolation unavailable/);
+  });
+
+  it('the session roster must be exactly the admitted run entry', () => {
+    expect(() => assertMuseSessionRoster({ servers: [AGENT_DECK_ROSTER_ROW] })).not.toThrow();
+    // The oauth ladder is not identity: any value passes.
+    expect(() =>
+      assertMuseSessionRoster({ servers: [{ ...AGENT_DECK_ROSTER_ROW, oauth: 'ready' }] }),
+    ).not.toThrow();
+    const bad = [
+      { servers: [] },
+      { servers: [AGENT_DECK_ROSTER_ROW, { ...AGENT_DECK_ROSTER_ROW, name: 'other' }] },
+      { servers: [{ ...AGENT_DECK_ROSTER_ROW, name: 'other' }] },
+      { servers: [{ ...AGENT_DECK_ROSTER_ROW, source: 'settings' }] },
+      { servers: [{ ...AGENT_DECK_ROSTER_ROW, transport: 'stdio' }] },
+      { servers: null },
+    ];
+    for (const result of bad) {
+      expect(() => assertMuseSessionRoster(result)).toThrow(/MCP isolation unavailable/);
+      expect(() => assertMuseSessionRoster(result)).toThrow(/no turn was sent/);
+    }
+  });
+
+  it('the session must echo wire approval denyUnmatched', () => {
+    expect(() => assertMuseApprovalEcho(sessionObject('s'))).not.toThrow();
+    expect(() => assertMuseApprovalEcho(sessionObject('s', 'onRequest'))).toThrow(
+      /approval unavailable/,
+    );
+    expect(() => assertMuseApprovalEcho({ sessionId: 's' })).toThrow(/approval unavailable/);
+    expect(() => assertMuseApprovalEcho(null)).toThrow(/approval unavailable/);
+  });
+
+  it('initialize must grant sessionMcp', () => {
+    expect(() => assertMuseSessionMcpGranted({ grantedCapabilities: ['sessionMcp'] })).not.toThrow();
+    expect(() => assertMuseSessionMcpGranted({ grantedCapabilities: [] })).toThrow(
+      /did not grant the sessionMcp capability/,
+    );
+    expect(() => assertMuseSessionMcpGranted({})).toThrow(/did not grant/);
+    expect(MUSE_SERVE_VERSION_NOTE).toBe('Muse Code 1.4.25');
+  });
+
+  it('the admission refusal is detected and carries the upgrade remedy', () => {
+    const unserved = {
+      code: -32602,
+      data: { kind: 'invalidParams', reason: 'session_mcp_admission_unserved' },
+      message: 'session/start.admitSessionMcpServers is not served by this host',
+    };
+    expect(isMuseAdmissionUnserved(unserved)).toBe(true);
+    expect(isMuseAdmissionUnserved({ code: -32602, message: 'nope' })).toBe(false);
+    expect(isMuseAdmissionUnserved(null)).toBe(false);
+    expect(museAdmissionUnservedRemedy('muse')).toMatch(/session_mcp_admission_unserved/);
+    expect(museAdmissionUnservedRemedy('muse')).toMatch(/Upgrade Muse Code/);
+    expect(museAdmissionUnservedRemedy('muse')).toMatch(/no turn was sent/);
+  });
+
+  it('an unserved host fails the run closed with no turn sent', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [
+        initResultLine(1),
+        responseError(2, {
+          code: -32602,
+          data: { kind: 'invalidParams', reason: 'session_mcp_admission_unserved' },
+          message: 'session/start.admitSessionMcpServers is not served by this host',
+        }),
+      ],
+    });
+
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+
+    expect(deps.sent.map((line) => line.method)).toEqual(['initialize', 'initialized', 'session/start']);
+    const lines = readJsonLines(logPathFromStdout());
+    expect(lines.map((line) => line.t)).toEqual(['error']);
+    expect(String(lines[0]['message'])).toMatch(/admission unavailable/);
+    expect(String(lines[0]['message'])).toMatch(/Upgrade Muse Code/);
+    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'error' });
+  });
+
+  it('a missing capability grant fails the run closed with no turn sent', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, { lines: [initResultLine(1, [])] });
+
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    expect(deps.sent.map((line) => line.method)).toEqual(['initialize']);
+    expect(String(readJsonLines(logPathFromStdout())[0]['message'])).toMatch(/did not grant/);
+  });
+
+  it('an inexact admitted echo fails the run closed with no turn sent', async () => {
+    for (const admitted of [undefined, ['agent-deck', 'other']]) {
+      const cwd = makeDir('agent-deck-muse-cwd-');
+      const homeDir = makeDir('agent-deck-muse-home-');
+      const deps = makeDeps(cwd, homeDir, {
+        lines: [initResultLine(1), startResultLine(2, MUSE_SESSION_ID, { admitted })],
+      });
+
+      expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+      expect(deps.sent.map((line) => line.method)).not.toContain('turn/start');
+      expect(String(readJsonLines(logPathFromStdout())[0]['message'])).toMatch(
+        /MCP isolation unavailable/,
+      );
+      logs = [];
+      errors = [];
+    }
+  });
+
+  it('a startup-loaded server fails the run closed with no turn sent', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [
+        initResultLine(1),
+        startResultLine(2, MUSE_SESSION_ID),
+        listResultLine(3, [
+          { name: 'foreign-probe', oauth: 'notSupported', source: 'settings', transport: 'streamableHttp' },
+        ]),
+      ],
+    });
+
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    expect(deps.sent.map((line) => line.method)).not.toContain('turn/start');
+    const message = String(readJsonLines(logPathFromStdout())[0]['message']);
+    expect(message).toMatch(/MCP isolation unavailable/);
+    expect(message).toMatch(/"foreign-probe"/);
+  });
+
+  it('an inexact session roster fails the run closed with no turn sent', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [
+        initResultLine(1),
+        startResultLine(2, MUSE_SESSION_ID),
+        listResultLine(3, []),
+        listResultLine(4, [AGENT_DECK_ROSTER_ROW, { ...AGENT_DECK_ROSTER_ROW, name: 'stowaway' }]),
+      ],
+    });
+
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    expect(deps.sent.map((line) => line.method)).not.toContain('turn/start');
+    expect(String(readJsonLines(logPathFromStdout())[0]['message'])).toMatch(
+      /MCP isolation unavailable/,
+    );
+  });
+
+  it('a wrong approval echo fails the run closed with no turn sent', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [initResultLine(1), startResultLine(2, MUSE_SESSION_ID, { approvalMode: 'onRequest' })],
+    });
+
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    expect(deps.sent.map((line) => line.method)).not.toContain('turn/start');
+    expect(String(readJsonLines(logPathFromStdout())[0]['message'])).toMatch(/approval unavailable/);
+  });
+
+  it('resume echo and roster checks apply: a wrong resume echo fails with no turn sent', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [initResultLine(1), resumeResultLine(2, MUSE_SESSION_ID, { admitted: [] })],
+    });
+
+    expect(await runRunCommand(museArgs(cwd, ['--resume', MUSE_SESSION_ID]), deps)).not.toBe(0);
+    expect(deps.sent.map((line) => line.method)).not.toContain('turn/start');
+    expect(String(readJsonLines(logPathFromStdout())[1]['message'])).toMatch(
+      /MCP isolation unavailable/,
+    );
+  });
+
+  it('a resume returning another session id fails closed', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [initResultLine(1), resumeResultLine(2, 'other-session')],
+    });
+
+    expect(await runRunCommand(museArgs(cwd, ['--resume', MUSE_SESSION_ID]), deps)).not.toBe(0);
+    expect(deps.sent.map((line) => line.method)).not.toContain('turn/start');
+    expect(String(readJsonLines(logPathFromStdout())[1]['message'])).toMatch(/expected/);
+  });
+
+  it('a queued turn disposition fails closed (bounded launch runs one foreground turn)', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const deps = makeDeps(cwd, homeDir, {
+      lines: [
+        initResultLine(1),
+        startResultLine(2, MUSE_SESSION_ID),
+        listResultLine(3, []),
+        listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+        turnAckLine(5, MUSE_TURN_ID, 'queued'),
+      ],
+    });
+
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    expect(String(readJsonLines(logPathFromStdout())[0]['message'])).toMatch(/not started/);
+  });
+
+  it('a silent host fails the launch on the RPC timeout', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const homeDir = makeDir('agent-deck-muse-home-');
+    const hanging = (): AsyncIterable<string> =>
+      (async function* (): AsyncGenerator<string> {
+        await new Promise(() => {});
+        yield 'never';
+      })();
+    const deps = makeDeps(cwd, homeDir, { lines: hanging, serveTimeoutMs: 20 });
+
+    expect(await runRunCommand(museArgs(cwd), deps)).not.toBe(0);
+    expect(String(readJsonLines(logPathFromStdout())[0]['message'])).toMatch(/timed out/);
+    expect(readMeta(logPathFromStdout())).toMatchObject({ state: 'error' });
+  });
+
+  it('the admission config carries only the run entry with the launch headers', async () => {
+    const cwd = makeDir('agent-deck-muse-cwd-');
+    const { spawn, sent } = fakeMuseServe(
+      successScript('ses_headers', 'turn-headers', 'ok'),
+    );
+    let approvalPolicy: unknown;
+    const adapter = createMuseAdapter({
+      probe: okMuseProbe(),
+      readFile: fakeMuseReadFile(),
+      spawn(bin, args, opts) {
+        approvalPolicy = JSON.parse(fs.readFileSync(
+          path.join(opts.env!.XDG_CONFIG_HOME, 'muse', 'approval-policy.json'),
+          'utf8',
+        ));
+        return spawn(bin, args, opts);
+      },
+    });
+    for await (const _event of adapter.start({
+      cwd,
+      prompt: 'p',
+      tools: 'readonly',
+      playbookPin: { playbookId: 'pb', versionId: 'v1' },
+      launchDeckId: 'deck-1',
+      runToken: 't'.repeat(64),
+    })) {
+      // Drain.
+    }
+    expect(approvalPolicy).toEqual({
+      schema_version: 2,
+      rules: [
+        'get_session_context',
+        'get_session_binding',
+        'get_bound_deck',
+        'get_playbook',
+        'call_service_tool',
+      ].map((tool) => ({
+        effect: 'allow',
+        durability: 'local_persistent',
+        reason: null,
+        rule: { kind: 'tool_action', tool_name: `mcp__agent_deck__${tool}` },
+      })),
+    });
+    const start = sentMethod(sent, 'session/start')?.params as {
+      commandId: string;
+      workspaceRoot: string;
+      approvalMode: string;
+      config: { admitSessionMcpServers: boolean; mcpServers: Record<string, unknown> };
+    };
+    expect(start?.workspaceRoot).toBe(cwd);
+    expect(start?.approvalMode).toBe('denyUnmatched');
+    expect(start?.config.admitSessionMcpServers).toBe(true);
+    expect(Object.keys(start?.config.mcpServers)).toEqual(['agent-deck']);
+    expect(start?.config.mcpServers['agent-deck']).toEqual({
+      transport: 'streamableHttp',
+      url: 'http://127.0.0.1:1110/mcp',
+      headers: {
+        'x-agent-deck-workspace': cwd,
+        'x-agent-deck-playbook-pin': 'pb=v1',
+        'x-agent-deck-deck-id': 'deck-1',
+        'x-agent-deck-run-token': 't'.repeat(64),
+      },
+    });
+    // UUIDv7 command ids: time-ordered, version and variant set.
+    expect(start?.commandId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(museCommandId()).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(buildMuseSessionStartParams({ commandId: 'c', workspaceRoot: '/w', entry: { e: 1 } })).toEqual({
+      commandId: 'c',
+      workspaceRoot: '/w',
+      approvalMode: 'denyUnmatched',
+      config: { admitSessionMcpServers: true, mcpServers: { 'agent-deck': { e: 1 } } },
+    });
+    expect(
+      buildMuseSessionResumeParams({ commandId: 'c', sessionId: 's', entry: { e: 1 } }),
+    ).toEqual({
+      commandId: 'c',
+      sessionId: 's',
+      config: { admitSessionMcpServers: true, mcpServers: { 'agent-deck': { e: 1 } } },
+    });
+  });
+
+  it('the readonly worker policy permits get_session_context (NOT-735 repair round 6)', () => {
+    // The launcher half pins denyUnmatched + the run admission entry
+    // above; the daemon half must advertise the reads the Muse readonly
+    // session has to reach, or the turn dies with deny_unmatched. The hint
+    // set derives from the shared worker profile (profiles.ts), not from a
+    // Muse-side list, so both halves stay classified in one place.
+    for (const tool of [
+      'get_session_context',
+      'get_bound_deck',
+      'get_playbook',
+      'get_session_binding',
+      'call_service_tool',
+    ]) {
+      expect(mcpToolReadOnlyHint('readonly', tool), `readonly ${tool}`).toBe(true);
+    }
+    // Mutations stay unhinted: the hint must never over-claim a write.
+    for (const tool of ['update_playbook', 'bind_workspace', 'switch_deck', 'cancel_run']) {
+      expect(mcpToolReadOnlyHint('readonly', tool), `readonly ${tool}`).toBe(false);
+      expect(mcpToolReadOnlyHint('edit', tool), `edit ${tool}`).toBe(false);
+      expect(mcpToolReadOnlyHint(null, tool), `leader ${tool}`).toBe(false);
+    }
+  });
+
+  it('the session entry carries the daemon URL and the workspace, pin, deck, and token headers', () => {
+    expect(buildMuseSessionMcpEntry({ workspaceRoot: '/work' })).toEqual({
+      transport: 'streamableHttp',
+      url: 'http://127.0.0.1:1110/mcp',
+      headers: { 'x-agent-deck-workspace': '/work' },
+    });
+    expect(
+      buildMuseSessionMcpEntry(
+        {
+          workspaceRoot: '/work',
+          playbookPin: { playbookId: 'pb', versionId: 'v1' },
+          launchDeckId: 'deck-1',
+          runToken: 't'.repeat(64),
+        },
+        { host: '127.0.0.1', port: '2222' },
+      ),
+    ).toEqual({
+      transport: 'streamableHttp',
+      url: 'http://127.0.0.1:2222/mcp',
+      headers: {
+        'x-agent-deck-workspace': '/work',
+        'x-agent-deck-playbook-pin': 'pb=v1',
+        'x-agent-deck-deck-id': 'deck-1',
+        'x-agent-deck-run-token': 't'.repeat(64),
+      },
+    });
+  });
+});
+
+describe('muse serve event mapping edges (NOT-407)', () => {
+  function parse(
+    calls: Array<{ method: string; params: Record<string, unknown> | null }>,
+    ctx?: MuseServeStreamContext,
+  ): ReturnType<typeof museServeEventsFromNotification> {
+    const context = ctx ?? createMuseServeStreamContext('s1', 't1');
+    return calls.flatMap((call) => museServeEventsFromNotification(call.method, call.params, context));
   }
 
-  it('ignores unknown kinds, blank lines, and textless deltas', () => {
+  it('ignores unknown methods and kinds, empty deltas, and non-text fields', () => {
+    const ctx = createMuseServeStreamContext('s1', 't1');
     expect(
-      parse([
-        '',
-        '   ',
-        envelope('s1', 'turn.input.user', { kind: 'turn_input_user' }),
-        envelope('s1', 'task.lifecycle.started', { kind: 'task_lifecycle' }),
-        envelope('s1', 'tool_batch.effect.terminal', { kind: 'tool_batch_effect' }),
-        envelope('s1', 'run.output.delta', { kind: 'run_output_delta' }),
-        museLine({ retained_frame: {}, frame_schema_version: 1 }),
-      ]),
+      parse(
+        [
+          { method: 'session/statusChanged', params: { sessionId: 's1', status: 'running' } },
+          { method: 'turn/started', params: { sessionId: 's1', turnId: 't1' } },
+          { method: 'turn/foregroundCompleted', params: { sessionId: 's1' } },
+          {
+            method: 'item/started',
+            params: { sessionId: 's1', item: { itemId: 'u1', kind: 'userMessage', text: 'hi' } },
+          },
+          {
+            method: 'item/completed',
+            params: { sessionId: 's1', item: { itemId: 'u1', kind: 'userMessage', text: 'hi' } },
+          },
+          {
+            method: 'item/started',
+            params: { sessionId: 's1', item: { itemId: 'r1', kind: 'reminderChild' } },
+          },
+          {
+            method: 'item/completed',
+            params: { sessionId: 's1', item: { itemId: 'r1', kind: 'reminderChild' } },
+          },
+          { method: 'item/delta', params: { sessionId: 's1', itemId: 'a1', delta: '' } },
+          { method: 'item/delta', params: { sessionId: 's1', itemId: 'a1' } },
+          {
+            method: 'item/updated',
+            params: { sessionId: 's1', item: { itemId: 'c1', kind: 'toolCall', tool: 'shell' } },
+          },
+          // Tool output streams under other fields: never answer text.
+          { method: 'item/delta', params: { sessionId: 's1', itemId: 'c1', delta: 'out', field: 'visibleOutput' } },
+          { method: 'item/delta', params: { sessionId: 's1', itemId: 'c1', delta: 'out', field: 'text' } },
+          { method: 'future/method', params: { sessionId: 's1' } },
+          { method: 'item/started', params: null },
+        ],
+        ctx,
+      ),
     ).toEqual([]);
   });
 
-  it('maps run.terminal.cancelled to a failed result', () => {
+  it('maps turn/completed cancelled to a failed result', () => {
     const events = parse([
-      envelope('s1', 'run.lifecycle.started', { kind: 'run_started' }),
-      envelope('s1', 'run.terminal.cancelled', {
-        kind: 'run_terminal',
-        terminal: 'cancelled',
-        reason: 'user quit',
-      }),
+      {
+        method: 'turn/completed',
+        params: { sessionId: 's1', turnId: 't1', terminal: 'cancelled', reason: 'user quit' },
+      },
     ]);
-    expect(events).toEqual([
-      { kind: 'result', subtype: 'failed', result: 'user quit', sessionId: 's1' },
-    ]);
+    expect(events).toEqual([{ kind: 'result', subtype: 'failed', result: 'user quit', sessionId: 's1' }]);
   });
 
-  it('captures the session id from the stream envelope onto later events', () => {
-    const ctx: MuseLineContext = { sessionId: null };
-    expect(museEventsFromLine(envelope('s9', 'turn.input.user', { kind: 'x' }), ctx)).toEqual([]);
-    expect(ctx.sessionId).toBe('s9');
-    expect(museEventsFromLine(deltaLine('s9', 'hi'), ctx)).toEqual([
-      { kind: 'text', text: 'hi', sessionId: 's9' },
-    ]);
-  });
-
-  it('stderr diagnostics without warning words are ignored', () => {
-    expect(museNoticeFromStderr('')).toBeNull();
-    expect(museNoticeFromStderr('muse: workspace root: /private/tmp/smoke (cwd default)')).toBeNull();
+  it('ignores another turn completing', () => {
+    const ctx = createMuseServeStreamContext('s1', 't1');
     expect(
-      museNoticeFromStderr('muse: plugins: foreign:codex: foreign codex plugin artifact observed'),
-    ).toBeNull();
-  });
-
-  it('stderr warnings become notices', () => {
-    expect(
-      museNoticeFromStderr('muse: Agent delegation: auto unavailable: workspace is untrusted.'),
-    ).toContain('workspace is untrusted');
-    expect(
-      museNoticeFromStderr(
-        'muse: warning: rules file at /tmp/x/CLAUDE.md exists, but the workspace is untrusted, so it is skipped',
+      parse(
+        [
+          {
+            method: 'turn/completed',
+            params: { sessionId: 's1', turnId: 'other', terminal: 'completed' },
+          },
+        ],
+        ctx,
       ),
-    ).toContain('warning');
+    ).toEqual([]);
+    expect(isMuseServeTurnCompleted('turn/completed', { sessionId: 's1', turnId: 't1' }, ctx)).toBe(true);
+    expect(isMuseServeTurnCompleted('turn/completed', { sessionId: 's1', turnId: 'other' }, ctx)).toBe(false);
+    expect(isMuseServeTurnCompleted('turn/started', { sessionId: 's1', turnId: 't1' }, ctx)).toBe(false);
   });
 
-  it('mergeMuseLines yields stderr-first arrivals first', async () => {
-    async function* delayedStdout(): AsyncGenerator<string> {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      yield deltaLine('s1', 'late');
-    }
-    async function* immediateStderr(): AsyncGenerator<string> {
-      yield 'muse: Agent delegation: auto unavailable: workspace is untrusted.';
-    }
-    const merged: Array<{ source: string; line: string }> = [];
-    for await (const item of mergeMuseLines(delayedStdout(), immediateStderr())) {
-      merged.push(item);
-    }
-    expect(merged.map((item) => item.source)).toEqual(['err', 'out']);
+  it('captures token usage onto the result event', () => {
+    const ctx = createMuseServeStreamContext('s1', 't1');
+    expect(
+      parse(
+        [
+          { method: 'session/tokenUsage', params: { sessionId: 's1', usage: { totalTokens: 42 } } },
+          {
+            method: 'turn/completed',
+            params: { sessionId: 's1', turnId: 't1', terminal: 'completed' },
+          },
+        ],
+        ctx,
+      ),
+    ).toEqual([
+      { kind: 'result', subtype: 'success', result: null, usage: { totalTokens: 42 }, sessionId: 's1' },
+    ]);
   });
 
-  it('mergeMuseLines surfaces a stdout failure', async () => {
-    async function* failingStdout(): AsyncGenerator<string> {
-      yield deltaLine('s1', 'first');
-      throw new Error('stdout exploded');
-    }
-    async function* emptyStderr(): AsyncGenerator<string> {
-      // Never yields.
-    }
-    await expect(async () => {
-      for await (const _item of mergeMuseLines(failingStdout(), emptyStderr())) {
-        // Drain.
-      }
-    }).rejects.toThrow(/muse run failed: stdout exploded/);
+  it('routes deltas by open item kind and attaches the session id', () => {
+    const ctx = createMuseServeStreamContext('s9', 't9');
+    expect(
+      museServeEventsFromNotification(
+        'item/started',
+        { sessionId: 's9', item: { itemId: 'a1', kind: 'agentMessage', status: 'inProgress' } },
+        ctx,
+      ),
+    ).toEqual([]);
+    expect(
+      museServeEventsFromNotification('item/delta', { sessionId: 's9', itemId: 'a1', delta: 'hi' }, ctx),
+    ).toEqual([{ kind: 'text', text: 'hi', sessionId: 's9' }]);
   });
 
-  it('the muse adapter reports id muse and passes preflight when the CLI is healthy', async () => {
+  it('the muse adapter reports id muse and plans no trust override', async () => {
     const adapter = createMuseAdapter({
       probe: okMuseProbe(),
-      spawn: fakeMuseSpawn().spawn,
-      readFile: fakeMuseReadFile('/tmp/x'),
+      spawn: fakeMuseServe([]).spawn,
+      readFile: fakeMuseReadFile(),
     });
     expect(adapter.id).toBe('muse');
     expect(await adapter.preflight()).toEqual({ ok: true });
@@ -946,48 +1494,52 @@ describe('muse line parser edges (NOT-407)', () => {
 });
 
 describe('muse worker profile enforcement gate (NOT-671)', () => {
-  it('help text must list --approval-mode plus the flags the profile passes', () => {
-    expect(museHelpTextSupportsEnforcement(MUSE_EXEC_HELP_FIXTURE, 'readonly')).toBe(true);
-    expect(museHelpTextSupportsEnforcement(MUSE_EXEC_HELP_FIXTURE, 'edit')).toBe(true);
-    expect(museHelpTextSupportsEnforcement('Usage: muse exec [options]\n', 'edit')).toBe(false);
-    expect(museHelpTextSupportsEnforcement('Usage: muse exec [options]\n', 'readonly')).toBe(false);
+  it('help text must list the flags the profile passes (approval is wire-selected)', () => {
+    expect(museServeHelpSupportsEnforcement(MUSE_SERVE_HELP_FIXTURE, 'readonly')).toBe(true);
+    expect(museServeHelpSupportsEnforcement(MUSE_SERVE_HELP_FIXTURE, 'edit')).toBe(true);
+    expect(museServeHelpSupportsEnforcement('muse serve — serve an MSP session host over stdio\n', 'edit')).toBe(
+      false,
+    );
+    expect(
+      museServeHelpSupportsEnforcement('muse serve — serve an MSP session host over stdio\n', 'readonly'),
+    ).toBe(false);
     // Readonly needs --disable-write and --sandbox-network; edit needs
     // neither (it lifts the sandbox instead).
     for (const marker of ['--disable-write', '--sandbox-network']) {
-      const missing = MUSE_EXEC_HELP_FIXTURE.replace(marker, '--something-else');
-      expect(museHelpTextSupportsEnforcement(missing, 'readonly')).toBe(false);
-      expect(museHelpTextSupportsEnforcement(missing, 'edit')).toBe(true);
+      const missing = MUSE_SERVE_HELP_FIXTURE.replace(marker, '--something-else');
+      expect(museServeHelpSupportsEnforcement(missing, 'readonly')).toBe(false);
+      expect(museServeHelpSupportsEnforcement(missing, 'edit')).toBe(true);
     }
     // Edit needs --disable-sandbox; readonly must not depend on it.
-    const noDisableSandbox = MUSE_EXEC_HELP_FIXTURE.replace('--disable-sandbox', '--something-else');
-    expect(museHelpTextSupportsEnforcement(noDisableSandbox, 'edit')).toBe(false);
-    expect(museHelpTextSupportsEnforcement(noDisableSandbox, 'readonly')).toBe(true);
-    // Both need --approval-mode.
-    const noApproval = MUSE_EXEC_HELP_FIXTURE.replace('--approval-mode', '--something-else');
-    expect(museHelpTextSupportsEnforcement(noApproval, 'readonly')).toBe(false);
-    expect(museHelpTextSupportsEnforcement(noApproval, 'edit')).toBe(false);
+    const noDisableSandbox = MUSE_SERVE_HELP_FIXTURE.replace('--disable-sandbox', '--something-else');
+    expect(museServeHelpSupportsEnforcement(noDisableSandbox, 'edit')).toBe(false);
+    expect(museServeHelpSupportsEnforcement(noDisableSandbox, 'readonly')).toBe(true);
+    // Neither profile needs --approval-mode in serve help: approval is
+    // wire-selected denyUnmatched and echoed back on session start.
+    expect(museServeHelpSupportsEnforcement(MUSE_SERVE_HELP_FIXTURE, 'readonly')).toBe(true);
+    expect(MUSE_SERVE_HELP_FIXTURE).not.toContain('--approval-mode');
   });
 
   it('edit fails closed when the build lacks --disable-sandbox while readonly still runs', async () => {
-    // A build new enough for readonly (approval, write block, sandbox
-    // network) but without --disable-sandbox: edit cannot lift the sandbox
-    // for agent-home writes, so it rejects before spawn; readonly is
+    // A build new enough for readonly (write block, sandbox network) but
+    // without --disable-sandbox: edit cannot lift the sandbox for
+    // agent-home writes, so it rejects before spawn; readonly is
     // unaffected by the missing flag.
     const noDisableSandboxProbe: MuseProbe = (bin, argv) => {
       if (argv[0] === '--version') {
         return { code: 0, stdout: 'Muse Code 1.4.4 (1.4.4-R5419.1)\n', stderr: '' };
       }
-      if (argv[0] === 'exec' && argv[1] === '--help') {
+      if (argv[0] === 'serve' && argv[1] === '--help') {
         return {
           code: 0,
-          stdout: MUSE_EXEC_HELP_FIXTURE.replace('--disable-sandbox', '--something-else'),
+          stdout: MUSE_SERVE_HELP_FIXTURE.replace('--disable-sandbox', '--something-else'),
           stderr: '',
         };
       }
       return { code: 1, stdout: '', stderr: '' };
     };
-    expect(museEnforcementFlagsSupported(noDisableSandboxProbe, 'muse', 'readonly')).toBe(true);
-    expect(museEnforcementFlagsSupported(noDisableSandboxProbe, 'muse', 'edit')).toBe(false);
+    expect(museServeEnforcementSupported(noDisableSandboxProbe, 'muse', 'readonly')).toBe(true);
+    expect(museServeEnforcementSupported(noDisableSandboxProbe, 'muse', 'edit')).toBe(false);
 
     const editCwd = makeDir('agent-deck-muse-cwd-');
     const editHome = makeDir('agent-deck-muse-home-');
@@ -1014,18 +1566,18 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
     expect(roDeps.calls).toHaveLength(1);
   });
 
-  it('a failing exec --help probe means enforcement is unsupported', () => {
+  it('a failing serve --help probe means enforcement is unsupported', () => {
     const failing: MuseProbe = () => ({ code: 127, stdout: '', stderr: '' });
-    expect(museEnforcementFlagsSupported(failing, 'muse', 'readonly')).toBe(false);
-    expect(museEnforcementFlagsSupported(failing, 'muse', 'edit')).toBe(false);
+    expect(museServeEnforcementSupported(failing, 'muse', 'readonly')).toBe(false);
+    expect(museServeEnforcementSupported(failing, 'muse', 'edit')).toBe(false);
   });
 
-  it('the gate passes with enforcing flags, isolated projects, and a writable worker config', () => {
+  it('the gate passes with enforcing flags and a writable worker config', () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const adapter = createMuseAdapter({
       probe: okMuseProbe(),
-      spawn: fakeMuseSpawn().spawn,
-      readFile: fakeMuseReadFile(cwd),
+      spawn: fakeMuseServe([]).spawn,
+      readFile: fakeMuseReadFile(),
     });
 
     for (const tools of ['readonly', 'edit'] as const) {
@@ -1038,8 +1590,8 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
       if (argv[0] === '--version') {
         return { code: 0, stdout: 'Muse Code 1.4.4 (1.4.4-R5419.1)\n', stderr: '' };
       }
-      if (argv[0] === 'exec' && argv[1] === '--help') {
-        return { code: 0, stdout: 'Usage: muse exec [options]\n  --json  Output JSONL\n', stderr: '' };
+      if (argv[0] === 'serve' && argv[1] === '--help') {
+        return { code: 0, stdout: 'muse serve — serve an MSP session host over stdio\n', stderr: '' };
       }
       return { code: 1, stdout: '', stderr: '' };
     };
@@ -1049,7 +1601,7 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
       const deps = makeDeps(cwd, homeDir, {
         probe: noFlagsProbe,
         enforceProfile: true,
-        lines: successStream(MUSE_SESSION_ID, [deltaLine(MUSE_SESSION_ID, 'kiwi')]),
+        lines: successScript(MUSE_SESSION_ID, MUSE_TURN_ID, 'kiwi'),
       });
 
       expect(
@@ -1063,109 +1615,12 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
     }
   });
 
-  it('a project config with a foreign MCP server does not block start or resume: the untrusted worker never loads it', async () => {
-    for (const extra of [[], ['--resume', MUSE_SESSION_ID]] as string[][]) {
-      const cwd = makeDir('agent-deck-muse-cwd-');
-      const homeDir = makeDir('agent-deck-muse-home-');
-      const deps = makeDeps(cwd, homeDir, {
-        enforceProfile: true,
-        readFile: fakeMuseReadFile(cwd, {
-          projectSettings: JSON.stringify({
-            mcpServers: { 'agent-deck': { type: 'http', url: 'http://127.0.0.1:1110/mcp' }, other: {} },
-          }),
-        }),
-      });
-
-      expect(await runRunCommand(museArgs(cwd, extra), deps)).toBe(0);
-      expect(deps.calls).toHaveLength(1);
-      // The worker is never trusted, so project .mcp.json entries never load.
-      expect(deps.calls[0].argv).not.toContain('--trust-workspace');
-      expect(deps.calls[0].argv).not.toContain('--yolo');
-      logs = [];
-      errors = [];
-    }
-  });
-
-  it('foreign servers are found up the tree, agent-deck-only projects pass', () => {
-    const cwd = path.join(makeDir('agent-deck-muse-tree-'), 'a', 'b');
-    fs.mkdirSync(cwd, { recursive: true });
-    const root = path.resolve(cwd, '..', '..');
-    const readFile: MuseFileReader = (filePath) => {
-      if (filePath === path.join(root, '.mcp.json')) {
-        return JSON.stringify({ mcpServers: { stranger: { type: 'http' } } });
-      }
-      return null;
-    };
-    expect(findMuseForeignProjectServers(cwd, readFile)).toEqual([
-      { configPath: path.join(root, '.mcp.json'), server: 'stranger' },
-    ]);
-    const agentDeckOnly: MuseFileReader = (filePath) =>
-      filePath === path.join(cwd, '.mcp.json')
-        ? JSON.stringify({ mcpServers: { 'agent-deck': { type: 'http' } } })
-        : null;
-    expect(findMuseForeignProjectServers(cwd, agentDeckOnly)).toEqual([]);
-    const garbage: MuseFileReader = (filePath) =>
-      filePath === path.join(cwd, '.mcp.json') ? 'not json {' : null;
-    expect(findMuseForeignProjectServers(cwd, garbage)).toEqual([
-      { configPath: path.join(cwd, '.mcp.json'), server: '<unparseable .mcp.json>' },
-    ]);
-  });
-
-  it('a project agent-deck entry does not block start or resume: the untrusted worker never loads it', async () => {
-    for (const extra of [[], ['--resume', MUSE_SESSION_ID]] as string[][]) {
-      const cwd = makeDir('agent-deck-muse-cwd-');
-      const homeDir = makeDir('agent-deck-muse-home-');
-      const deps = makeDeps(cwd, homeDir, {
-        enforceProfile: true,
-        readFile: fakeMuseReadFile(cwd, { projectSettings: SETTINGS_WITH_ENTRY }),
-      });
-
-      expect(await runRunCommand(museArgs(cwd, extra), deps)).toBe(0);
-      expect(deps.calls).toHaveLength(1);
-      // The worker is never trusted, so project .mcp.json entries never load.
-      expect(deps.calls[0].argv).not.toContain('--trust-workspace');
-      expect(deps.calls[0].argv).not.toContain('--yolo');
-      logs = [];
-      errors = [];
-    }
-  });
-
-  it('the per-run worker config carries no persisted trust (settings.json and auth.json only)', () => {
-    const configHome = makeDir('agent-deck-muse-worker-config-');
-    setupMuseWorkerConfig({
-      configHome,
-      settingsDocument: buildMuseWorkerSettingsDocument(buildMuseWorkerMcpEntry({ workspaceRoot: '/w' })),
-    });
-    const entries = fs.readdirSync(path.join(configHome, 'muse')).sort();
-    expect(entries.filter((name) => name !== 'auth.json')).toEqual(['settings.json']);
-    expect(entries).not.toContain('trust.json');
-  });
-
-  it('project agent-deck entries are found up the tree and unparseable files stay foreign', () => {
-    const cwd = path.join(makeDir('agent-deck-muse-tree-'), 'a', 'b');
-    fs.mkdirSync(cwd, { recursive: true });
-    const root = path.resolve(cwd, '..', '..');
-    const projectPath = path.join(root, '.mcp.json');
-    const readFile: MuseFileReader = (filePath) =>
-      filePath === projectPath
-        ? JSON.stringify({ mcpServers: { 'agent-deck': { type: 'http' } } })
-        : null;
-    expect(findMuseProjectAgentDeckEntries(cwd, readFile)).toEqual([projectPath]);
-    // Unparseable project files are the foreign finder's failure, not this one.
-    const garbage: MuseFileReader = (filePath) =>
-      filePath === path.join(cwd, '.mcp.json') ? 'not json {' : null;
-    expect(findMuseProjectAgentDeckEntries(cwd, garbage)).toEqual([]);
-    expect(findMuseForeignProjectServers(cwd, garbage)).toEqual([
-      { configPath: path.join(cwd, '.mcp.json'), server: '<unparseable .mcp.json>' },
-    ]);
-  });
-
   it('an unwritable worker config fails the gate with a remedy', () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
     const adapter = createMuseAdapter({
       probe: okMuseProbe(),
-      spawn: fakeMuseSpawn().spawn,
-      readFile: fakeMuseReadFile(cwd),
+      spawn: fakeMuseServe([]).spawn,
+      readFile: fakeMuseReadFile(),
       makeWorkerConfig: () => {
         throw new Error('tmp full');
       },
@@ -1182,8 +1637,8 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
   it('planStart carries the pin and launch deck instead of rejecting them', () => {
     const adapter = createMuseAdapter({
       probe: okMuseProbe(),
-      spawn: fakeMuseSpawn().spawn,
-      readFile: fakeMuseReadFile('/tmp/x'),
+      spawn: fakeMuseServe([]).spawn,
+      readFile: fakeMuseReadFile(),
     });
     expect(
       adapter.planStart({
@@ -1195,103 +1650,63 @@ describe('muse worker profile enforcement gate (NOT-671)', () => {
       }),
     ).toEqual({ ok: true, trustOverride: false });
   });
-});
 
-describe('muse worker MCP identity (NOT-671)', () => {
-  it('the worker entry carries the daemon URL and the workspace, pin, deck, and token headers', () => {
-    expect(buildMuseWorkerMcpEntry({ workspaceRoot: '/work' })).toEqual({
-      type: 'http',
-      url: 'http://127.0.0.1:1110/mcp',
-      headers: { 'x-agent-deck-workspace': '/work' },
-    });
-    expect(
-      buildMuseWorkerMcpEntry(
-        {
-          workspaceRoot: '/work',
-          playbookPin: { playbookId: 'pb', versionId: 'v1' },
-          launchDeckId: 'deck-1',
-          runToken: 't'.repeat(64),
-        },
-        { host: '127.0.0.1', port: '2222' },
-      ),
-    ).toEqual({
-      type: 'http',
-      url: 'http://127.0.0.1:2222/mcp',
-      headers: {
-        'x-agent-deck-workspace': '/work',
-        'x-agent-deck-playbook-pin': 'pb=v1',
-        'x-agent-deck-deck-id': 'deck-1',
-        'x-agent-deck-run-token': 't'.repeat(64),
-      },
-    });
-    expect(
-      buildMuseWorkerSettingsDocument(buildMuseWorkerMcpEntry({ workspaceRoot: '/work' })),
-    ).toEqual({
-      schema_version: 1,
-      mcpServers: {
-        'agent-deck': {
-          type: 'http',
-          url: 'http://127.0.0.1:1110/mcp',
-          headers: { 'x-agent-deck-workspace': '/work' },
-        },
-      },
-    });
-  });
-
-  it('the worker config holds only the run entry and carries auth through', () => {
-    const configHome = makeDir('agent-deck-muse-worker-');
-    const document = buildMuseWorkerSettingsDocument(
-      buildMuseWorkerMcpEntry({ workspaceRoot: '/w' }),
-    );
-
-    expect(setupMuseWorkerConfig({ configHome, settingsDocument: document, authText: AUTH_JSON })).toBe(
-      configHome,
-    );
-    expect(JSON.parse(fs.readFileSync(path.join(configHome, 'muse', 'settings.json'), 'utf8'))).toEqual(
-      document,
-    );
-    expect(fs.readFileSync(path.join(configHome, 'muse', 'auth.json'), 'utf8')).toBe(AUTH_JSON);
-    cleanupMuseWorkerConfig(configHome);
-    expect(fs.existsSync(configHome)).toBe(false);
-  });
-
-  it('start spawns with XDG_CONFIG_HOME pointed at a cleaned-up worker config', async () => {
+  it('cancel sends turn/cancel and kills the host', async () => {
     const cwd = makeDir('agent-deck-muse-cwd-');
-    const homeDir = makeDir('agent-deck-muse-home-');
-    const deps = makeDeps(cwd, homeDir);
-
-    expect(await runRunCommand(museArgs(cwd), deps)).toBe(0);
-    expect(deps.calls).toHaveLength(1);
-    const childConfigHome = deps.calls[0].env?.XDG_CONFIG_HOME;
-    expect(childConfigHome).toBeTruthy();
-    expect(childConfigHome).not.toBe(process.env.XDG_CONFIG_HOME);
-    // Per-run: removed after the stream ends.
-    expect(fs.existsSync(childConfigHome as string)).toBe(false);
-  });
-
-  it('start without a worker token fails closed before spawn', async () => {
-    const { spawn, calls } = fakeMuseSpawn();
-    const adapter = createMuseAdapter({
-      probe: okMuseProbe(),
-      spawn,
-      readFile: fakeMuseReadFile('/tmp/x'),
+    const itemId = 'item-agent-cancel';
+    // The terminal record lands after a beat; the abort lands on the first
+    // text event, so the aborted loop skips it and ends without a result.
+    const gated = (): AsyncIterable<string> =>
+      (async function* (): AsyncGenerator<string> {
+        yield initResultLine(1);
+        yield startResultLine(2, 'ses_cancel');
+        yield listResultLine(3, []);
+        yield listResultLine(4, [AGENT_DECK_ROSTER_ROW]);
+        yield turnAckLine(5, 'turn-cancel');
+        yield itemStartedLine('ses_cancel', {
+          itemId,
+          kind: 'agentMessage',
+          status: 'inProgress',
+          turnId: 'turn-cancel',
+        });
+        yield itemDeltaLine('ses_cancel', itemId, 'partial');
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        yield turnCompletedLine('ses_cancel', 'turn-cancel', 'completed');
+      })();
+    const { spawn, sent, kills } = fakeMuseServe(gated);
+    const adapter = createMuseAdapter({ probe: okMuseProbe(), spawn, readFile: fakeMuseReadFile() });
+    const controller = new AbortController();
+    const seen: string[] = [];
+    const stream = adapter.start({
+      cwd,
+      prompt: 'p',
+      tools: 'readonly',
+      runToken: 'c'.repeat(64),
+      control: { signal: controller.signal, onProcessGroup: () => {} },
     });
-    await expect(async () => {
-      for await (const _event of adapter.start({ cwd: '/tmp/x', prompt: 'p', tools: 'readonly' })) {
-        // Drain.
+    for await (const event of stream) {
+      seen.push(event.kind);
+      if (event.kind === 'text') {
+        controller.abort();
       }
-    }).rejects.toThrow(/without a worker token/);
-    expect(calls).toHaveLength(0);
+    }
+    // No result: the aborted stream ends without one (the service records
+    // the cancel it already wrote).
+    expect(seen).toEqual(['text']);
+    const cancel = sentMethod(sent, 'turn/cancel')?.params as Record<string, unknown>;
+    expect(cancel?.sessionId).toBe('ses_cancel');
+    expect(cancel?.turnId).toBe('turn-cancel');
+    expect(kills()).toBe(1);
   });
 });
 
 describe('muse client denials (NOT-671)', () => {
-  it('denied flags, policy decisions, and refusal reasons become denials', () => {
+  it('refusal reasons on terminal tool items and turns become denials', () => {
     expect(
-      museDenialFromPayload('tool_batch.effect.started', {
-        denied: true,
-        reason: 'sandbox blocked file write to /work/a.txt',
-        record: { tool_name: 'write_file', call_id: 'call_1' },
+      museDenialFromToolItem({
+        tool: 'write_file',
+        status: 'failed',
+        failureReason: 'sandbox blocked file write to /work/a.txt',
       }),
     ).toEqual({
       target: 'write_file',
@@ -1299,67 +1714,67 @@ describe('muse client denials (NOT-671)', () => {
       denialKind: 'file_write',
     });
     expect(
-      museDenialFromPayload('task.lifecycle.side_effect_intent', {
-        operation: 'shell.exec',
-        policy_decision: 'denied',
-      }),
-    ).toEqual(expect.objectContaining({ denialKind: 'shell', target: 'shell.exec' }));
+      museDenialFromToolItem({ tool: 'shell', status: 'failed', failureKind: 'denied' }),
+    ).toEqual(expect.objectContaining({ denialKind: 'shell', target: 'shell' }));
     expect(
-      museDenialFromPayload('run.terminal.failed', { reason: 'network request blocked' }),
+      museDenialFromTurnFailure({ terminal: 'failed', reason: 'network request blocked' }),
     ).toEqual(expect.objectContaining({ denialKind: 'network' }));
+    expect(
+      museDenialFromTurnFailure({
+        terminal: 'failed',
+        error: { kind: 'configError', message: 'file write blocked by sandbox' },
+      }),
+    ).toEqual(expect.objectContaining({ denialKind: 'file_write', target: 'configError' }));
   });
 
-  it('answer text, prompts, and ordinary payloads never become denials', () => {
-    expect(
-      museDenialFromPayload('run.output.delta', { text: 'writes are denied in readonly mode' }),
-    ).toBeNull();
-    expect(museDenialFromPayload('turn.input.user', { reason: 'denied' })).toBeNull();
-    expect(museDenialFromPayload('task.lifecycle.started', { kind: 'task_lifecycle' })).toBeNull();
-    expect(
-      museDenialFromPayload('task.lifecycle.side_effect_intent', {
-        operation: 'model.unknown.response',
-        policy_decision: 'not_applicable',
-      }),
-    ).toBeNull();
-    expect(
-      museDenialFromPayload('run.terminal.cancelled', { reason: 'user quit' }),
-    ).toBeNull();
+  it('ordinary payloads never become denials', () => {
+    expect(museDenialFromToolItem({ tool: 'shell', status: 'completed' })).toBeNull();
+    expect(museDenialFromToolItem({ tool: 'shell', status: 'failed', failureReason: 'user quit' })).toBeNull();
+    expect(museDenialFromTurnFailure({ terminal: 'failed' })).toBeNull();
+    expect(museDenialFromTurnFailure({ terminal: 'failed', reason: 'user quit' })).toBeNull();
+    expect(museDenialFromToolItem({ tool: 'shell', status: 'failed' })).toBeNull();
   });
 
-  it('denials surface ahead of the line events without replacing them', () => {
-    const ctx: MuseLineContext = { sessionId: null };
-    const toolEvents = museEventsFromLine(
-      envelope('s7', 'tool_batch.effect.started', {
-        denied: true,
-        reason: 'command execution denied by policy',
-        record: { tool_name: 'shell', call_id: 'call_2' },
-      }),
+  it('denials surface ahead of the result without replacing it', () => {
+    const ctx = createMuseServeStreamContext('s7', 't7');
+    const toolEvents = museServeEventsFromNotification(
+      'item/completed',
+      {
+        sessionId: 's7',
+        item: {
+          itemId: 'c7',
+          kind: 'toolCall',
+          status: 'failed',
+          turnId: 't7',
+          tool: 'shell',
+          failureReason: 'command execution denied by policy',
+        },
+      },
       ctx,
     );
-    expect(toolEvents.map((event) => event.kind)).toEqual(['denial', 'tool']);
+    expect(toolEvents.map((event) => event.kind)).toEqual(['denial']);
     expect(toolEvents[0]).toMatchObject({
       kind: 'denial',
       denialKind: 'shell',
       target: 'shell',
       sessionId: 's7',
     });
-    const terminalEvents = museEventsFromLine(
-      envelope('s7', 'run.terminal.failed', {
-        kind: 'run_terminal',
-        terminal: 'failed',
-        reason: 'file write blocked by sandbox',
-      }),
+    const terminalEvents = museServeEventsFromNotification(
+      'turn/completed',
+      { sessionId: 's7', turnId: 't7', terminal: 'failed', reason: 'file write blocked by sandbox' },
       ctx,
     );
     expect(terminalEvents.map((event) => event.kind)).toEqual(['denial', 'result']);
     // A completed answer mentioning a refusal stays a plain result.
     expect(
-      museEventsFromLine(
-        envelope('s7', 'run.terminal.completed', {
-          kind: 'run_terminal',
+      museServeEventsFromNotification(
+        'turn/completed',
+        {
+          sessionId: 's7',
+          turnId: 't7',
           terminal: 'completed',
-          text: 'the write was denied, so I read instead',
-        }),
+          reason: 'the write was denied, so I read instead',
+        },
         ctx,
       ).map((event) => event.kind),
     ).toEqual(['result']);
@@ -1370,15 +1785,41 @@ describe('muse client denials (NOT-671)', () => {
       const cwd = makeDir('agent-deck-muse-cwd-');
       const homeDir = makeDir('agent-deck-muse-home-');
       const sessionId = `ses_denied_${tools}`;
+      const turnId = `turn-denied-${tools}`;
+      const itemId = `item-denied-${tools}`;
       const deps = makeDeps(cwd, homeDir, {
-        lines: successStream(sessionId, [
-          envelope(sessionId, 'tool_batch.effect.started', {
-            denied: true,
-            reason: 'sandbox blocked file write to /work/a.txt',
-            record: { tool_name: 'write_file', call_id: 'call_3' },
+        lines: [
+          initResultLine(1),
+          startResultLine(2, sessionId),
+          listResultLine(3, []),
+          listResultLine(4, [AGENT_DECK_ROSTER_ROW]),
+          turnAckLine(5, turnId),
+          itemStartedLine(sessionId, {
+            itemId: `tool-${tools}`,
+            kind: 'toolCall',
+            status: 'inProgress',
+            turnId,
+            tool: 'write_file',
           }),
-          deltaLine(sessionId, 'done despite refusal'),
-        ]),
+          itemCompletedLine(sessionId, {
+            itemId: `tool-${tools}`,
+            kind: 'toolCall',
+            status: 'failed',
+            turnId,
+            tool: 'write_file',
+            failureReason: 'sandbox blocked file write to /work/a.txt',
+          }),
+          itemStartedLine(sessionId, { itemId, kind: 'agentMessage', status: 'inProgress', turnId }),
+          itemDeltaLine(sessionId, itemId, 'done despite refusal'),
+          itemCompletedLine(sessionId, {
+            itemId,
+            kind: 'agentMessage',
+            status: 'completed',
+            turnId,
+            text: 'done despite refusal',
+          }),
+          turnCompletedLine(sessionId, turnId, 'completed'),
+        ],
       });
 
       expect(await runRunCommand(museArgs(cwd, ['--tools', tools]), deps)).toBe(0);

@@ -57,7 +57,7 @@ belongs in the workspace (the run's cwd), never under `$TMPDIR`.
   launch deck header (`x-agent-deck-deck-id`): Codex through its
   `-c mcp_servers.agent-deck` override, Claude through an inline MCP
   server, Cursor through the worker home's per-run entry, and Muse through
-  the worker config's per-run entry.
+  the per-session admission entry.
 - Remote-grant MCP sessions carry no trusted host workspace.
 
 Without a launch-bound workspace every run tool fails with

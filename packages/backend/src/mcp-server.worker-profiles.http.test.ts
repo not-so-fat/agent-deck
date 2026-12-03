@@ -44,6 +44,7 @@ import { TrustedSessionStore } from './trusted-session/store';
 import {
   callToolMcpResult,
   MCP_ACCEPT,
+  listTools,
   openSession,
   postInitialize,
   startMcpServer,
@@ -669,6 +670,39 @@ describe('MCP worker profiles (NOT-669)', () => {
       'cancel_run',
       'bind_workspace',
     ]);
+  });
+
+  it('advertises and serves get_session_context over the token-bound Muse entry', async () => {
+    const hold = deferred();
+    const ctx = await setup({
+      steps: () => [{ ...successSteps()[0], gate: hold.promise }, ...successSteps().slice(1)],
+    });
+    const wt = worktree();
+    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+    const { runId, token } = await startRun(ctx, leader, { client: 'muse', tools: 'readonly' });
+
+    try {
+      const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, {
+        [AGENT_DECK_RUN_TOKEN_HEADER]: token,
+      }));
+      const tools = await listTools(ctx.port, worker.id, ++rpcId, worker.headers);
+      expect(tools.find((tool) => tool.name === 'get_session_context')).toMatchObject({
+        annotations: { readOnlyHint: true },
+      });
+      const context = await call(ctx, worker, 'get_session_context', {});
+      expect(context.isError).toBe(false);
+      expect(context.data).toMatchObject({
+        workspaceRoot: wt,
+        effective_deck_id: ctx.deckA.id,
+        effective_deck_source: 'launch',
+        display_summary: expect.stringContaining('◆ alpha'),
+      });
+      const denied = await call(ctx, worker, 'cancel_run', { runId });
+      expect(denied.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly' });
+    } finally {
+      hold.release();
+      await untilTerminal(ctx, leader, runId);
+    }
   });
 
   it('edit worker on an unassigned session: request_deck_assignment denied, bootstrap reads untouched', async () => {
