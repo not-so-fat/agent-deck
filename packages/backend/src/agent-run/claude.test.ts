@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AdapterStartArgs, NormalizedEvent, RunToolsProfile } from './adapter';
 import {
   CLAUDE_WORKER_INPUT_SETTLE_MS,
+  CLAUDE_WORKER_SESSION_STATE_ENV,
   claudeQueryPromptText,
   createClaudeAdapter,
   createClaudeWorkerInput,
@@ -38,11 +39,13 @@ type Decision = { command: string; behavior: 'allow' | 'deny' | 'stream-closed';
 /**
  * A fake SDK session: runs `turns` in order. A turn after the first only
  * starts when background work was live at the previous result (the wake),
- * after the task-level drops to empty — as a background task finishing
- * does on the real CLI. After the last turn it waits for the input to end
- * (the CLI exits on stdin EOF) and records whether that ever happened.
+ * with the CLI's observed wake sequence: `task_notification`, the empty
+ * task snapshot, the follow-up `init` and `session_state_changed: running`,
+ * then (after `wakeStartupMs` of model startup) the turn's output. After the
+ * last turn it waits for the input to end (the CLI exits on stdin EOF) and
+ * records whether that ever happened.
  */
-function fakeSdk(turns: Turn[]) {
+function fakeSdk(turns: Turn[], opts: { wakeStartupMs?: number } = {}) {
   const decisions: Decision[] = [];
   const seen: { prompt?: string; options?: RunQueryOptions; inputMessages: RunQueryUserMessage[] } = {
     inputMessages: [],
@@ -61,12 +64,17 @@ function fakeSdk(turns: Turn[]) {
       // Let the first input message flow (the SDK writes it before reading).
       await Promise.resolve();
       yield { type: 'system', subtype: 'init', session_id: SESSION };
+      yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: SESSION };
       for (const [index, turn] of turns.entries()) {
         if (index > 0) {
           // The wake: the background task finished, then its notification
           // starts the next turn.
+          yield { type: 'system', subtype: 'task_notification', session_id: SESSION };
           yield { type: 'system', subtype: 'background_tasks_changed', tasks: [], session_id: SESSION };
-          await new Promise((resolve) => setTimeout(resolve, 1));
+          yield { type: 'system', subtype: 'init', session_id: SESSION };
+          yield { type: 'system', subtype: 'session_state_changed', state: 'running', session_id: SESSION };
+          // Model startup before any assistant output.
+          await new Promise((resolve) => setTimeout(resolve, opts.wakeStartupMs ?? 1));
         }
         const denials: Array<{ tool_name: string; tool_use_id: string; tool_input: unknown }> = [];
         for (const [callIndex, call] of turn.bash.entries()) {
@@ -107,6 +115,7 @@ function fakeSdk(turns: Turn[]) {
           result: `turn ${index}`,
           permission_denials: denials,
         };
+        yield { type: 'system', subtype: 'session_state_changed', state: 'idle', session_id: SESSION };
         // Let the adapter observe the result before the next wake.
         await new Promise((resolve) => setTimeout(resolve, 1));
       }
@@ -155,9 +164,53 @@ describe('claude worker keeps Bash available across background wakes (NOT-748)',
     expect(sdk.inputEnded()).toBe(true);
     // Streaming input carried exactly the brief.
     expect(sdk.seen.prompt).toBe('brief');
+    // Same wire shape as the SDK's own string-prompt path (`session_id: ""`).
     expect(sdk.seen.inputMessages).toEqual([
-      { type: 'user', message: { role: 'user', content: 'brief' }, parent_tool_use_id: null },
+      { type: 'user', session_id: '', message: { role: 'user', content: 'brief' }, parent_tool_use_id: null },
     ]);
+    // Session-state forwarding is enabled so turn starts are authoritative.
+    expect(sdk.seen.options?.env).toMatchObject(CLAUDE_WORKER_SESSION_STATE_ENV);
+  });
+
+  it('an ambient live-update watcher keeps Bash allowed on the turn it wakes', async () => {
+    const sdk = fakeSdk([
+      { bash: [{ command: 'pwd' }], liveTasksAfter: [{ task_id: 'watch', ambient: true }] },
+      { bash: [{ command: 'pwd' }], liveTasksAfter: [] },
+    ]);
+    const adapter = createClaudeAdapter({ query: sdk.query, homeDir: HOME, tmpDir: TMP });
+
+    const events = await drain(adapter.start(startArgs('edit')));
+
+    expect(sdk.decisions.map((d) => [d.command, d.behavior])).toEqual([
+      ['pwd', 'allow'],
+      ['pwd', 'allow'],
+    ]);
+    expect(events.filter((e) => e.kind === 'denial')).toEqual([]);
+    expect(sdk.inputEnded()).toBe(true);
+  });
+
+  it('a wake turn whose model startup outlasts the settle window still reaches canUseTool', async () => {
+    vi.useFakeTimers();
+    try {
+      const sdk = fakeSdk(WATCHER_SESSION, { wakeStartupMs: CLAUDE_WORKER_INPUT_SETTLE_MS * 3 });
+      const adapter = createClaudeAdapter({ query: sdk.query, homeDir: HOME, tmpDir: TMP });
+
+      const done = drain(adapter.start(startArgs('edit')));
+      await vi.runAllTimersAsync();
+      const events = await done;
+
+      expect(sdk.decisions.map((d) => [d.command, d.behavior])).toEqual([
+        ['pwd', 'allow'],
+        ['pwd', 'allow'],
+        ['pwd', 'allow'],
+        ['git status', 'allow'],
+        ['pwd', 'allow'],
+      ]);
+      expect(events.filter((e) => e.kind === 'denial')).toEqual([]);
+      expect(sdk.inputEnded()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('resumed edit run: re-applies the edit profile and keeps Bash allowed after the wake', async () => {
@@ -253,6 +306,13 @@ describe('createClaudeWorkerInput shutdown condition (NOT-748)', () => {
     tasks,
   });
   const result: RunQueryMessage = { type: 'result', subtype: 'success' };
+  const state = (value: 'idle' | 'running' | 'requires_action'): RunQueryMessage => ({
+    type: 'system',
+    subtype: 'session_state_changed',
+    state: value,
+  });
+  const init: RunQueryMessage = { type: 'system', subtype: 'init' };
+  const taskNotification: RunQueryMessage = { type: 'system', subtype: 'task_notification' };
   const assistant: RunQueryMessage = { type: 'assistant', message: { content: [] } };
 
   it('a result while background work is live keeps the stream alive; the wake turn result closes it', () => {
@@ -267,9 +327,13 @@ describe('createClaudeWorkerInput shutdown condition (NOT-748)', () => {
     expect(input.closed).toBe(true);
   });
 
-  it('ambient tasks do not hold the session open', () => {
+  it('ambient tasks are part of the live snapshot and hold the session open', () => {
     const input = createClaudeWorkerInput('brief');
-    input.observe(tasksChanged([{ task_id: 'ambient', ambient: true }]));
+    input.observe(tasksChanged([{ task_id: 'watch', ambient: true }]));
+    input.observe(result);
+    expect(input.closed).toBe(false);
+    input.observe(tasksChanged([]));
+    input.observe(assistant);
     input.observe(result);
     expect(input.closed).toBe(true);
   });
@@ -296,6 +360,58 @@ describe('createClaudeWorkerInput shutdown condition (NOT-748)', () => {
     vi.advanceTimersByTime(CLAUDE_WORKER_INPUT_SETTLE_MS * 2);
     expect(input.closed).toBe(false);
     input.observe(result);
+    expect(input.closed).toBe(true);
+  });
+
+  it.each([
+    ['session_state running', [state('running')]],
+    ['session_state requires_action', [state('requires_action')]],
+    ['the follow-up init', [init]],
+  ] as const)('delayed wake-turn startup: %s cancels the settle window before any model output', (_name, start) => {
+    vi.useFakeTimers();
+    const input = createClaudeWorkerInput('brief');
+    input.observe(tasksChanged([{ task_id: 'bg' }]));
+    input.observe(result);
+    input.observe(state('idle'));
+    // Observed CLI wake sequence: notification, empty snapshot, turn start.
+    input.observe(taskNotification);
+    input.observe(tasksChanged([]));
+    for (const message of start) {
+      input.observe(message);
+    }
+    // Model startup takes far longer than the settle window.
+    vi.advanceTimersByTime(CLAUDE_WORKER_INPUT_SETTLE_MS * 3);
+    expect(input.closed).toBe(false);
+    input.observe(assistant);
+    input.observe(result);
+    expect(input.closed).toBe(true);
+  });
+
+  it('silent completion: the last task ends, the session goes idle, no turn starts -> settle closes', () => {
+    vi.useFakeTimers();
+    const input = createClaudeWorkerInput('brief');
+    input.observe(tasksChanged([{ task_id: 'bg' }]));
+    input.observe(result);
+    input.observe(state('idle'));
+    input.observe(tasksChanged([]));
+    vi.advanceTimersByTime(CLAUDE_WORKER_INPUT_SETTLE_MS - 1);
+    expect(input.closed).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(input.closed).toBe(true);
+  });
+
+  it('a wake turn that ends idle with no live task arms the settle window again', () => {
+    vi.useFakeTimers();
+    const input = createClaudeWorkerInput('brief');
+    input.observe(tasksChanged([{ task_id: 'bg' }]));
+    input.observe(result);
+    input.observe(tasksChanged([]));
+    input.observe(state('running'));
+    vi.advanceTimersByTime(CLAUDE_WORKER_INPUT_SETTLE_MS * 2);
+    expect(input.closed).toBe(false);
+    // The turn went idle without a result frame reaching us.
+    input.observe(state('idle'));
+    vi.advanceTimersByTime(CLAUDE_WORKER_INPUT_SETTLE_MS);
     expect(input.closed).toBe(true);
   });
 

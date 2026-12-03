@@ -79,7 +79,21 @@ export type RunQueryMessage = {
    * background task after the change (REPLACE semantics).
    */
   tasks?: Array<{ task_id?: string; ambient?: boolean }>;
+  /**
+   * `system`/`session_state_changed` (NOT-748): the CLI's authoritative turn
+   * state. Only emitted when the worker env sets
+   * {@link CLAUDE_WORKER_SESSION_STATE_ENV}.
+   */
+  state?: string;
 };
+
+/**
+ * Worker env flag (NOT-748) that makes the CLI forward
+ * `system`/`session_state_changed` frames (`running` / `requires_action` /
+ * `idle`): the authoritative signal that a (wake) turn has started, emitted
+ * before any model output.
+ */
+export const CLAUDE_WORKER_SESSION_STATE_ENV = { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' } as const;
 
 /**
  * Minimal structural view of the SDK's streaming-input `SDKUserMessage`
@@ -87,6 +101,11 @@ export type RunQueryMessage = {
  */
 export type RunQueryUserMessage = {
   type: 'user';
+  /**
+   * Empty, as the SDK's own string-prompt path writes it: the CLI assigns
+   * the session (fresh or `resume`).
+   */
+  session_id: '';
   message: { role: 'user'; content: string };
   parent_tool_use_id: null;
 };
@@ -125,11 +144,19 @@ export const CLAUDE_WORKER_INPUT_SETTLE_MS = 30_000;
  * allowed the call.
  *
  * The fix keeps stdin open with supported SDK streaming input until a
- * `result` arrives while no (non-ambient) background task is live — the
- * session's real end. A `result` while background work is live keeps the
- * stream alive, so the wake turns that follow still reach `canUseTool` (and
- * its readonly/edit policy). When the last task ends with no wake turn
- * following, the input closes after {@link CLAUDE_WORKER_INPUT_SETTLE_MS}.
+ * `result` arrives while no background task is live — the session's real
+ * end. Every entry of the `background_tasks_changed` snapshot counts,
+ * ambient ones included: `ambient` only excludes a task from activity
+ * indicators, and a live-update watcher is ambient yet can still wake a
+ * turn. A `result` while background work is live keeps the stream alive, so
+ * the wake turns that follow still reach `canUseTool` (and its
+ * readonly/edit policy). When the last task ends outside a turn, the input
+ * closes after {@link CLAUDE_WORKER_INPUT_SETTLE_MS} unless a turn starts
+ * first. Turn start is observed from the CLI's authoritative
+ * `session_state_changed` `running`/`requires_action` (forwarding enabled by
+ * {@link CLAUDE_WORKER_SESSION_STATE_ENV}), from the per-turn `system/init`,
+ * or from any turn output — so a wake turn whose model startup is slow is
+ * never cut off by the settle timer.
  * Once the input ends, the SDK still waits for the CLI's idle signal before
  * closing stdin and for the subprocess to exit, so the run service's drain
  * to EOF is unchanged.
@@ -177,7 +204,12 @@ export function createClaudeWorkerInput(
   const prompt: RunQueryPrompt = {
     text,
     async *[Symbol.asyncIterator]() {
-      yield { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null };
+      yield {
+        type: 'user',
+        session_id: '',
+        message: { role: 'user', content: text },
+        parent_tool_use_id: null,
+      };
       await released;
     },
   };
@@ -192,6 +224,16 @@ export function createClaudeWorkerInput(
       if (closed) {
         return;
       }
+      const turnStarted = (): void => {
+        turnActive = true;
+        clearSettle();
+      };
+      const armSettleIfIdle = (): void => {
+        if (!turnActive && liveTasks.size === 0 && settleTimer === undefined) {
+          settleTimer = setTimeout(close, settleMs);
+          settleTimer.unref?.();
+        }
+      };
       if (message.type === 'result') {
         turnActive = false;
         clearSettle();
@@ -201,25 +243,40 @@ export function createClaudeWorkerInput(
         return;
       }
       if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
-        // Level signal: replace the set. Ambient tasks are not activity
-        // (SDK contract) and must not hold the session open.
+        // Level signal: replace the set with the full live snapshot. Ambient
+        // tasks stay in it — `ambient` is display-only, and a live-update
+        // watcher can still wake a later turn.
         liveTasks = new Set(
-          (message.tasks ?? [])
-            .filter((task) => task && task.ambient !== true)
-            .map((task, index) => (typeof task.task_id === 'string' ? task.task_id : `#${index}`)),
+          (message.tasks ?? []).map((task, index) =>
+            task && typeof task.task_id === 'string' ? task.task_id : `#${index}`,
+          ),
         );
         if (liveTasks.size > 0) {
           clearSettle();
-        } else if (!turnActive && settleTimer === undefined) {
-          settleTimer = setTimeout(close, settleMs);
-          settleTimer.unref?.();
+        } else {
+          armSettleIfIdle();
         }
         return;
       }
-      if (message.type === 'assistant' || message.type === 'user' || message.type === 'stream_event') {
-        // A (wake) turn is running: its `result` decides.
-        turnActive = true;
-        clearSettle();
+      if (message.type === 'system' && message.subtype === 'session_state_changed') {
+        if (message.state === 'running' || message.state === 'requires_action') {
+          // Authoritative: a (wake) turn has started, before any model output.
+          turnStarted();
+        } else if (message.state === 'idle') {
+          turnActive = false;
+          armSettleIfIdle();
+        }
+        return;
+      }
+      if (
+        (message.type === 'system' && message.subtype === 'init') ||
+        message.type === 'assistant' ||
+        message.type === 'user' ||
+        message.type === 'stream_event'
+      ) {
+        // A (wake) turn is running (the CLI emits `init` at every turn
+        // start): its `result` decides.
+        turnStarted();
       }
     },
   };
@@ -531,7 +588,8 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           cwd: args.cwd,
           // Replaces (not merges) the subprocess env: a full copy minus the
           // daemon-only secrets, plus the run's scratch dir as TMPDIR/TMP/TEMP.
-          env: runWorkerEnv(args.scratchDir),
+          // NOT-748: plus session-state forwarding (authoritative turn start).
+          env: { ...runWorkerEnv(args.scratchDir), ...CLAUDE_WORKER_SESSION_STATE_ENV },
           ...(args.resumeId ? { resume: args.resumeId } : {}),
           settingSources: [...CLAUDE_WORKER_SETTING_SOURCES],
           permissionMode: CLAUDE_WORKER_PERMISSION_MODE,
