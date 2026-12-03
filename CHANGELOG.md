@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.9.0 — 2026-12-03
+
+Deliver durable leader wakes, preserve Claude Bash access, and sync Codex marketplaces
+
+- Fix Codex marketplace pins on setup and upgrade (#291)
+- NOT-748: Agent Deck: Keep Bash available in Claude edit workers (#290)
+- NOT-750: Agent Deck: persist and dispatch terminal run wakes for leaders (#289)
+- NOT-749: Agent Deck upgrade: keep Codex plugin inspection independent of remote plugin discovery (#288)
+- 2026-12-03-gha-budget: CI baseline for agent-deck (#287)
+
 ## 2.8.1 — 2026-12-02
 
 Clean up worker scratch
