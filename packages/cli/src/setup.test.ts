@@ -6,8 +6,14 @@ import {
   buildClaudeCliAddArgs,
   resolveSetupMenubar,
   resolveSetupStatusline,
-  runSetup,
+  runSetup as runSetupCommand,
 } from './setup';
+
+import { getAgentDeckVersion } from './version';
+import type { CodexRunner } from './codex-plugin';
+
+const noCodex: CodexRunner = async () => ({ code: 127, stdout: '', stderr: '' });
+const runSetup = (args: string[], runner = noCodex) => runSetupCommand(args, runner);
 
 describe('setup statusline defaults', () => {
   it('enables status line for Claude Code by default', () => {
@@ -379,8 +385,18 @@ describe('setup statusline defaults', () => {
     ];
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 
+    const marketplace = { name: 'agent-deck', marketplaceSource: { sourceType: 'git' } };
+    const codex = vi.fn<CodexRunner>()
+      .mockResolvedValueOnce({ code: 0, stdout: '{"marketplaces":[]}', stderr: '' })
+      .mockResolvedValueOnce({ code: 0, stdout: '', stderr: '' })
+      .mockResolvedValueOnce({ code: 0, stdout: JSON.stringify({ marketplaces: [marketplace] }), stderr: '' });
+
     try {
-      expect(await runSetup(args)).toBe(0);
+      expect(await runSetup(args, codex)).toBe(0);
+      expect(codex).toHaveBeenNthCalledWith(2, [
+        '--disable', 'remote_plugin', 'plugin', 'marketplace', 'add',
+        'https://github.com/not-so-fat/agent-deck.git', '--ref', `v${getAgentDeckVersion()}`,
+      ]);
       const written = fs.readFileSync(configPath, 'utf8');
       // Exactly one managed section, headerless, pointing at the daemon.
       expect(written.match(/\[mcp_servers\.agent-deck\]/g)).toHaveLength(1);
@@ -392,7 +408,8 @@ describe('setup statusline defaults', () => {
       expect(log.mock.calls.flat().join('\n')).toContain('headerless HTTP');
 
       const beforeSecond = fs.readFileSync(configPath, 'utf8');
-      expect(await runSetup(args)).toBe(0);
+      expect(await runSetup(args, codex)).toBe(0);
+      expect(codex).toHaveBeenCalledTimes(3);
       expect(fs.readFileSync(configPath, 'utf8')).toBe(beforeSecond);
     } finally {
       log.mockRestore();
