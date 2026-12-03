@@ -148,6 +148,17 @@ export function buildMuseWorkerSettingsDocument(): Record<string, unknown> {
   return { schema_version: 1 };
 }
 
+// Muse's denyUnmatched mode requires an exact MCP action rule even when
+// the tool advertises readOnlyHint. The run token keeps the daemon's profile
+// enforcement in effect, including the target check for call_service_tool.
+const MUSE_WORKER_MCP_ACTIONS = [
+  'get_session_context',
+  'get_session_binding',
+  'get_bound_deck',
+  'get_playbook',
+  'call_service_tool',
+] as const;
+
 /**
  * Write the per-run worker config: `<configHome>/muse/settings.json`
  * holding no MCP entry (session admission carries the run entry), plus
@@ -162,6 +173,7 @@ export function setupMuseWorkerConfig(input: {
   configHome: string;
   settingsDocument: Record<string, unknown>;
   authText?: string;
+  tokenBound?: boolean;
 }): string {
   const { configHome, settingsDocument, authText } = input;
   try {
@@ -171,6 +183,20 @@ export function setupMuseWorkerConfig(input: {
       `${JSON.stringify(settingsDocument, null, 2)}\n`,
       'utf8',
     );
+    if (input.tokenBound) {
+      // Muse 1.4.25 loads tool-action rules from the v2 approval store.
+      const rules = MUSE_WORKER_MCP_ACTIONS.map((tool) => ({
+        effect: 'allow',
+        durability: 'local_persistent',
+        reason: null,
+        rule: { kind: 'tool_action', tool_name: `mcp__agent_deck__${tool}` },
+      }));
+      fs.writeFileSync(
+        path.join(configHome, 'muse', 'approval-policy.json'),
+        `${JSON.stringify({ schema_version: 2, rules }, null, 2)}\n`,
+        'utf8',
+      );
+    }
     if (authText !== undefined) {
       fs.writeFileSync(path.join(configHome, 'muse', 'auth.json'), authText, 'utf8');
     }
@@ -404,6 +430,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
         setupMuseWorkerConfig({
           configHome: workerConfig,
           settingsDocument: buildMuseWorkerSettingsDocument(),
+          tokenBound: Boolean(args.runToken),
           ...(authText ? { authText } : {}),
         });
       } catch (error) {

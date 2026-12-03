@@ -1237,7 +1237,18 @@ describe('muse session admission verification (NOT-735)', () => {
     const { spawn, sent } = fakeMuseServe(
       successScript('ses_headers', 'turn-headers', 'ok'),
     );
-    const adapter = createMuseAdapter({ probe: okMuseProbe(), spawn, readFile: fakeMuseReadFile() });
+    let approvalPolicy: unknown;
+    const adapter = createMuseAdapter({
+      probe: okMuseProbe(),
+      readFile: fakeMuseReadFile(),
+      spawn(bin, args, opts) {
+        approvalPolicy = JSON.parse(fs.readFileSync(
+          path.join(opts.env!.XDG_CONFIG_HOME, 'muse', 'approval-policy.json'),
+          'utf8',
+        ));
+        return spawn(bin, args, opts);
+      },
+    });
     for await (const _event of adapter.start({
       cwd,
       prompt: 'p',
@@ -1248,6 +1259,21 @@ describe('muse session admission verification (NOT-735)', () => {
     })) {
       // Drain.
     }
+    expect(approvalPolicy).toEqual({
+      schema_version: 2,
+      rules: [
+        'get_session_context',
+        'get_session_binding',
+        'get_bound_deck',
+        'get_playbook',
+        'call_service_tool',
+      ].map((tool) => ({
+        effect: 'allow',
+        durability: 'local_persistent',
+        reason: null,
+        rule: { kind: 'tool_action', tool_name: `mcp__agent_deck__${tool}` },
+      })),
+    });
     const start = sentMethod(sent, 'session/start')?.params as {
       commandId: string;
       workspaceRoot: string;
