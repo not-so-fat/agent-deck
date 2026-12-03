@@ -12,6 +12,12 @@
 
 Publish **in order**: shared → backend → cli.
 
+## Release cadence
+
+Merge feature and fix PRs to `main` without bumping, tagging, or publishing.
+Cut a release when the box needs it or several changes have accumulated, after
+Yusuke requests the release and specifies the bump level.
+
 ## Release flow (agent-run)
 
 No npm login is needed for a normal release. The agent runs two commands, and
