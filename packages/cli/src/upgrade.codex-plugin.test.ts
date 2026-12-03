@@ -60,6 +60,8 @@ function writeStub(flags: StubFlags = {}): void {
     ? 'echo "stub codex: add failed" >&2\nexit 1'
     : `cp "${codexHome}/after/plugin-list.json" "${codexHome}/plugin-list.json"\ncp "${codexHome}/after/mcp.json" "${pluginRoot}/.mcp.json"\nexit 0`;
   const script = `#!/bin/bash
+echo "codex $*" >> "${codexHome}/raw-calls.log"
+if [ "$1" = "--disable" ]; then shift 2; fi
 echo "codex $*" >> "${codexHome}/calls.log"
 if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
   cat "${codexHome}/plugin-list.json"
@@ -635,6 +637,8 @@ describe('sticky versioned cache reconciliation (NOT-360)', { timeout: 30_000 },
     fs.writeFileSync(
       stub,
       `#!/bin/bash
+echo "codex $*" >> "${codexHome}/raw-calls.log"
+if [ "$1" = "--disable" ]; then shift 2; fi
 echo "codex $*" >> "${codexHome}/calls.log"
 if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
   cat "${codexHome}/plugin-list.json"

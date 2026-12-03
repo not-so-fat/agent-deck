@@ -13,6 +13,8 @@ const CLI_VERSION = getAgentDeckVersion();
 const SELECTOR = 'agent-deck@agent-deck';
 
 const LIST_STUB = `#!/bin/bash
+echo "codex $*" >> "$CODEX_HOME/raw-calls.log"
+if [ "$1" = "--disable" ]; then shift 2; fi
 echo "codex $*" >> "$CODEX_HOME/calls.log"
 if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
   cat "$CODEX_HOME/plugin-list.json"
