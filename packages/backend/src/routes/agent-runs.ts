@@ -1075,13 +1075,28 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
       if (!parsed.success) {
         return reply
           .status(400)
-          .send(agentRunError('INVALID_REQUEST', 'timeoutSec (seconds) is required; holdSec is optional'));
+          .send(
+            agentRunError(
+              'INVALID_REQUEST',
+              'timeoutSec (seconds) is required; holdSec and drainId (drain_<32 hex>) are optional',
+            ),
+          );
       }
       const acquired = admission.acquire(
         parsed.data.timeoutSec * 1000,
         (parsed.data.holdSec ?? AGENT_RUN_DRAIN_DEFAULT_HOLD_SEC) * 1000,
+        parsed.data.drainId,
       );
       if (!acquired.ok) {
+        if (acquired.reason === 'retired') {
+          return reply
+            .status(409)
+            .header('Cache-Control', 'no-store')
+            .send({
+              ...agentRunError('RUNS_DRAINING', 'This drain id was already released; choose a new one'),
+              data: acquired.status,
+            });
+        }
         return reply
           .status(409)
           .header('Cache-Control', 'no-store')

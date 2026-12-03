@@ -335,6 +335,15 @@ agent-deck drain-runs --release       # only if the install failed and the old d
 - With nothing listening on the loopback port (connection refused),
   `drain-runs` exits 0: there is nothing to drain. Any other transport failure
   — a redirect, a timeout, a reset — exits 1 and releases its own drain.
+- Ownership is a client-chosen acquisition token: the CLI picks
+  `drain_<32 lowercase hex>` before it sends `POST /api/agent-run-drain`
+  (`{ timeoutSec, holdSec?, drainId }`), so even when the daemon applies the
+  acquisition but the response is lost, reset, times out, or is unparseable,
+  the CLI releases exactly that id (`POST /api/agent-run-drain/release
+  { drainId }`) and never another operator's drain. Re-acquiring with the
+  active id is an idempotent retry; an id that was released (even before its
+  acquisition arrived) or finished is retired and a later acquisition with it
+  is refused with `409`, so a delayed request cannot close admission again.
 - `agent-deck stop` (explicit stop) never waits for a drain. Runs it
   abandons, and crashes, are covered by the durable `died` wake above.
 

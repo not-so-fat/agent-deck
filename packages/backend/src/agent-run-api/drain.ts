@@ -37,13 +37,18 @@ type DrainState =
 
 export type DrainAcquisition =
   | { ok: true; status: AgentRunDrainStatus }
-  | { ok: false; status: AgentRunDrainStatus };
+  | { ok: false; reason: 'busy' | 'retired'; status: AgentRunDrainStatus };
+
+/** How many finished/released client drain ids are remembered as retired. */
+const RETIRED_DRAIN_IDS_MAX = 256;
 
 export class RunAdmission {
   private state: DrainState = { kind: 'open' };
   private readonly inflight = new Set<string>();
   private readonly tracked = new Set<string>();
   private lastOutcome: AgentRunDrainOutcome | null = null;
+  /** Ids that were released or finished; a late or replayed acquisition with one is refused. */
+  private readonly retired = new Set<string>();
   private timer: NodeJS.Timeout | null = null;
   private readonly now: () => number;
   private readonly pollMs: number;
@@ -104,13 +109,27 @@ export class RunAdmission {
     };
   }
 
-  /** Close admission and start waiting; refused while another drain is active. */
-  acquire(timeoutMs: number, holdMs: number): DrainAcquisition {
+  /**
+   * Close admission and start waiting; refused while another drain is active.
+   *
+   * `requestedId` is the operator's own acquisition token: re-acquiring with
+   * the active drain's id is an idempotent retry, and an id that was already
+   * released (possibly before this request arrived, after a lost response)
+   * or finished is refused so a delayed acquisition cannot close admission
+   * behind its operator's back.
+   */
+  acquire(timeoutMs: number, holdMs: number, requestedId?: string): DrainAcquisition {
     this.evaluate();
-    if (this.state.kind !== 'open') {
-      return { ok: false, status: this.status() };
+    if (requestedId !== undefined && this.retired.has(requestedId)) {
+      return { ok: false, reason: 'retired', status: this.status() };
     }
-    const drainId = `drain_${randomBytes(8).toString('hex')}`;
+    if (this.state.kind !== 'open') {
+      if (requestedId !== undefined && this.state.drainId === requestedId) {
+        return { ok: true, status: this.status() };
+      }
+      return { ok: false, reason: 'busy', status: this.status() };
+    }
+    const drainId = requestedId ?? `drain_${randomBytes(16).toString('hex')}`;
     // Close first; every later observation sees every admitted launch.
     this.state = { kind: 'draining', drainId, deadline: this.now() + timeoutMs, holdMs };
     this.evaluate();
@@ -126,6 +145,10 @@ export class RunAdmission {
     const state = this.state;
     if (state.kind !== 'open' && (drainId === undefined || state.drainId === drainId)) {
       this.finish(state.drainId, 'released');
+    } else if (drainId !== undefined) {
+      // Releasing an id that is not active (its acquisition may still be in
+      // flight): retire it so that acquisition cannot land afterwards.
+      this.retire(drainId);
     }
     return this.status();
   }
@@ -138,7 +161,17 @@ export class RunAdmission {
     }
   }
 
+  private retire(drainId: string): void {
+    this.retired.delete(drainId);
+    this.retired.add(drainId);
+    while (this.retired.size > RETIRED_DRAIN_IDS_MAX) {
+      const oldest = this.retired.values().next().value as string;
+      this.retired.delete(oldest);
+    }
+  }
+
   private finish(drainId: string, result: AgentRunDrainOutcome['result']): void {
+    this.retire(drainId);
     this.lastOutcome = { drainId, result, remaining: this.remaining(), at: new Date(this.now()).toISOString() };
     this.state = { kind: 'open' };
     this.dispose();

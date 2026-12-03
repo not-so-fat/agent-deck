@@ -18,7 +18,7 @@ import { DatabaseManager } from '../../backend/src/models/database';
 import { registerAgentRunRoutes } from '../../backend/src/routes/agent-runs';
 import { registerHttpPolicyHook } from '../../backend/src/trusted-session/policy-hook';
 import { TrustedSessionStore } from '../../backend/src/trusted-session/store';
-import { drainBackendUrl, parseDrainRunsArgs, runDrainRuns, type DrainRunsDeps } from './drain-runs';
+import { drainBackendUrl, newDrainId, parseDrainRunsArgs, runDrainRuns, type DrainRunsDeps } from './drain-runs';
 
 const SECRET = 'cli-drain-admin-secret-0123456789abcdef01234567';
 const tmpDirs: string[] = [];
@@ -243,16 +243,12 @@ describe('agent-deck drain-runs (NOT-750)', () => {
     try {
       expect(drainBackendUrl()).toBe(`http://127.0.0.1:${48123}`);
       const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
-      const held = {
-        state: 'held',
-        drainId: 'drain-1',
-        remaining: [],
-        deadline: null,
-        holdExpiresAt: null,
-        lastOutcome: null,
-      };
+      let drainId: string | null = null;
       const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
         calls.push({ url: String(url), init });
+        const sent = init?.body ? (JSON.parse(String(init.body)) as { drainId?: string }) : {};
+        drainId = sent.drainId ?? drainId;
+        const held = { state: 'held', drainId, remaining: [], deadline: null, holdExpiresAt: null, lastOutcome: null };
         return new Response(JSON.stringify({ data: held }), { status: 200, headers: { 'content-type': 'application/json' } });
       }) as typeof fetch;
       const { backendUrl: _ignored, ...base } = cliDeps('unused').deps;
@@ -296,5 +292,92 @@ describe('agent-deck drain-runs (NOT-750)', () => {
     const release = cliDeps(`http://127.0.0.1:${redirectorPort}`);
     expect(await runDrainRuns(['--release'], release.deps)).toBe(1);
     expect(seenAuth).toEqual([]);
+  });
+
+  describe('lost acquisition responses', () => {
+    /**
+     * Forward every request to the real daemon, but for the acquisition POST
+     * throw away the daemon's reply after it has been applied (`reset`) or
+     * replace it with an unparseable body (`garbage`).
+     */
+    function losingFetch(mode: 'reset' | 'garbage' | 'status500') {
+      const sentIds: string[] = [];
+      const wrapped = (async (url: string | URL | Request, init?: RequestInit) => {
+        const response = await fetch(url, init);
+        const acquisition = init?.method === 'POST' && new URL(String(url)).pathname === '/api/agent-run-drain';
+        if (!acquisition) {
+          return response;
+        }
+        sentIds.push((JSON.parse(String(init?.body)) as { drainId: string }).drainId);
+        await response.arrayBuffer();
+        if (mode === 'reset') {
+          throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }) });
+        }
+        if (mode === 'garbage') {
+          return new Response('<html>proxy error</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+        }
+        return new Response(JSON.stringify({ error: 'upstream' }), { status: 500 });
+      }) as typeof fetch;
+      return { wrapped, sentIds };
+    }
+
+    for (const mode of ['reset', 'garbage', 'status500'] as const) {
+      it(`reopens admission when the daemon applied the acquisition but the response was lost (${mode})`, async () => {
+        const d = await daemon();
+        const run = await d.launchRun();
+        const lossy = losingFetch(mode);
+        const cli = cliDeps(d.backendUrl, { fetch: lossy.wrapped });
+        expect(await runDrainRuns(['--timeout', '600'], cli.deps)).toBe(1);
+        expect(cli.err.join('\n')).toContain('released');
+        expect(lossy.sentIds).toHaveLength(1);
+        const after = (await d.status()) as Awaited<ReturnType<typeof d.status>> & {
+          lastOutcome: { drainId: string; result: string } | null;
+        };
+        // The daemon did close admission for this id, and the CLI released exactly it.
+        expect(after.state).toBe('open');
+        expect(after.lastOutcome).toMatchObject({ drainId: lossy.sentIds[0], result: 'released' });
+        // The live run was never canceled.
+        expect(d.service.record(run.runId)?.state).toBe('running');
+        run.finish();
+        await run.completion;
+      });
+    }
+
+    it("never releases another operator's drain after losing its own acquisition response", async () => {
+      const d = await daemon();
+      const run = await d.launchRun();
+      const first = cliDeps(d.backendUrl);
+      const holding = runDrainRuns(['--timeout', '30'], first.deps);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const before = (await d.status()) as { state: string; drainId: string };
+      expect(before.state).toBe('draining');
+
+      const lossy = losingFetch('reset');
+      const second = cliDeps(d.backendUrl, { fetch: lossy.wrapped });
+      expect(await runDrainRuns(['--timeout', '30'], second.deps)).toBe(1);
+      expect(lossy.sentIds[0]).not.toBe(before.drainId);
+      // The first operator's drain is untouched.
+      expect(await d.status()).toMatchObject({ state: 'draining', drainId: before.drainId });
+
+      run.finish();
+      expect(await holding).toBe(0);
+      expect(await d.status()).toMatchObject({ state: 'held', drainId: before.drainId });
+    });
+
+    it('refuses an acquisition that arrives after its own release (delayed request)', async () => {
+      const d = await daemon();
+      const drainId = newDrainId();
+      const post = (path: string, body: unknown) =>
+        fetch(`${d.backendUrl}${path}`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${SECRET}`, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+      // The CLI gave up and released before its acquisition reached the daemon.
+      expect((await post('/api/agent-run-drain/release', { drainId })).status).toBe(200);
+      const late = await post('/api/agent-run-drain', { timeoutSec: 600, drainId });
+      expect(late.status).toBe(409);
+      expect((await d.status()).state).toBe('open');
+    });
   });
 });

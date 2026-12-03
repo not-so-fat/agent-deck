@@ -379,6 +379,16 @@ export const AgentRunDrainRequestSchema = z
     timeoutSec: z.number().int().min(0).max(AGENT_RUN_DRAIN_MAX_TIMEOUT_SEC),
     /** How long a successful drain keeps admission closed if the daemon never stops. */
     holdSec: z.number().int().min(1).max(AGENT_RUN_DRAIN_MAX_HOLD_SEC).optional(),
+    /**
+     * Client-chosen acquisition token. The operator CLI picks it before the
+     * request so it can release its own drain even when the acquisition
+     * response is lost; a retry with the same id is idempotent, and a
+     * released id can never acquire again.
+     */
+    drainId: z
+      .string()
+      .regex(/^drain_[0-9a-f]{32}$/)
+      .optional(),
   })
   .strict();
 

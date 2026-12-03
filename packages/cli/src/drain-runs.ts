@@ -14,6 +14,8 @@
  * daemon reopens admission. `--release` reopens admission after a failed
  * install. Explicit `agent-deck stop` never waits for a drain.
  */
+import { randomBytes } from 'node:crypto';
+
 import {
   AgentRunDrainStatusSchema,
   type AgentRunDrainStatus,
@@ -252,11 +254,50 @@ export async function runDrainRuns(args: string[], deps: DrainRunsDeps = {}): Pr
   }
 }
 
+/** A fresh client-side acquisition token (matches the daemon's `drain_<32 hex>` format). */
+export function newDrainId(): string {
+  return `drain_${randomBytes(16).toString('hex')}`;
+}
+
+const RELEASE_ATTEMPTS = 3;
+
 async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: number): Promise<number> {
-  const acquired = await request(d, secret, 'POST', '/api/agent-run-drain', {
-    timeoutSec,
-    ...(holdSec !== undefined ? { holdSec } : {}),
-  });
+  // The acquisition token is chosen before the request, so every failure
+  // after this point — including a lost or unparseable acquisition response
+  // — can release exactly this drain and never another operator's. The
+  // daemon retires a released id, so a delayed acquisition that lands after
+  // the release is refused instead of closing admission.
+  const drainId = newDrainId();
+  const releaseOurs = async (): Promise<void> => {
+    for (let attempt = 0; attempt < RELEASE_ATTEMPTS; attempt += 1) {
+      try {
+        await request(d, secret, 'POST', '/api/agent-run-drain/release', { drainId });
+        return;
+      } catch (error) {
+        if (error instanceof DaemonUnreachable) {
+          return;
+        }
+        // Transient failure: retry; the daemon reopens admission itself at the deadline.
+      }
+    }
+  };
+
+  let acquired: Reply;
+  try {
+    acquired = await request(d, secret, 'POST', '/api/agent-run-drain', {
+      timeoutSec,
+      drainId,
+      ...(holdSec !== undefined ? { holdSec } : {}),
+    });
+  } catch (error) {
+    if (error instanceof DrainRequestFailed) {
+      // The daemon may have accepted the acquisition before the response was lost.
+      await releaseOurs();
+      d.error(`[agent-deck] The drain channel request failed (${error.message}); released.`);
+      return 1;
+    }
+    throw error;
+  }
   const first = statusOf(acquired);
   if (acquired.status === 409) {
     d.error(
@@ -265,24 +306,16 @@ async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: 
     );
     return 1;
   }
-  if (acquired.status !== 200 || !first || !first.drainId) {
-    d.error(`[agent-deck] Could not start the drain: ${describeFailure(acquired)}`);
+  if (acquired.status !== 200 || !first || first.drainId !== drainId) {
+    await releaseOurs();
+    d.error(`[agent-deck] Could not start the drain: ${describeFailure(acquired)}; released.`);
     return 1;
   }
-  const drainId = first.drainId;
 
   let interrupted = false;
   const unregister = d.onInterrupt(() => {
     interrupted = true;
   });
-  const releaseOurs = async (): Promise<void> => {
-    try {
-      await request(d, secret, 'POST', '/api/agent-run-drain/release', { drainId });
-    } catch {
-      // The daemon reopens admission itself at the deadline.
-    }
-  };
-
   try {
     const giveUpAt = d.now() + timeoutSec * 1000 + CLIENT_GRACE_MS;
     let status: AgentRunDrainStatus = first;

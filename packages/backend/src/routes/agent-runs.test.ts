@@ -2253,11 +2253,43 @@ describe('operator run drain before a planned restart (NOT-750)', () => {
 
   it('rejects a malformed drain request without closing admission', async () => {
     const app = await buildApp();
-    for (const payload of [{}, { timeoutSec: -1 }, { timeoutSec: 'soon' }, { timeoutSec: 5, extra: true }]) {
+    for (const payload of [
+      {},
+      { timeoutSec: -1 },
+      { timeoutSec: 'soon' },
+      { timeoutSec: 5, extra: true },
+      { timeoutSec: 5, drainId: 'drain_short' },
+      { timeoutSec: 5, drainId: `drain_${'A'.repeat(32)}` },
+    ]) {
       const response = await drain(app, payload);
       expect(response.statusCode).toBe(400);
     }
     expect((await drainStatus(app)).state).toBe('open');
+  });
+
+  it('honours a client acquisition token: idempotent retry, and a released token can never acquire', async () => {
+    const app = await buildApp({ admission: { pollMs: 10 } });
+    const drainId = `drain_${'a'.repeat(32)}`;
+    const first = await drain(app, { timeoutSec: 30, drainId });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().data).toMatchObject({ state: 'held', drainId });
+    // A retried acquisition (lost response) with the same token is the same drain.
+    const retry = await drain(app, { timeoutSec: 30, drainId });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json().data).toMatchObject({ state: 'held', drainId });
+    // Another operator's token is refused and cannot release it.
+    const other = `drain_${'b'.repeat(32)}`;
+    expect((await drain(app, { timeoutSec: 30, drainId: other })).statusCode).toBe(409);
+    expect((await release(app, other)).json().data).toMatchObject({ state: 'held', drainId });
+
+    expect((await release(app, drainId)).json().data.state).toBe('open');
+    // A replayed or delayed acquisition with a released token does not close admission again.
+    const replay = await drain(app, { timeoutSec: 30, drainId });
+    expect(replay.statusCode).toBe(409);
+    expect((await drainStatus(app)).state).toBe('open');
+    // `other` was retired by its own release while not active, so it cannot land late either.
+    expect((await drain(app, { timeoutSec: 30, drainId: other })).statusCode).toBe(409);
+    expect((await post(app, app.runGrant.token, startBody(app))).statusCode).toBe(202);
   });
 
   it('rejects wakeTarget on the grant API (trusted-session start_run only)', async () => {
