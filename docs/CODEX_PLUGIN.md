@@ -134,6 +134,10 @@ Two constraints shape this:
 1. **The daemon must already be running** — the HTTP entry cannot start it on demand — hence the `agent-deck-setup` skill as the recovery path. A refused connection at the entry means the entry is present but the daemon is down (`agent-deck start --daemon`).
 2. **Dev-on-3001 stays in Cursor-local `.cursor/mcp.json`** — never commit a dev-port override where release config could pick it up.
 
+### 3.3.1 Plugin inspection during `agent-deck upgrade` / `doctor`
+
+Agent Deck reads and reconciles the plugin with local Codex plugin commands only. Every `codex plugin …` subprocess it runs is prefixed with `--disable remote_plugin`, which Codex applies to that invocation only (equivalent to `-c features.remote_plugin=false`); the user's `config.toml` is never changed. Without it, `codex plugin list --available --json` can stall on remote plugin discovery until the per-command timeout (`AGENT_DECK_CODEX_TIMEOUT_MS`, default 60s) even though the Agent Deck plugin comes from a local or Git marketplace (NOT-749). A Codex CLI that rejects the override (no global `--disable`, or no `remote_plugin` feature) falls back once to the plain command for the rest of that pass; a timeout is never retried. Failures name the exact subcommand that ran, e.g. `` `codex --disable remote_plugin plugin remove agent-deck@agent-deck` exited 1: … ``.
+
 ### 3.4 `.codexignore`
 
 Trim the installed bundle to plugin files only:
