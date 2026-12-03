@@ -165,6 +165,26 @@ function createCodexInvoker(runner: CodexRunner): CodexInvoker {
   };
 }
 
+function createMutationInvoker(invoke: CodexInvoker): CodexInvoker {
+  let overrideSupported = true;
+  return async (args) => {
+    if (overrideSupported) {
+      const result = await invoke(['--disable', 'remote_plugin', ...args]);
+      const rejectedOverride =
+        result.code !== 0 && result.code !== 127 &&
+        /unknown feature[^\n]*remote_plugin|(?:unexpected|unrecognized|unknown) (?:argument|option|flag)[^\n]*--disable|Found argument '--disable'/i
+          .test(`${result.stderr}\n${result.stdout}`);
+      if (!rejectedOverride) {
+        return result;
+      }
+      // Older CLIs may reject the override before running the subcommand.
+      // The selector still names a configured local or Git marketplace.
+      overrideSupported = false;
+    }
+    return invoke(args);
+  };
+}
+
 /** Failure detail naming the exact subcommand that failed. */
 export function describeCodexFailure(result: CodexInvocation): string {
   const detail = result.stderr.trim() || result.stdout.trim();
@@ -887,11 +907,12 @@ export async function reconcileCodexPluginAfterUpgrade(
     return 1;
   }
 
+  const mutate = createMutationInvoker(invoke);
   const targetSelector = state.selector;
   const marketplaceName = state.marketplaceName;
 
   if (state.sourceKind === 'git' && marketplaceName) {
-    const refreshed = await invoke(['plugin', 'marketplace', 'upgrade', marketplaceName]);
+    const refreshed = await mutate(['plugin', 'marketplace', 'upgrade', marketplaceName]);
     if (refreshed.code !== 0) {
       console.log(
         `${prefix}; Codex plugin unchanged (marketplace refresh failed: ${describeCodexFailure(refreshed)}).`,
@@ -901,7 +922,7 @@ export async function reconcileCodexPluginAfterUpgrade(
     }
   }
 
-  const removed = await invoke(['plugin', 'remove', targetSelector]);
+  const removed = await mutate(['plugin', 'remove', targetSelector]);
   if (removed.code !== 0) {
     console.log(
       `${prefix}; Codex plugin unchanged (remove failed: ${describeCodexFailure(removed)}).`,
@@ -910,7 +931,7 @@ export async function reconcileCodexPluginAfterUpgrade(
     return 1;
   }
 
-  const added = await invoke(['plugin', 'add', targetSelector]);
+  const added = await mutate(['plugin', 'add', targetSelector]);
   if (added.code !== 0) {
     // `remove` already succeeded, so the plugin is uninstalled — not
     // "unchanged". Say so and print only the recovery commands.
