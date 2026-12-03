@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 
 import { installAgentHarness } from './agent-harness';
+import { setupCodexMarketplace, type CodexRunner } from './codex-plugin';
+import { getAgentDeckVersion } from './version';
 import {
   buildAgentDeckEntry,
   buildGlobalFallbackHttpEntry,
@@ -297,7 +299,7 @@ async function finishSetup(
   return shouldStart ? 2 : 0;
 }
 
-export async function runSetup(args: string[]): Promise<number> {
+export async function runSetup(args: string[], codexRunner?: CodexRunner): Promise<number> {
   const parsed = parseSetupArgs(args);
   if ('error' in parsed) {
     if (parsed.error === 'help') {
@@ -331,6 +333,7 @@ export async function runSetup(args: string[]): Promise<number> {
       const section = formatCodexGlobalFallbackSection(endpoint);
       writeTextFile(codexConfigPath, mergeCodexTomlConfig(readTextFile(codexConfigPath), section));
       console.log(`Wrote global agent-deck fallback (headerless HTTP, no executable lookup) → ${codexConfigPath}`);
+      await setupCodexMarketplace(getAgentDeckVersion(), codexRunner);
       console.log('Unassigned folders land in the explain-only session; `agent-deck use <deck>` writes the per-folder entry.');
     } else {
       console.log('Codex per-folder MCP entries come from `agent-deck use <deck>`; setup merges AGENTS.md guidance only.');

@@ -21,6 +21,7 @@ export type CodexRunner = (args: string[]) => Promise<CodexRunResult>;
 
 export const AGENT_DECK_PLUGIN_NAME = 'agent-deck';
 export const DEFAULT_PLUGIN_SELECTOR = 'agent-deck@agent-deck';
+const OFFICIAL_MARKETPLACE_URL = 'https://github.com/not-so-fat/agent-deck.git';
 
 function codexBin(): string {
   return process.env.CODEX_BIN?.trim() || 'codex';
@@ -257,6 +258,7 @@ export interface CodexMarketplace {
   name: string;
   root?: string;
   source: 'local' | 'git' | 'unknown';
+  gitUrl?: string;
 }
 
 function marketplacePart(selector: string): string | undefined {
@@ -395,7 +397,9 @@ function parseMarketplace(entry: unknown): CodexMarketplace | null {
   // fallback for older shapes without it.
   const nested = nestedSourceKind(record);
   if (nested) {
-    return { name, root, source: nested };
+    const details = asRecord(record.marketplaceSource ?? record.marketplace_source);
+    const gitUrl = nested === 'git' && details ? asString(details.source) : undefined;
+    return { name, root, source: nested, gitUrl };
   }
   const kindRaw = firstString(record, ['source', 'kind', 'type']) ?? '';
   const urlLike = root !== undefined && GIT_URL_PATTERN.test(root);
@@ -772,6 +776,85 @@ function codexHomeDir(): string {
   return path.join(os.homedir(), '.codex');
 }
 
+function officialMarketplacePin(marketplace: CodexMarketplace | undefined): string | undefined {
+  const repo = marketplace?.gitUrl?.toLowerCase().replace(/\.git$/, '');
+  if (marketplace?.name !== AGENT_DECK_PLUGIN_NAME || marketplace.source !== 'git' ||
+      !repo || !/^https:\/\/github\.com\/not-so-fat\/agent[-_]deck$/.test(repo)) {
+    return undefined;
+  }
+
+  // Codex 0.169 lists the repository but omits its ref. Read only the release
+  // tag written by Codex in its own marketplace table. Leave custom refs alone.
+  try {
+    const config = fs.readFileSync(path.join(codexHomeDir(), 'config.toml'), 'utf8');
+    const tableStart = /^ *\[marketplaces\.(?:agent-deck|"agent-deck"|'agent-deck')\] *(?:#[^\n]*)?\r?$/m;
+    const table = config.split(tableStart)[1]?.split(/^ *\[/m)[0];
+    return table?.match(/^ *ref *= *["'](v\d+\.\d+\.\d+)["'] *(?:#.*)?\r?$/m)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+function addOfficialMarketplace(mutate: CodexInvoker, ref: string): Promise<CodexInvocation> {
+  return mutate(['plugin', 'marketplace', 'add', OFFICIAL_MARKETPLACE_URL, '--ref', ref]);
+}
+
+export async function setupCodexMarketplace(
+  version: string,
+  runner: CodexRunner = runCodexCommand,
+): Promise<void> {
+  const invoke = createCodexInvoker(runner);
+  const mutate = createMutationInvoker(invoke);
+  const listing = await mutate([...MARKETPLACE_LIST_ARGS]);
+  if (listing.code === 127) return;
+  if (listing.code !== 0) {
+    console.warn(`Codex marketplace setup skipped (${describeCodexFailure(listing)}).`);
+    return;
+  }
+
+  let entries: unknown[];
+  try {
+    entries = asArray(JSON.parse(listing.stdout));
+  } catch {
+    console.warn('Codex marketplace setup skipped (could not read marketplace list).');
+    return;
+  }
+  const marketplace = entries.map(parseMarketplace).find((entry) => entry?.name === AGENT_DECK_PLUGIN_NAME);
+  const ref = `v${version}`;
+  if (!marketplace) {
+    const added = await addOfficialMarketplace(mutate, ref);
+    if (added.code === 0) {
+      console.log(`Registered the Agent Deck Codex marketplace at ${ref}.`);
+    } else {
+      console.warn(`Codex marketplace setup skipped (${describeCodexFailure(added)}).`);
+    }
+    return;
+  }
+
+  // A host installer can invoke setup from the new CLI immediately after the
+  // previous CLI activated it. Give that path the same pin migration as upgrade.
+  const pin = officialMarketplacePin(marketplace);
+  if (pin && pin !== ref) {
+    await reconcileCodexPluginAfterUpgrade(version, runner, { alreadyCurrent: true });
+  }
+}
+
+async function moveMarketplacePin(
+  mutate: CodexInvoker,
+  previousRef: string,
+  nextRef: string,
+): Promise<string | undefined> {
+  const removed = await mutate(['plugin', 'marketplace', 'remove', AGENT_DECK_PLUGIN_NAME]);
+  if (removed.code !== 0) return describeCodexFailure(removed);
+
+  const added = await addOfficialMarketplace(mutate, nextRef);
+  if (added.code === 0) return undefined;
+
+  const restored = await addOfficialMarketplace(mutate, previousRef);
+  const detail = describeCodexFailure(added);
+  return restored.code === 0 ? detail : `${detail}; restoring ${previousRef} failed: ${describeCodexFailure(restored)}`;
+}
+
 /**
  * Versioned Codex plugin cache dir for an installed version, e.g.
  * `<CODEX_HOME>/plugins/cache/agent-deck/agent-deck/1.11.7/`, when it
@@ -911,7 +994,16 @@ export async function reconcileCodexPluginAfterUpgrade(
   const targetSelector = state.selector;
   const marketplaceName = state.marketplaceName;
 
-  if (state.sourceKind === 'git' && marketplaceName) {
+  const previousRef = officialMarketplacePin(state.marketplaces.find((entry) => entry.name === marketplaceName));
+  const nextRef = `v${expectedVersion}`;
+  if (previousRef && previousRef !== nextRef) {
+    const error = await moveMarketplacePin(mutate, previousRef, nextRef);
+    if (error) {
+      console.log(`${prefix}; Codex plugin unchanged (marketplace pin update failed: ${error}).`);
+      printManualSyncBlock(targetSelector, marketplaceName);
+      return 1;
+    }
+  } else if (state.sourceKind === 'git' && marketplaceName) {
     const refreshed = await mutate(['plugin', 'marketplace', 'upgrade', marketplaceName]);
     if (refreshed.code !== 0) {
       console.log(

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   inspectCodexPlugin,
   reconcileCodexPluginAfterUpgrade,
+  setupCodexMarketplace,
   type CodexRunResult,
 } from './codex-plugin';
 import { getAgentDeckVersion } from './version';
@@ -468,6 +469,54 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
       // only advances on `plugin marketplace upgrade`.
       expect(fake.checkoutVersion).toBe(CLI_VERSION);
       expect(fake.installedVersion).toBe(CLI_VERSION);
+    },
+  );
+
+  it.each(['upgrade', 'setup', 'failed tag'] as const)(
+    'handles an official marketplace pinned to the previous tag during %s',
+    async (operation) => {
+      const fake = fakeCodex(STALE_VERSION);
+      const run = runnerFor(fake);
+      const config = path.join(process.env.CODEX_HOME!, 'config.toml');
+      fs.writeFileSync(config, `[marketplaces.agent-deck]\nsource_type = "git"\nsource = "${GIT_URL}"\nref = "v${STALE_VERSION}"\n`);
+      const runner = async (rawArgs: string[]) => {
+        const args = rawArgs.slice(2);
+        if (rawArgs[0] === '--disable' && args[0] === 'plugin' && args[1] === 'marketplace') {
+          if (args[2] === 'remove' || args[2] === 'add') {
+            fake.raw.push(rawArgs);
+            if (args[2] === 'remove') {
+              fake.marketplaces = [];
+            } else {
+              const ref = args[5];
+              if (operation === 'failed tag' && ref === `v${CLI_VERSION}`) {
+                return { code: 1, stdout: '', stderr: 'tag not found' };
+              }
+              fake.marketplaces = ['agent-deck'];
+              fake.checkoutVersion = ref!.slice(1);
+            }
+            return ok('');
+          }
+        }
+        return run(rawArgs);
+      };
+
+      const code = operation === 'setup'
+        ? await setupCodexMarketplace(CLI_VERSION, runner)
+        : await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runner);
+
+      const failed = operation === 'failed tag';
+      expect(fake.checkoutVersion).toBe(failed ? STALE_VERSION : CLI_VERSION);
+      expect(fake.installedVersion).toBe(failed ? STALE_VERSION : CLI_VERSION);
+      expect(mutations(fake)).toEqual([
+        'plugin marketplace remove agent-deck',
+        `plugin marketplace add ${GIT_URL} --ref v${CLI_VERSION}`,
+        ...(failed
+          ? [`plugin marketplace add ${GIT_URL} --ref v${STALE_VERSION}`]
+          : [`plugin remove ${SELECTOR}`, `plugin add ${SELECTOR}`]),
+      ]);
+      expect(fake.raw.filter((args) => args[0] === '--disable' && args[1] === 'remote_plugin' && !args.includes('list'))).toHaveLength(failed ? 3 : 4);
+      expect(fake.raw.filter(isUnscopedList)).toHaveLength(0);
+      expect(code).toBe(operation === 'setup' ? undefined : failed ? 1 : 0);
     },
   );
 
