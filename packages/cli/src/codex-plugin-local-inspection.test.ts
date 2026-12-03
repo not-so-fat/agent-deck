@@ -30,6 +30,12 @@ type OverrideSupport = 'supported' | 'no-disable-flag' | 'unknown-feature';
 type FakeCodex = {
   installedVersion: string | null;
   support: OverrideSupport;
+  /**
+   * Version in the pinned Git marketplace checkout. `plugin add` installs
+   * this version; only `plugin marketplace upgrade` advances it, so a
+   * reconcile that skips the refresh leaves a stale install stale.
+   */
+  checkoutVersion: string;
   /** Subcommand (without override) that never settles, simulating a hang. */
   hangOn?: (args: string[]) => boolean;
   /** Raw argv of every invocation, in order. */
@@ -80,10 +86,42 @@ afterEach(() => {
 });
 
 function fakeCodex(installedVersion: string | null, support: OverrideSupport = 'supported'): FakeCodex {
-  return { installedVersion, support, raw: [] };
+  return { installedVersion, support, checkoutVersion: installedVersion ?? CLI_VERSION, raw: [] };
 }
 
 const ok = (stdout: string): CodexRunResult => ({ code: 0, stdout, stderr: '' });
+
+/**
+ * Codex 0.169.0 JSON captured live (temporary CODEX_HOME, Git marketplace
+ * pinned to v2.8.1): `root` / `source.path` are the local checkout, and the
+ * authoritative kind is the nested `marketplaceSource.sourceType`.
+ */
+function liveInstalledEntry(version: string, checkoutRoot: string) {
+  return {
+    pluginId: SELECTOR,
+    name: 'agent-deck',
+    marketplaceName: 'agent-deck',
+    version,
+    installed: true,
+    enabled: true,
+    source: { source: 'local', path: checkoutRoot },
+    marketplaceSource: { sourceType: 'git', source: GIT_URL },
+    installPolicy: 'AVAILABLE',
+    authPolicy: 'ON_INSTALL',
+  };
+}
+
+function liveMarketplaceList(checkoutRoot: string) {
+  return {
+    marketplaces: [
+      {
+        name: 'agent-deck',
+        root: checkoutRoot,
+        marketplaceSource: { sourceType: 'git', source: GIT_URL },
+      },
+    ],
+  };
+}
 
 /**
  * In-memory Codex 0.169-shaped runner. Without the override, the
@@ -114,27 +152,16 @@ function runnerFor(fake: FakeCodex) {
     }
     if (args[0] === 'plugin' && args[1] === 'list') {
       const installed =
-        fake.installedVersion === null
-          ? []
-          : [
-              {
-                pluginId: SELECTOR,
-                name: 'agent-deck',
-                marketplaceName: 'agent-deck',
-                version: fake.installedVersion,
-                installed: true,
-                enabled: true,
-                install_root: installRoot,
-              },
-            ];
+        fake.installedVersion === null ? [] : [liveInstalledEntry(fake.installedVersion, installRoot)];
       return Promise.resolve(ok(JSON.stringify({ installed, available: [] })));
     }
     if (args[0] === 'plugin' && args[1] === 'marketplace' && args[2] === 'list') {
       return Promise.resolve(
-        ok(JSON.stringify({ marketplaces: [{ name: 'agent-deck', root: GIT_URL, source: 'git' }] })),
+        ok(JSON.stringify(liveMarketplaceList(installRoot))),
       );
     }
     if (args[0] === 'plugin' && args[1] === 'marketplace' && args[2] === 'upgrade') {
+      fake.checkoutVersion = CLI_VERSION;
       return Promise.resolve(ok(''));
     }
     if (args[0] === 'plugin' && args[1] === 'remove') {
@@ -142,7 +169,7 @@ function runnerFor(fake: FakeCodex) {
       return Promise.resolve(ok(''));
     }
     if (args[0] === 'plugin' && args[1] === 'add') {
-      fake.installedVersion = CLI_VERSION;
+      fake.installedVersion = fake.checkoutVersion;
       return Promise.resolve(ok(''));
     }
     return Promise.resolve({ code: 1, stdout: '', stderr: `unexpected invocation: ${rawArgs.join(' ')}` });
@@ -187,6 +214,37 @@ describe('inspectCodexPlugin local listing (NOT-749)', () => {
       expect(state.installedVersion).toBe(version);
       expect(state.sourceKind).toBe('git');
     }
+  });
+
+  it('classifies the live Codex 0.169.0 Git marketplace by nested sourceType, not its local checkout root', async () => {
+    const fake = fakeCodex('2.8.1');
+    const state = await inspectCodexPlugin('2.8.2', runnerFor(fake));
+    expect(state.classification).toBe('version-mismatch');
+    expect(state.installedVersion).toBe('2.8.1');
+    expect(state.sourceKind).toBe('git');
+    expect(state.marketplaceName).toBe('agent-deck');
+    // The checkout is the root; the Git URL is never mistaken for one.
+    expect(state.marketplaceRoot).toBe(installRoot);
+    expect(state.installedRoot).toBe(installRoot);
+  });
+
+  it('honours nested sourceType local and falls back to root heuristics only without it', async () => {
+    const listing = (marketplace: Record<string, unknown>) => async (args: string[]): Promise<CodexRunResult> => {
+      const sub = args[0] === '--disable' ? args.slice(2) : args;
+      if (sub[1] === 'list') {
+        return ok(JSON.stringify({ installed: [liveInstalledEntry(STALE_VERSION, installRoot)], available: [] }));
+      }
+      return ok(JSON.stringify({ marketplaces: [{ name: 'agent-deck', ...marketplace }] }));
+    };
+    const local = await inspectCodexPlugin(
+      CLI_VERSION,
+      listing({ root: installRoot, marketplaceSource: { sourceType: 'local', source: installRoot } }),
+    );
+    expect(local.sourceKind).toBe('local');
+    const legacyLocal = await inspectCodexPlugin(CLI_VERSION, listing({ root: installRoot }));
+    expect(legacyLocal.sourceKind).toBe('local');
+    const legacyGit = await inspectCodexPlugin(CLI_VERSION, listing({ root: GIT_URL }));
+    expect(legacyGit.sourceKind).toBe('git');
   });
 
   it('keeps the bounded timeout on the local listing and names the exact command', async () => {
@@ -319,6 +377,52 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
     }
     // Post-install re-read confirms the new version.
     expect(subcommands(fake).at(-2)).toBe('plugin list --available --json');
+    // The refresh is what made the reinstall current: the pinned checkout
+    // only advances on `plugin marketplace upgrade`.
+    expect(fake.checkoutVersion).toBe(CLI_VERSION);
+    expect(fake.installedVersion).toBe(CLI_VERSION);
+  });
+
+  it('names the exact listing command when the post-reinstall check times out after add succeeds', async () => {
+    process.env.AGENT_DECK_CODEX_TIMEOUT_MS = '200';
+    const fake = fakeCodex(STALE_VERSION);
+    let added = false;
+    fake.hangOn = (args) => {
+      if (args[1] === 'add') {
+        added = true;
+        return false;
+      }
+      return added && args[1] === 'list';
+    };
+
+    const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runnerFor(fake));
+
+    expect(code).toBe(1);
+    const text = output.join('\n');
+    expect(text).toContain(
+      'Codex plugin reinstalled but post-install check failed (codex --disable remote_plugin plugin list --available --json timed out after 200ms)',
+    );
+    expect(text).not.toContain('still unreadable');
+    expect(mutations(fake)).toEqual([
+      'plugin marketplace upgrade agent-deck',
+      `plugin remove ${SELECTOR}`,
+      `plugin add ${SELECTOR}`,
+    ]);
+  });
+
+  it('surfaces a failed marketplace listing even when the install is already current', async () => {
+    const fake = fakeCodex(CLI_VERSION);
+    const inner = runnerFor(fake);
+    const runner = (args: string[]) =>
+      args.includes('marketplace')
+        ? Promise.resolve({ code: 1, stdout: '', stderr: 'boom' })
+        : inner(args);
+    const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runner);
+    expect(code).toBe(0);
+    expect(output.join('\n')).toContain(
+      'WARN: Codex marketplace list failed: `codex --disable remote_plugin plugin marketplace list --json` exited 1: boom',
+    );
+    expect(mutations(fake)).toEqual([]);
   });
 
   it('reconciles a stale install on an older Codex CLI using plain commands after one rejected override', async () => {

@@ -138,6 +138,8 @@ Two constraints shape this:
 
 Agent Deck reads and reconciles the plugin with local Codex plugin commands only. Every `codex plugin …` subprocess it runs is prefixed with `--disable remote_plugin`, which Codex applies to that invocation only (equivalent to `-c features.remote_plugin=false`); the user's `config.toml` is never changed. Without it, `codex plugin list --available --json` can stall on remote plugin discovery until the per-command timeout (`AGENT_DECK_CODEX_TIMEOUT_MS`, default 60s) even though the Agent Deck plugin comes from a local or Git marketplace (NOT-749). A Codex CLI that rejects the override (no global `--disable`, or no `remote_plugin` feature) falls back once to the plain command for the rest of that pass; a timeout is never retried. Failures name the exact subcommand that ran, e.g. `` `codex --disable remote_plugin plugin remove agent-deck@agent-deck` exited 1: … ``.
 
+The marketplace kind comes from the nested `marketplaceSource.sourceType` that Codex 0.169.0 reports; for a Git marketplace `root` is only the local checkout, so a stale Git install is still refreshed with `codex plugin marketplace upgrade <name>` before remove/add. If remove/add succeeds but the follow-up `plugin list` fails or times out, upgrade prints that exact command instead of a bare "unreadable", and a failed `plugin marketplace list` is reported even when the installed plugin is already current.
+
 ### 3.4 `.codexignore`
 
 Trim the installed bundle to plugin files only:

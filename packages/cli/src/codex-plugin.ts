@@ -297,10 +297,40 @@ function nestedSourcePath(record: JsonRecord): string | undefined {
     if (direct) {
       return direct;
     }
+    // A Git marketplace reports its remote URL here, never a local root.
     const candidate = asString(marketplaceSource.source);
-    if (candidate && /[/\\]/.test(candidate)) {
+    if (
+      candidate &&
+      nestedSourceKind(record) !== 'git' &&
+      !GIT_URL_PATTERN.test(candidate) &&
+      /[/\\]/.test(candidate)
+    ) {
       return candidate;
     }
+  }
+  return undefined;
+}
+
+const GIT_URL_PATTERN = /^(https?:|git@|ssh:|git:)/i;
+
+/**
+ * Authoritative source kind from the nested `marketplaceSource.sourceType`
+ * that Codex 0.169.0 reports, e.g.
+ * `{ root: '<CODEX_HOME>/.tmp/marketplaces/agent-deck', marketplaceSource: { sourceType: 'git', source: 'https://…' } }`.
+ * For a Git marketplace `root` is the local checkout, so it must never be
+ * used to infer `local` when this field is present.
+ */
+function nestedSourceKind(record: JsonRecord): 'local' | 'git' | undefined {
+  const marketplaceSource = asRecord(record.marketplaceSource ?? record.marketplace_source);
+  if (!marketplaceSource) {
+    return undefined;
+  }
+  const kind = firstString(marketplaceSource, ['sourceType', 'source_type', 'type', 'kind']) ?? '';
+  if (/git/i.test(kind)) {
+    return 'git';
+  }
+  if (/local|path|dir|file/i.test(kind)) {
+    return 'local';
   }
   return undefined;
 }
@@ -363,10 +393,16 @@ function parseMarketplace(entry: unknown): CodexMarketplace | null {
     return null;
   }
   const root = firstString(record, ['root', 'path', 'location', 'dir', 'url']);
+  // NOT-749: the nested sourceType wins; root-based heuristics are only a
+  // fallback for older shapes without it.
+  const nested = nestedSourceKind(record);
+  if (nested) {
+    return { name, root, source: nested };
+  }
   const kindRaw = firstString(record, ['source', 'kind', 'type']) ?? '';
-  const urlLike = root !== undefined && /^(https?:|git@|ssh:)/i.test(root);
+  const urlLike = root !== undefined && GIT_URL_PATTERN.test(root);
   const source: CodexMarketplace['source'] =
-    /git/i.test(kindRaw) || (/^(https?:|git@|ssh:)/i.test(kindRaw) && kindRaw.length > 0) || urlLike
+    /git/i.test(kindRaw) || GIT_URL_PATTERN.test(kindRaw) || urlLike
       ? 'git'
       : /local|path|dir|file/i.test(kindRaw) || (root !== undefined && !urlLike)
         ? 'local'
@@ -773,6 +809,16 @@ function printStickyCacheBlock(installedRoot: string | undefined, selector: stri
   console.log(`  codex plugin add ${selector}`);
 }
 
+/**
+ * A compatible or re-read state can still carry a failed marketplace
+ * listing; never drop it silently — name the exact failed subcommand.
+ */
+function printMarketplaceListWarning(state: CodexPluginState): void {
+  if (state.marketplaceListError) {
+    console.log(`WARN: Codex marketplace list failed: ${state.marketplaceListError}`);
+  }
+}
+
 function printManualSyncBlock(selector: string, marketplaceName?: string): void {
   console.log('To sync the plugin manually, run:');
   if (marketplaceName) {
@@ -826,6 +872,7 @@ export async function reconcileCodexPluginAfterUpgrade(
     console.log(
       formatCodexManifestLine(state.installedVersion ?? expectedVersion, state.transport),
     );
+    printMarketplaceListWarning(state);
     return 0;
   }
 
@@ -920,12 +967,26 @@ export async function reconcileCodexPluginAfterUpgrade(
     console.log(
       formatCodexManifestLine(reread.installedVersion ?? expectedVersion, reread.transport),
     );
+    printMarketplaceListWarning(reread);
     return 0;
+  }
+
+  if (!reread.classification) {
+    // remove/add succeeded but the verification listing failed: name the
+    // exact subcommand (e.g. a timed-out `plugin list`) instead of a bare
+    // "unreadable".
+    console.log(
+      `${prefix}; Codex plugin reinstalled but post-install check failed (${reread.error ?? 'unknown error'}).`,
+    );
+    console.log('Verify manually with: codex plugin list --available --json');
+    printManualSyncBlock(targetSelector, marketplaceName);
+    return 1;
   }
 
   console.log(
     `${prefix}; Codex plugin still ${reread.classification ?? 'unreadable'} (installed ${reread.installedVersion ?? '(unknown)'}, expected ${expectedVersion}).`,
   );
+  printMarketplaceListWarning(reread);
   const rereadInstalledRoot = reread.installedRoot ?? reread.root;
   if (rereadInstalledRoot) {
     console.log(`Installed root: ${rereadInstalledRoot}`);
