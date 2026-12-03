@@ -5,38 +5,46 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   inspectCodexPlugin,
-  isUnsupportedLocalOverride,
+  isUnsupportedMarketplaceScope,
   reconcileCodexPluginAfterUpgrade,
   type CodexRunResult,
 } from './codex-plugin';
 import { getAgentDeckVersion } from './version';
 
 /**
- * NOT-749: `codex plugin list --available --json` can stall on remote
- * plugin discovery for the full subprocess timeout. Agent Deck's
- * inspection/reconcile must run every plugin subcommand with
- * `--disable remote_plugin` on that subprocess only, so a slow or
- * unreachable remote service never blocks local marketplace work.
+ * NOT-749: Codex's unscoped `codex plugin list [--available] --json` contacts
+ * the remote plugin catalog and can stall for the full subprocess timeout —
+ * and `--disable remote_plugin` does NOT prevent that (verified against an
+ * authenticated Codex 0.169.0 home). Agent Deck's inspection/reconcile must
+ * use only marketplace-scoped local commands, so a slow or unavailable remote
+ * catalog never blocks local marketplace work.
  */
 
 const CLI_VERSION = getAgentDeckVersion();
 const STALE_VERSION = '2.7.0';
 const SELECTOR = 'agent-deck@agent-deck';
 const GIT_URL = 'https://github.com/not-so-fat/agent-deck.git';
-const OVERRIDE = ['--disable', 'remote_plugin'];
+const MARKETPLACE_LIST = ['plugin', 'marketplace', 'list', '--json'];
+const SCOPED_LIST = ['plugin', 'list', '--marketplace', 'agent-deck', '--json'];
 
-type OverrideSupport = 'supported' | 'no-disable-flag' | 'unknown-feature';
+/** How the remote plugin catalog behaves for an unscoped listing. */
+type RemoteMode = 'hanging' | 'unavailable';
+/** `scoped`: Codex 0.169-style CLI; `no-marketplace-flag`: older CLI. */
+type CliSupport = 'scoped' | 'no-marketplace-flag';
 
 type FakeCodex = {
   installedVersion: string | null;
-  support: OverrideSupport;
+  support: CliSupport;
+  remote: RemoteMode;
+  /** Configured marketplaces (names); the plugin lives in `agent-deck`. */
+  marketplaces: string[];
   /**
    * Version in the pinned Git marketplace checkout. `plugin add` installs
    * this version; only `plugin marketplace upgrade` advances it, so a
    * reconcile that skips the refresh leaves a stale install stale.
    */
   checkoutVersion: string;
-  /** Subcommand (without override) that never settles, simulating a hang. */
+  /** Subcommand that never settles, simulating a hang. */
   hangOn?: (args: string[]) => boolean;
   /** Raw argv of every invocation, in order. */
   raw: string[][];
@@ -85,8 +93,18 @@ afterEach(() => {
   fs.rmSync(codexHome, { recursive: true, force: true });
 });
 
-function fakeCodex(installedVersion: string | null, support: OverrideSupport = 'supported'): FakeCodex {
-  return { installedVersion, support, checkoutVersion: installedVersion ?? CLI_VERSION, raw: [] };
+function fakeCodex(
+  installedVersion: string | null,
+  options: Partial<Pick<FakeCodex, 'support' | 'remote' | 'marketplaces'>> = {},
+): FakeCodex {
+  return {
+    installedVersion,
+    support: options.support ?? 'scoped',
+    remote: options.remote ?? 'hanging',
+    marketplaces: options.marketplaces ?? ['agent-deck'],
+    checkoutVersion: installedVersion ?? CLI_VERSION,
+    raw: [],
+  };
 }
 
 const ok = (stdout: string): CodexRunResult => ({ code: 0, stdout, stderr: '' });
@@ -111,53 +129,64 @@ function liveInstalledEntry(version: string, checkoutRoot: string) {
   };
 }
 
-function liveMarketplaceList(checkoutRoot: string) {
-  return {
-    marketplaces: [
-      {
-        name: 'agent-deck',
-        root: checkoutRoot,
-        marketplaceSource: { sourceType: 'git', source: GIT_URL },
-      },
-    ],
-  };
+function liveMarketplaceEntry(name: string, checkoutRoot: string) {
+  return name === 'agent-deck'
+    ? { name, root: checkoutRoot, marketplaceSource: { sourceType: 'git', source: GIT_URL } }
+    : {
+        name,
+        root: path.join(checkoutRoot, '..', name),
+        marketplaceSource: { sourceType: 'local', source: path.join(checkoutRoot, '..', name) },
+      };
+}
+
+function isUnscopedList(args: string[]): boolean {
+  const sub = args[0] === '--disable' || args[0] === '--enable' ? args.slice(2) : args;
+  return sub[0] === 'plugin' && sub[1] === 'list' && !sub.includes('--marketplace');
 }
 
 /**
- * In-memory Codex 0.169-shaped runner. Without the override, the
- * remote-discovery listing never settles (the observed production stall).
+ * In-memory runner modelling observed Codex 0.169.0 behaviour. An unscoped
+ * `plugin list` reaches the remote catalog — it hangs or fails even when
+ * `--disable remote_plugin` is accepted — while marketplace list,
+ * `plugin list --marketplace <name>`, refresh, remove, and add are local.
  */
 function runnerFor(fake: FakeCodex) {
-  return (rawArgs: string[]): Promise<CodexRunResult> => {
-    fake.raw.push(rawArgs);
-    let args = rawArgs;
-    if (rawArgs[0] === '--disable') {
-      if (fake.support === 'no-disable-flag') {
-        return Promise.resolve({
-          code: 2,
-          stdout: '',
-          stderr: "error: unexpected argument '--disable' found\n\nUsage: codex [OPTIONS] [PROMPT]",
-        });
+  return (args: string[]): Promise<CodexRunResult> => {
+    fake.raw.push(args);
+    if (fake.support === 'scoped' && isUnscopedList(args)) {
+      if (fake.remote === 'hanging') {
+        return new Promise<never>(() => {});
       }
-      if (fake.support === 'unknown-feature') {
-        return Promise.resolve({ code: 1, stdout: '', stderr: `Error: Unknown feature flag: ${rawArgs[1]}` });
-      }
-      args = rawArgs.slice(2);
-    } else if (fake.support === 'supported' && args[1] === 'list') {
-      // Remote plugin discovery enabled on a CLI that has it: stalls.
-      return new Promise<never>(() => {});
+      return Promise.resolve({
+        code: 1,
+        stdout: '',
+        stderr:
+          'Error: failed to list remote marketplace plugins: https://chatgpt.com/backend-api/ps/plugins/list: error sending request',
+      });
     }
     if (fake.hangOn?.(args)) {
       return new Promise<never>(() => {});
     }
     if (args[0] === 'plugin' && args[1] === 'list') {
-      const installed =
-        fake.installedVersion === null ? [] : [liveInstalledEntry(fake.installedVersion, installRoot)];
+      const at = args.indexOf('--marketplace');
+      if (at >= 0 && fake.support === 'no-marketplace-flag') {
+        return Promise.resolve({
+          code: 2,
+          stdout: '',
+          stderr: "error: unexpected argument '--marketplace' found\n\nUsage: codex plugin list [OPTIONS]",
+        });
+      }
+      const scope = at >= 0 ? args[at + 1] : undefined;
+      const hasPlugin =
+        fake.installedVersion !== null &&
+        fake.marketplaces.includes('agent-deck') &&
+        (scope === undefined || scope === 'agent-deck');
+      const installed = hasPlugin ? [liveInstalledEntry(fake.installedVersion as string, installRoot)] : [];
       return Promise.resolve(ok(JSON.stringify({ installed, available: [] })));
     }
     if (args[0] === 'plugin' && args[1] === 'marketplace' && args[2] === 'list') {
       return Promise.resolve(
-        ok(JSON.stringify(liveMarketplaceList(installRoot))),
+        ok(JSON.stringify({ marketplaces: fake.marketplaces.map((name) => liveMarketplaceEntry(name, installRoot)) })),
       );
     }
     if (args[0] === 'plugin' && args[1] === 'marketplace' && args[2] === 'upgrade') {
@@ -172,12 +201,12 @@ function runnerFor(fake: FakeCodex) {
       fake.installedVersion = fake.checkoutVersion;
       return Promise.resolve(ok(''));
     }
-    return Promise.resolve({ code: 1, stdout: '', stderr: `unexpected invocation: ${rawArgs.join(' ')}` });
+    return Promise.resolve({ code: 1, stdout: '', stderr: `unexpected invocation: ${args.join(' ')}` });
   };
 }
 
 function subcommands(fake: FakeCodex): string[] {
-  return fake.raw.map((args) => (args[0] === '--disable' ? args.slice(2) : args).join(' '));
+  return fake.raw.map((args) => args.join(' '));
 }
 
 function mutations(fake: FakeCodex): string[] {
@@ -186,18 +215,25 @@ function mutations(fake: FakeCodex): string[] {
   );
 }
 
+function expectNoRemoteListing(fake: FakeCodex): void {
+  expect(fake.raw.filter(isUnscopedList)).toEqual([]);
+  // No feature override is needed (and none is applied to the user's config).
+  expect(fake.raw.some((args) => args.includes('--disable'))).toBe(false);
+}
+
 describe('inspectCodexPlugin local listing (NOT-749)', () => {
   beforeEach(() => {
-    // Production default is 60s; a stall on the remote path would blow this.
+    // Production default is 60s; any touch of the remote path would blow this.
     process.env.AGENT_DECK_CODEX_TIMEOUT_MS = '5000';
   });
 
   it.each([
-    ['missing', null, 'missing'],
-    ['current', CLI_VERSION, 'compatible'],
-    ['stale', STALE_VERSION, 'version-mismatch'],
-  ] as const)('classifies a %s install without touching remote discovery', async (_label, version, expected) => {
-    const fake = fakeCodex(version);
+    ['missing (no marketplace configured)', null, [] as string[], 'missing'],
+    ['missing (marketplace configured)', null, ['agent-deck'], 'missing'],
+    ['current', CLI_VERSION, ['agent-deck'], 'compatible'],
+    ['stale', STALE_VERSION, ['agent-deck'], 'version-mismatch'],
+  ] as const)('classifies a %s install while remote discovery hangs', async (_label, version, marketplaces, expected) => {
+    const fake = fakeCodex(version, { marketplaces: [...marketplaces] });
     const startedAt = Date.now();
 
     const state = await inspectCodexPlugin(CLI_VERSION, runnerFor(fake));
@@ -205,15 +241,54 @@ describe('inspectCodexPlugin local listing (NOT-749)', () => {
     expect(Date.now() - startedAt).toBeLessThan(1000);
     expect(state.error).toBeUndefined();
     expect(state.classification).toBe(expected);
-    expect(fake.raw.length).toBeGreaterThan(0);
-    for (const args of fake.raw) {
-      expect(args.slice(0, 2)).toEqual(OVERRIDE);
-    }
-    expect(fake.raw[0]).toEqual([...OVERRIDE, 'plugin', 'list', '--available', '--json']);
+    expectNoRemoteListing(fake);
+    expect(fake.raw[0]).toEqual(MARKETPLACE_LIST);
+    expect(fake.raw.slice(1)).toEqual(
+      marketplaces.map((name) => ['plugin', 'list', '--marketplace', name, '--json']),
+    );
     if (version !== null) {
       expect(state.installedVersion).toBe(version);
       expect(state.sourceKind).toBe('git');
     }
+  });
+
+  it('classifies while remote discovery is unavailable (fails instead of hanging)', async () => {
+    const fake = fakeCodex(STALE_VERSION, { remote: 'unavailable' });
+    const state = await inspectCodexPlugin(CLI_VERSION, runnerFor(fake));
+    expect(state.error).toBeUndefined();
+    expect(state.classification).toBe('version-mismatch');
+    expectNoRemoteListing(fake);
+  });
+
+  it('the fake really models the stall: an unscoped listing hangs even with --disable remote_plugin', async () => {
+    process.env.AGENT_DECK_CODEX_TIMEOUT_MS = '5000';
+    const fake = fakeCodex(CLI_VERSION);
+    const runner = runnerFor(fake);
+    const settled = await Promise.race([
+      runner(['--disable', 'remote_plugin', 'plugin', 'list', '--available', '--json']).then(() => 'settled'),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 50)),
+    ]);
+    expect(settled).toBe('pending');
+    const unavailable = await runnerFor(fakeCodex(CLI_VERSION, { remote: 'unavailable' }))([
+      '--disable',
+      'remote_plugin',
+      'plugin',
+      'list',
+      '--json',
+    ]);
+    expect(unavailable.stderr).toContain('failed to list remote marketplace plugins');
+  });
+
+  it('lists every configured marketplace and finds the plugin in the one that supplies it', async () => {
+    const fake = fakeCodex(STALE_VERSION, { marketplaces: ['openai-curated', 'agent-deck'] });
+    const state = await inspectCodexPlugin(CLI_VERSION, runnerFor(fake));
+    expect(state.classification).toBe('version-mismatch');
+    expect(state.marketplaceName).toBe('agent-deck');
+    expect(subcommands(fake)).toEqual([
+      'plugin marketplace list --json',
+      'plugin list --marketplace openai-curated --json',
+      'plugin list --marketplace agent-deck --json',
+    ]);
   });
 
   it('classifies the live Codex 0.169.0 Git marketplace by nested sourceType, not its local checkout root', async () => {
@@ -230,8 +305,7 @@ describe('inspectCodexPlugin local listing (NOT-749)', () => {
 
   it('honours nested sourceType local and falls back to root heuristics only without it', async () => {
     const listing = (marketplace: Record<string, unknown>) => async (args: string[]): Promise<CodexRunResult> => {
-      const sub = args[0] === '--disable' ? args.slice(2) : args;
-      if (sub[1] === 'list') {
+      if (args[1] === 'list') {
         return ok(JSON.stringify({ installed: [liveInstalledEntry(STALE_VERSION, installRoot)], available: [] }));
       }
       return ok(JSON.stringify({ marketplaces: [{ name: 'agent-deck', ...marketplace }] }));
@@ -247,10 +321,18 @@ describe('inspectCodexPlugin local listing (NOT-749)', () => {
     expect(legacyGit.sourceKind).toBe('git');
   });
 
-  it('keeps the bounded timeout on the local listing and names the exact command', async () => {
+  it.each([
+    ['marketplace list', (args: string[]) => args[2] === 'list', 'codex plugin marketplace list --json', [MARKETPLACE_LIST]],
+    [
+      'scoped plugin list',
+      (args: string[]) => args[1] === 'list',
+      'codex plugin list --marketplace agent-deck --json',
+      [MARKETPLACE_LIST, SCOPED_LIST],
+    ],
+  ] as const)('keeps the bounded timeout on the %s and names the exact command', async (_label, hangOn, command, raw) => {
     process.env.AGENT_DECK_CODEX_TIMEOUT_MS = '200';
     const fake = fakeCodex(CLI_VERSION);
-    fake.hangOn = (args) => args[1] === 'list';
+    fake.hangOn = hangOn;
     const startedAt = Date.now();
 
     const state = await inspectCodexPlugin(CLI_VERSION, runnerFor(fake));
@@ -258,17 +340,23 @@ describe('inspectCodexPlugin local listing (NOT-749)', () => {
     expect(Date.now() - startedAt).toBeLessThan(3000);
     expect(state.available).toBe(true);
     expect(state.classification).toBeUndefined();
-    expect(state.error).toContain(
-      'codex --disable remote_plugin plugin list --available --json timed out after 200ms',
-    );
-    // A timeout is never mistaken for an unsupported override: no plain retry.
-    expect(fake.raw).toEqual([[...OVERRIDE, 'plugin', 'list', '--available', '--json']]);
+    expect(state.error).toContain(`${command} timed out after 200ms`);
+    // A timeout is never retried (and never retried unscoped).
+    expect(fake.raw).toEqual(raw);
   });
 
-  it('reports a non-zero listing exit with the exact command', async () => {
+  it('reports a non-zero exit with the exact command', async () => {
     const runner = async (): Promise<CodexRunResult> => ({ code: 3, stdout: '', stderr: '' });
     const state = await inspectCodexPlugin(CLI_VERSION, runner);
-    expect(state.error).toBe('`codex --disable remote_plugin plugin list --available --json` exited 3');
+    expect(state.error).toBe('`codex plugin marketplace list --json` exited 3');
+
+    const fake = fakeCodex(CLI_VERSION);
+    const inner = runnerFor(fake);
+    const failingScoped = (args: string[]) =>
+      args.includes('--marketplace') ? Promise.resolve({ code: 1, stdout: '', stderr: 'boom' }) : inner(args);
+    const scoped = await inspectCodexPlugin(CLI_VERSION, failingScoped);
+    expect(scoped.classification).toBeUndefined();
+    expect(scoped.error).toBe('`codex plugin list --marketplace agent-deck --json` exited 1: boom');
   });
 
   it('treats exit 127 as codex CLI not found', async () => {
@@ -278,61 +366,61 @@ describe('inspectCodexPlugin local listing (NOT-749)', () => {
     expect(state.error).toBe('codex CLI not found');
   });
 
-  it('names the exact command when the listing is not JSON', async () => {
+  it('names the exact command when a listing is not JSON', async () => {
     const runner = async (): Promise<CodexRunResult> => ok('not json');
     const state = await inspectCodexPlugin(CLI_VERSION, runner);
-    expect(state.error).toBe(
-      'could not parse `codex --disable remote_plugin plugin list --available --json` output as JSON',
+    expect(state.error).toBe('could not parse `codex plugin marketplace list --json` output as JSON');
+
+    const fake = fakeCodex(CLI_VERSION);
+    const inner = runnerFor(fake);
+    const garbledScoped = (args: string[]) =>
+      args.includes('--marketplace') ? Promise.resolve(ok('not json')) : inner(args);
+    const scoped = await inspectCodexPlugin(CLI_VERSION, garbledScoped);
+    expect(scoped.error).toBe(
+      'could not parse `codex plugin list --marketplace agent-deck --json` output as JSON',
     );
   });
 
-  it('reports a failed marketplace listing with the exact command', async () => {
+  it('never treats a failed marketplace listing as "no marketplaces"', async () => {
     const fake = fakeCodex(STALE_VERSION);
     const inner = runnerFor(fake);
     const runner = (args: string[]) =>
-      args.includes('marketplace')
-        ? Promise.resolve({ code: 1, stdout: '', stderr: 'boom' })
-        : inner(args);
+      args[1] === 'marketplace' ? Promise.resolve({ code: 1, stdout: '', stderr: 'boom' }) : inner(args);
     const state = await inspectCodexPlugin(CLI_VERSION, runner);
-    expect(state.marketplaceListError).toBe(
-      '`codex --disable remote_plugin plugin marketplace list --json` exited 1: boom',
-    );
+    expect(state.classification).toBeUndefined();
+    expect(state.error).toBe('`codex plugin marketplace list --json` exited 1: boom');
+    expect(fake.raw).toEqual([]);
   });
 
-  it.each([
-    ['without the global --disable flag', 'no-disable-flag'],
-    ['without the remote_plugin feature', 'unknown-feature'],
-  ] as const)('falls back to the plain listing once on a Codex CLI %s', async (_label, support) => {
-    const fake = fakeCodex(STALE_VERSION, support);
+  it('falls back to one unscoped listing on an older Codex CLI without --marketplace', async () => {
+    const fake = fakeCodex(STALE_VERSION, { support: 'no-marketplace-flag', marketplaces: ['other', 'agent-deck'] });
 
     const state = await inspectCodexPlugin(CLI_VERSION, runnerFor(fake));
 
     expect(state.error).toBeUndefined();
     expect(state.classification).toBe('version-mismatch');
-    // One rejected override, then plain commands for the rest of the pass.
     expect(fake.raw).toEqual([
-      [...OVERRIDE, 'plugin', 'list', '--available', '--json'],
-      ['plugin', 'list', '--available', '--json'],
-      ['plugin', 'marketplace', 'list', '--json'],
+      MARKETPLACE_LIST,
+      ['plugin', 'list', '--marketplace', 'other', '--json'],
+      ['plugin', 'list', '--json'],
     ]);
   });
 });
 
-describe('isUnsupportedLocalOverride (NOT-749)', () => {
+describe('isUnsupportedMarketplaceScope (NOT-749)', () => {
   it.each([
-    ["error: unexpected argument '--disable' found", true],
-    ['Error: Unknown feature flag: remote_plugin', true],
-    ["error: Found argument '--disable' which wasn't expected", true],
-    ['Error: Unknown feature flag: something_else', false],
-    ['codex plugin list --available --json timed out after 60000ms', false],
-    ['network error', false],
+    ["error: unexpected argument '--marketplace' found", true],
+    ["error: Found argument '--marketplace' which wasn't expected", true],
+    ["error: unexpected argument '--json' found", false],
+    ['codex plugin list --marketplace agent-deck --json timed out after 60000ms', false],
+    ['Error: failed to list remote marketplace plugins', false],
   ])('%s → %s', (stderr, expected) => {
-    expect(isUnsupportedLocalOverride({ code: 2, stdout: '', stderr })).toBe(expected);
+    expect(isUnsupportedMarketplaceScope({ code: 2, stdout: '', stderr })).toBe(expected);
   });
 
   it('never treats success or a missing binary as unsupported', () => {
-    expect(isUnsupportedLocalOverride({ code: 0, stdout: '', stderr: 'Unknown feature flag: remote_plugin' })).toBe(false);
-    expect(isUnsupportedLocalOverride({ code: 127, stdout: '', stderr: "unexpected argument '--disable'" })).toBe(false);
+    expect(isUnsupportedMarketplaceScope({ code: 0, stdout: '', stderr: "unexpected argument '--marketplace'" })).toBe(false);
+    expect(isUnsupportedMarketplaceScope({ code: 127, stdout: '', stderr: "unexpected argument '--marketplace'" })).toBe(false);
   });
 });
 
@@ -341,13 +429,15 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
     process.env.AGENT_DECK_CODEX_TIMEOUT_MS = '5000';
   });
 
-  it('skips mutation when the plugin is missing', async () => {
-    const fake = fakeCodex(null);
+  it('skips mutation when the plugin is missing (no marketplace configured)', async () => {
+    const fake = fakeCodex(null, { marketplaces: [] });
+    const startedAt = Date.now();
     const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runnerFor(fake));
+    expect(Date.now() - startedAt).toBeLessThan(1000);
     expect(code).toBe(1);
     expect(output.join('\n')).toContain('Codex plugin unchanged (plugin not installed)');
     expect(mutations(fake)).toEqual([]);
-    expect(fake.raw.every((args) => args[0] === '--disable')).toBe(true);
+    expect(fake.raw).toEqual([MARKETPLACE_LIST]);
   });
 
   it('skips mutation when the plugin is current', async () => {
@@ -356,32 +446,37 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
     expect(code).toBe(0);
     expect(output.join('\n')).toContain(`Codex plugin manifest: OK (${CLI_VERSION}, none)`);
     expect(mutations(fake)).toEqual([]);
+    expectNoRemoteListing(fake);
   });
 
-  it('refreshes the Git marketplace and removes/adds a stale install, all with remote discovery disabled', async () => {
-    const fake = fakeCodex(STALE_VERSION);
-    const startedAt = Date.now();
+  it.each(['hanging', 'unavailable'] as const)(
+    'refreshes the Git marketplace and removes/adds a stale install while remote discovery is %s',
+    async (remote) => {
+      const fake = fakeCodex(STALE_VERSION, { remote });
+      const startedAt = Date.now();
 
-    const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runnerFor(fake));
+      const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runnerFor(fake));
 
-    expect(Date.now() - startedAt).toBeLessThan(1000);
-    expect(code).toBe(0);
-    expect(output.join('\n')).toContain(`Codex plugin manifest: OK (${CLI_VERSION}, none)`);
-    expect(mutations(fake)).toEqual([
-      'plugin marketplace upgrade agent-deck',
-      `plugin remove ${SELECTOR}`,
-      `plugin add ${SELECTOR}`,
-    ]);
-    for (const args of fake.raw) {
-      expect(args.slice(0, 2)).toEqual(OVERRIDE);
-    }
-    // Post-install re-read confirms the new version.
-    expect(subcommands(fake).at(-2)).toBe('plugin list --available --json');
-    // The refresh is what made the reinstall current: the pinned checkout
-    // only advances on `plugin marketplace upgrade`.
-    expect(fake.checkoutVersion).toBe(CLI_VERSION);
-    expect(fake.installedVersion).toBe(CLI_VERSION);
-  });
+      expect(Date.now() - startedAt).toBeLessThan(1000);
+      expect(code).toBe(0);
+      expect(output.join('\n')).toContain(`Codex plugin manifest: OK (${CLI_VERSION}, none)`);
+      expect(subcommands(fake)).toEqual([
+        'plugin marketplace list --json',
+        'plugin list --marketplace agent-deck --json',
+        'plugin marketplace upgrade agent-deck',
+        `plugin remove ${SELECTOR}`,
+        `plugin add ${SELECTOR}`,
+        // Post-install re-read confirms the new version, still scoped.
+        'plugin marketplace list --json',
+        'plugin list --marketplace agent-deck --json',
+      ]);
+      expectNoRemoteListing(fake);
+      // The refresh is what made the reinstall current: the pinned checkout
+      // only advances on `plugin marketplace upgrade`.
+      expect(fake.checkoutVersion).toBe(CLI_VERSION);
+      expect(fake.installedVersion).toBe(CLI_VERSION);
+    },
+  );
 
   it('names the exact listing command when the post-reinstall check times out after add succeeds', async () => {
     process.env.AGENT_DECK_CODEX_TIMEOUT_MS = '200';
@@ -400,8 +495,9 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
     expect(code).toBe(1);
     const text = output.join('\n');
     expect(text).toContain(
-      'Codex plugin reinstalled but post-install check failed (codex --disable remote_plugin plugin list --available --json timed out after 200ms)',
+      'Codex plugin reinstalled but post-install check failed (codex plugin list --marketplace agent-deck --json timed out after 200ms)',
     );
+    expect(text).toContain('Verify manually with: codex plugin list --marketplace agent-deck --json');
     expect(text).not.toContain('still unreadable');
     expect(mutations(fake)).toEqual([
       'plugin marketplace upgrade agent-deck',
@@ -410,26 +506,25 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
     ]);
   });
 
-  it('surfaces a failed marketplace listing even when the install is already current', async () => {
-    const fake = fakeCodex(CLI_VERSION);
+  it('leaves the plugin unchanged and names the command when the marketplace listing fails', async () => {
+    const fake = fakeCodex(STALE_VERSION);
     const inner = runnerFor(fake);
     const runner = (args: string[]) =>
-      args.includes('marketplace')
+      args[1] === 'marketplace' && args[2] === 'list'
         ? Promise.resolve({ code: 1, stdout: '', stderr: 'boom' })
         : inner(args);
     const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runner);
-    expect(code).toBe(0);
+    expect(code).toBe(1);
     expect(output.join('\n')).toContain(
-      'WARN: Codex marketplace list failed: `codex --disable remote_plugin plugin marketplace list --json` exited 1: boom',
+      'Codex plugin unchanged (`codex plugin marketplace list --json` exited 1: boom)',
     );
     expect(mutations(fake)).toEqual([]);
   });
 
-  it('reconciles a stale install on an older Codex CLI using plain commands after one rejected override', async () => {
-    const fake = fakeCodex(STALE_VERSION, 'no-disable-flag');
+  it('reconciles a stale install on an older Codex CLI without --marketplace', async () => {
+    const fake = fakeCodex(STALE_VERSION, { support: 'no-marketplace-flag' });
     const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runnerFor(fake));
     expect(code).toBe(0);
-    expect(fake.raw.filter((args) => args[0] === '--disable')).toHaveLength(1);
     expect(mutations(fake)).toEqual([
       'plugin marketplace upgrade agent-deck',
       `plugin remove ${SELECTOR}`,
@@ -441,19 +536,19 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
     [
       'marketplace refresh',
       (args: string[]) => args[2] === 'upgrade',
-      'Codex plugin unchanged (marketplace refresh failed: codex --disable remote_plugin plugin marketplace upgrade agent-deck timed out after 200ms)',
+      'Codex plugin unchanged (marketplace refresh failed: codex plugin marketplace upgrade agent-deck timed out after 200ms)',
       ['plugin marketplace upgrade agent-deck'],
     ],
     [
       'remove',
       (args: string[]) => args[1] === 'remove',
-      `Codex plugin unchanged (remove failed: codex --disable remote_plugin plugin remove ${SELECTOR} timed out after 200ms)`,
+      `Codex plugin unchanged (remove failed: codex plugin remove ${SELECTOR} timed out after 200ms)`,
       ['plugin marketplace upgrade agent-deck', `plugin remove ${SELECTOR}`],
     ],
     [
       'add',
       (args: string[]) => args[1] === 'add',
-      `Codex plugin removed but reinstall failed (add failed: codex --disable remote_plugin plugin add ${SELECTOR} timed out after 200ms)`,
+      `Codex plugin removed but reinstall failed (add failed: codex plugin add ${SELECTOR} timed out after 200ms)`,
       ['plugin marketplace upgrade agent-deck', `plugin remove ${SELECTOR}`, `plugin add ${SELECTOR}`],
     ],
   ])('stops and names the exact subcommand when %s times out', async (_label, hangOn, message, expectedMutations) => {
