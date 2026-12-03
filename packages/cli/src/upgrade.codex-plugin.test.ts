@@ -60,6 +60,7 @@ function writeStub(flags: StubFlags = {}): void {
     ? 'echo "stub codex: add failed" >&2\nexit 1'
     : `cp "${codexHome}/after/plugin-list.json" "${codexHome}/plugin-list.json"\ncp "${codexHome}/after/mcp.json" "${pluginRoot}/.mcp.json"\nexit 0`;
   const script = `#!/bin/bash
+if [ "$1" = "--disable" ] && [ "$2" = "remote_plugin" ]; then shift 2; fi
 echo "codex $*" >> "${codexHome}/calls.log"
 if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
   cat "${codexHome}/plugin-list.json"
@@ -343,7 +344,11 @@ describe('upgrade codex plugin reconciliation (NOT-188)', { timeout: 30_000 }, (
     expect(calls.some((line) => line.includes('plugin remove'))).toBe(false);
     expect(calls.some((line) => line.includes('plugin add'))).toBe(false);
     expect(text).toContain('CLI upgrade complete; Codex plugin unchanged');
-    expect(text).toContain('marketplace list failed');
+    // NOT-749: the marketplace list is the first (local) inspection step;
+    // its failure names the exact subcommand.
+    expect(text).toContain(
+      'Codex plugin unchanged (`codex plugin marketplace list --json` exited 1: stub codex: marketplace list unavailable)',
+    );
     expect(text).toContain(`codex plugin remove ${SELECTOR}`);
     expect(text).toContain(`codex plugin add ${SELECTOR}`);
     expect(hashLiveFixtures()).toBe(before);
@@ -351,8 +356,10 @@ describe('upgrade codex plugin reconciliation (NOT-188)', { timeout: 30_000 }, (
 
   it('does not reinstall when no marketplace source resolves', async () => {
     seedUpgradeHome();
-    // Default seed fixture: an empty marketplace list, so the installed
-    // plugin's source root cannot be resolved to exactly one marketplace.
+    // The configured marketplace lists the installed plugin but neither its
+    // name nor its root matches the plugin's selector/root, so the source
+    // cannot be resolved to exactly one marketplace.
+    writeMarketplaces([{ name: 'other', root: path.join(codexHome, 'elsewhere'), source: 'local' }]);
     const before = hashLiveFixtures();
 
     const code = await runUpgrade(['--to', CLI_VERSION], {
@@ -635,6 +642,7 @@ describe('sticky versioned cache reconciliation (NOT-360)', { timeout: 30_000 },
     fs.writeFileSync(
       stub,
       `#!/bin/bash
+if [ "$1" = "--disable" ] && [ "$2" = "remote_plugin" ]; then shift 2; fi
 echo "codex $*" >> "${codexHome}/calls.log"
 if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
   cat "${codexHome}/plugin-list.json"
@@ -1548,7 +1556,8 @@ describe('upgrade migration-first, codex timeout, add-failure recovery (NOT-576)
     expect(elapsed).toBeLessThan(10_000);
     const text = output.join('\n');
     expect(text).toContain('timed out after 200ms');
-    expect(text).toContain('codex plugin list --available --json');
+    // NOT-749: the failure names the exact (local) subcommand that hung.
+    expect(text).toContain('codex plugin marketplace list --json timed out after 200ms');
     const rewritten = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     expect(rewritten.mcpServers['agent-deck'].type).toBe('http');
     const rewrittenIdx = output.findIndex((line) => line.includes('rewrote legacy launcher entry'));
@@ -1579,7 +1588,8 @@ describe('upgrade migration-first, codex timeout, add-failure recovery (NOT-576)
     );
 
     const calls: string[][] = [];
-    const runner = async (args: string[]) => {
+    const runner = async (rawArgs: string[]) => {
+      const args = rawArgs[0] === '--disable' ? rawArgs.slice(2) : rawArgs;
       calls.push(args);
       if (args[0] === 'plugin' && args[1] === 'list') {
         return {
@@ -1637,7 +1647,11 @@ describe('upgrade migration-first, codex timeout, add-failure recovery (NOT-576)
     const addLine = `codex plugin add ${SELECTOR}`;
     expect(text).toContain(rmLine);
     expect(text).toContain(addLine);
-    expect(text.indexOf(rmLine)).toBeLessThan(text.indexOf(addLine));
+    // The failure line names the failed `codex plugin add …` itself; order is
+    // checked inside the recovery block that follows it.
+    const recovery = text.slice(text.indexOf('To restore the plugin manually'));
+    expect(recovery.indexOf(rmLine)).toBeGreaterThanOrEqual(0);
+    expect(recovery.indexOf(rmLine)).toBeLessThan(recovery.indexOf(`  ${addLine}`));
     const mutating = calls.filter((args) => args[0] === 'plugin' && (args[1] === 'remove' || args[1] === 'add'));
     expect(mutating).toEqual([
       ['plugin', 'remove', SELECTOR],

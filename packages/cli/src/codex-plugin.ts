@@ -124,6 +124,76 @@ export function runCodexCommand(args: string[]): Promise<CodexRunResult> {
   });
 }
 
+export function formatCodexCommand(args: readonly string[]): string {
+  return `codex ${args.join(' ')}`;
+}
+
+/**
+ * NOT-749: local-only listing commands. Verified against an authenticated
+ * Codex 0.169.0 home with remote plugin traffic forced to hang:
+ *
+ * - `codex plugin marketplace list --json` reads configured marketplaces
+ *   from disk (≈0.1s).
+ * - `codex plugin list --marketplace <name> --json` lists only that
+ *   configured marketplace (≈0.1s) — no remote catalog request.
+ * - Unscoped `codex plugin list [--available] --json` contacts the remote
+ *   plugin catalog and stalls for the full subprocess timeout, *even with*
+ *   `--disable remote_plugin`; Agent Deck never runs it.
+ *
+ * Nothing here changes the user's Codex config.
+ */
+export const MARKETPLACE_LIST_ARGS: readonly string[] = ['plugin', 'marketplace', 'list', '--json'];
+
+export function scopedPluginListArgs(marketplace: string): string[] {
+  return ['plugin', 'list', '--marketplace', marketplace, '--json'];
+}
+
+// Reserved by Codex for its remote catalog, even when supplied as a scope.
+const REMOTE_CATALOG_MARKETPLACE = 'openai-curated-remote';
+
+export type CodexInvocation = CodexRunResult & { command: string };
+type CodexInvoker = (args: string[]) => Promise<CodexInvocation>;
+
+/**
+ * Runs one bounded Codex subcommand; each result carries the exact command
+ * that ran so failures can name it.
+ */
+function createCodexInvoker(runner: CodexRunner): CodexInvoker {
+  return async (args) => {
+    const result = await runRunnerWithTimeout(runner, args);
+    return { ...result, command: formatCodexCommand(args) };
+  };
+}
+
+function createMutationInvoker(invoke: CodexInvoker): CodexInvoker {
+  let overrideSupported = true;
+  return async (args) => {
+    if (overrideSupported) {
+      const result = await invoke(['--disable', 'remote_plugin', ...args]);
+      const rejectedOverride =
+        result.code !== 0 && result.code !== 127 &&
+        /unknown feature[^\n]*remote_plugin|(?:unexpected|unrecognized|unknown) (?:argument|option|flag)[^\n]*--disable|Found argument '--disable'/i
+          .test(`${result.stderr}\n${result.stdout}`);
+      if (!rejectedOverride) {
+        return result;
+      }
+      // Older CLIs may reject the override before running the subcommand.
+      // The selector still names a configured local or Git marketplace.
+      overrideSupported = false;
+    }
+    return invoke(args);
+  };
+}
+
+/** Failure detail naming the exact subcommand that failed. */
+export function describeCodexFailure(result: CodexInvocation): string {
+  const detail = result.stderr.trim() || result.stdout.trim();
+  if (detail.includes(result.command)) {
+    return detail;
+  }
+  return `\`${result.command}\` exited ${result.code}${detail ? `: ${detail}` : ''}`;
+}
+
 type JsonRecord = Record<string, unknown>;
 
 function asArray(value: unknown): unknown[] {
@@ -143,7 +213,7 @@ function asArray(value: unknown): unknown[] {
 
 /**
  * Installed-plugin entries eligible for classification. The current
- * `codex plugin list --available --json` contract reports two distinct sets:
+ * `codex plugin list --json` contract reports two distinct sets:
  * `installed[]` (eligible) and `available[]` (discovery-only, never
  * installed). Legacy shapes without an `installed` key fall back to the
  * historical `plugins[]`-style keys via {@link asArray}.
@@ -225,10 +295,40 @@ function nestedSourcePath(record: JsonRecord): string | undefined {
     if (direct) {
       return direct;
     }
+    // A Git marketplace reports its remote URL here, never a local root.
     const candidate = asString(marketplaceSource.source);
-    if (candidate && /[/\\]/.test(candidate)) {
+    if (
+      candidate &&
+      nestedSourceKind(record) !== 'git' &&
+      !GIT_URL_PATTERN.test(candidate) &&
+      /[/\\]/.test(candidate)
+    ) {
       return candidate;
     }
+  }
+  return undefined;
+}
+
+const GIT_URL_PATTERN = /^(https?:|git@|ssh:|git:)/i;
+
+/**
+ * Authoritative source kind from the nested `marketplaceSource.sourceType`
+ * that Codex 0.169.0 reports, e.g.
+ * `{ root: '<CODEX_HOME>/.tmp/marketplaces/agent-deck', marketplaceSource: { sourceType: 'git', source: 'https://…' } }`.
+ * For a Git marketplace `root` is the local checkout, so it must never be
+ * used to infer `local` when this field is present.
+ */
+function nestedSourceKind(record: JsonRecord): 'local' | 'git' | undefined {
+  const marketplaceSource = asRecord(record.marketplaceSource ?? record.marketplace_source);
+  if (!marketplaceSource) {
+    return undefined;
+  }
+  const kind = firstString(marketplaceSource, ['sourceType', 'source_type', 'type', 'kind']) ?? '';
+  if (/git/i.test(kind)) {
+    return 'git';
+  }
+  if (/local|path|dir|file/i.test(kind)) {
+    return 'local';
   }
   return undefined;
 }
@@ -291,10 +391,16 @@ function parseMarketplace(entry: unknown): CodexMarketplace | null {
     return null;
   }
   const root = firstString(record, ['root', 'path', 'location', 'dir', 'url']);
+  // NOT-749: the nested sourceType wins; root-based heuristics are only a
+  // fallback for older shapes without it.
+  const nested = nestedSourceKind(record);
+  if (nested) {
+    return { name, root, source: nested };
+  }
   const kindRaw = firstString(record, ['source', 'kind', 'type']) ?? '';
-  const urlLike = root !== undefined && /^(https?:|git@|ssh:)/i.test(root);
+  const urlLike = root !== undefined && GIT_URL_PATTERN.test(root);
   const source: CodexMarketplace['source'] =
-    /git/i.test(kindRaw) || (/^(https?:|git@|ssh:)/i.test(kindRaw) && kindRaw.length > 0) || urlLike
+    /git/i.test(kindRaw) || GIT_URL_PATTERN.test(kindRaw) || urlLike
       ? 'git'
       : /local|path|dir|file/i.test(kindRaw) || (root !== undefined && !urlLike)
         ? 'local'
@@ -315,7 +421,6 @@ function isAgentDeckPlugin(plugin: CodexInstalledPlugin): boolean {
 export interface CodexPluginState {
   available: boolean;
   error?: string;
-  marketplaceListError?: string;
   cliVersion: string;
   installed: CodexInstalledPlugin[];
   marketplaces: CodexMarketplace[];
@@ -382,9 +487,23 @@ function readTransport(root: string | undefined): CodexTransport {
   return 'unknown';
 }
 
+/**
+ * Read installed Agent Deck plugin state. NOT-749: inspection is local —
+ * `plugin marketplace list` then `plugin list --marketplace <name>` per
+ * configured marketplace (see {@link MARKETPLACE_LIST_ARGS}), so a slow or
+ * unreachable remote plugin catalog cannot stall it. With no configured
+ * marketplace the plugin is `missing` after a single local command.
+ */
 export async function inspectCodexPlugin(
   cliVersion: string,
   runner: CodexRunner = runCodexCommand,
+): Promise<CodexPluginState> {
+  return inspectWithInvoker(cliVersion, createCodexInvoker(runner));
+}
+
+async function inspectWithInvoker(
+  cliVersion: string,
+  invoke: CodexInvoker,
 ): Promise<CodexPluginState> {
   const base: CodexPluginState = {
     available: true,
@@ -394,9 +513,11 @@ export async function inspectCodexPlugin(
     transport: 'unknown',
   };
 
-  let listOut: CodexRunResult;
+  // Discover the configured marketplaces before listing plugins by name.
+  // A CLI that rejects the scope fails without invoking remote discovery.
+  let marketplaceOut: CodexInvocation;
   try {
-    listOut = await runRunnerWithTimeout(runner, ['plugin', 'list', '--available', '--json']);
+    marketplaceOut = await invoke([...MARKETPLACE_LIST_ARGS]);
   } catch (error) {
     return {
       ...base,
@@ -404,53 +525,60 @@ export async function inspectCodexPlugin(
       error: error instanceof Error ? error.message : String(error),
     };
   }
-  if (listOut.code !== 0) {
-    const missing =
-      listOut.code === 127 ||
-      /not found|no such file|ENOENT|command not found/i.test(`${listOut.stderr} ${listOut.stdout}`);
-    return { ...base, available: !missing ? true : false, error: missing ? 'codex CLI not found' : (listOut.stderr.trim() || listOut.stdout.trim() || `codex exited with code ${listOut.code}`) };
-  }
-
-  let marketplaceOut: CodexRunResult;
-  try {
-    marketplaceOut = await runRunnerWithTimeout(runner, ['plugin', 'marketplace', 'list', '--json']);
-  } catch (error) {
+  if (marketplaceOut.code !== 0) {
+    const missing = marketplaceOut.code === 127;
+    // A failed marketplace list never becomes "no marketplaces": that would
+    // misreport an installed plugin as missing.
     return {
       ...base,
-      available: false,
-      error: error instanceof Error ? error.message : String(error),
+      available: !missing,
+      error: missing ? 'codex CLI not found' : describeCodexFailure(marketplaceOut),
     };
   }
 
-  let pluginEntries: unknown[];
+  let marketplaceEntries: unknown[];
   try {
-    pluginEntries = extractInstalledEntries(JSON.parse(listOut.stdout));
+    marketplaceEntries = asArray(JSON.parse(marketplaceOut.stdout));
   } catch {
-    return { ...base, error: `could not parse \`codex plugin list --available --json\` output as JSON` };
-  }
-  const installedAll = pluginEntries
-    .map(parseInstalledPlugin)
-    .filter((p): p is CodexInstalledPlugin => p !== null);
-  const installed = installedAll.filter(isAgentDeckPlugin);
-
-  let marketplaceEntries: unknown[] = [];
-  if (marketplaceOut.code === 0) {
-    try {
-      marketplaceEntries = asArray(JSON.parse(marketplaceOut.stdout));
-    } catch {
-      return { ...base, installed, error: `could not parse \`codex plugin marketplace list --json\` output as JSON` };
-    }
-  } else {
-    // A failed marketplace list must not silently become "no marketplaces":
-    // reconciling against an unresolved source could reinstall a stale copy.
-    base.marketplaceListError =
-      marketplaceOut.stderr.trim() ||
-      marketplaceOut.stdout.trim() ||
-      `codex exited with code ${marketplaceOut.code}`;
+    return { ...base, error: `could not parse \`${marketplaceOut.command}\` output as JSON` };
   }
   const marketplaces = marketplaceEntries
     .map(parseMarketplace)
-    .filter((m): m is CodexMarketplace => m !== null);
+    .filter((m): m is CodexMarketplace => m !== null && m.name !== REMOTE_CATALOG_MARKETPLACE);
+
+  const pluginEntries: unknown[] = [];
+  const parseListing = (out: CodexInvocation): string | undefined => {
+    try {
+      pluginEntries.push(...extractInstalledEntries(JSON.parse(out.stdout)));
+      return undefined;
+    } catch {
+      return `could not parse \`${out.command}\` output as JSON`;
+    }
+  };
+  for (const marketplace of marketplaces) {
+    const listOut = await invoke(scopedPluginListArgs(marketplace.name));
+    if (listOut.code !== 0) {
+      return { ...base, marketplaces, error: describeCodexFailure(listOut) };
+    }
+    const parseError = parseListing(listOut);
+    if (parseError) {
+      return { ...base, marketplaces, error: parseError };
+    }
+  }
+
+  const seen = new Set<string>();
+  const installed = pluginEntries
+    .map(parseInstalledPlugin)
+    .filter((p): p is CodexInstalledPlugin => p !== null)
+    .filter(isAgentDeckPlugin)
+    .filter((p) => {
+      const key = JSON.stringify([p.selector, p.root, p.version, p.enabled]);
+      if (seen.has(key)) {
+        return false;
+      }
+      seen.add(key);
+      return true;
+    });
 
   if (installed.length === 0) {
     return { ...base, installed, marketplaces, classification: 'missing' };
@@ -687,6 +815,13 @@ function printStickyCacheBlock(installedRoot: string | undefined, selector: stri
   console.log(`  codex plugin add ${selector}`);
 }
 
+/** Local-only command an operator can run to inspect the plugin by hand. */
+function localListHint(marketplaceName?: string): string {
+  return marketplaceName
+    ? `codex plugin list --marketplace ${marketplaceName} --json`
+    : 'codex plugin marketplace list --json';
+}
+
 function printManualSyncBlock(selector: string, marketplaceName?: string): void {
   console.log('To sync the plugin manually, run:');
   if (marketplaceName) {
@@ -718,7 +853,10 @@ export async function reconcileCodexPluginAfterUpgrade(
   options: { alreadyCurrent?: boolean } = {},
 ): Promise<number> {
   const prefix = options.alreadyCurrent ? 'CLI already current' : 'CLI upgrade complete';
-  const state = await inspectCodexPlugin(expectedVersion, runner);
+  // NOT-749: inspection and the post-install re-read use marketplace-scoped
+  // listings only; refresh/remove/add are bounded local subcommands.
+  const invoke = createCodexInvoker(runner);
+  const state = await inspectWithInvoker(expectedVersion, invoke);
   const selector = state.selector ?? DEFAULT_PLUGIN_SELECTOR;
 
   if (!state.available) {
@@ -756,16 +894,7 @@ export async function reconcileCodexPluginAfterUpgrade(
       `${prefix}; Codex plugin unchanged (multiple sources could supply the installed plugin).`,
     );
     printManualSyncBlock(selector, state.marketplaceName);
-    console.log('See: codex plugin list --available --json');
-    return 1;
-  }
-
-  if (state.marketplaceListError) {
-    console.log(
-      `${prefix}; Codex plugin unchanged (marketplace list failed: ${state.marketplaceListError}).`,
-    );
-    printManualSyncBlock(selector, state.marketplaceName);
-    console.log('See: codex plugin marketplace list --json');
+    console.log(`See: ${localListHint(state.marketplaceName)}`);
     return 1;
   }
 
@@ -778,40 +907,36 @@ export async function reconcileCodexPluginAfterUpgrade(
     return 1;
   }
 
+  const mutate = createMutationInvoker(invoke);
   const targetSelector = state.selector;
   const marketplaceName = state.marketplaceName;
 
   if (state.sourceKind === 'git' && marketplaceName) {
-    const refreshed = await runRunnerWithTimeout(runner, [
-      'plugin',
-      'marketplace',
-      'upgrade',
-      marketplaceName,
-    ]);
+    const refreshed = await mutate(['plugin', 'marketplace', 'upgrade', marketplaceName]);
     if (refreshed.code !== 0) {
       console.log(
-        `${prefix}; Codex plugin unchanged (marketplace refresh failed: ${(refreshed.stderr.trim() || refreshed.stdout.trim() || `exit ${refreshed.code}`)}).`,
+        `${prefix}; Codex plugin unchanged (marketplace refresh failed: ${describeCodexFailure(refreshed)}).`,
       );
       printManualSyncBlock(targetSelector, marketplaceName);
       return 1;
     }
   }
 
-  const removed = await runRunnerWithTimeout(runner, ['plugin', 'remove', targetSelector]);
+  const removed = await mutate(['plugin', 'remove', targetSelector]);
   if (removed.code !== 0) {
     console.log(
-      `${prefix}; Codex plugin unchanged (remove failed: ${(removed.stderr.trim() || removed.stdout.trim() || `exit ${removed.code}`)}).`,
+      `${prefix}; Codex plugin unchanged (remove failed: ${describeCodexFailure(removed)}).`,
     );
     printManualSyncBlock(targetSelector, marketplaceName);
     return 1;
   }
 
-  const added = await runRunnerWithTimeout(runner, ['plugin', 'add', targetSelector]);
+  const added = await mutate(['plugin', 'add', targetSelector]);
   if (added.code !== 0) {
     // `remove` already succeeded, so the plugin is uninstalled — not
     // "unchanged". Say so and print only the recovery commands.
     console.log(
-      `${prefix}; Codex plugin removed but reinstall failed (add failed: ${(added.stderr.trim() || added.stdout.trim() || `exit ${added.code}`)}).`,
+      `${prefix}; Codex plugin removed but reinstall failed (add failed: ${describeCodexFailure(added)}).`,
     );
     console.log('To restore the plugin manually, run:');
     if (state.sourceKind === 'git' && marketplaceName) {
@@ -830,12 +955,24 @@ export async function reconcileCodexPluginAfterUpgrade(
     return 1;
   }
 
-  const reread = await inspectCodexPlugin(expectedVersion, runner);
+  const reread = await inspectWithInvoker(expectedVersion, invoke);
   if (reread.classification === 'compatible') {
     console.log(
       formatCodexManifestLine(reread.installedVersion ?? expectedVersion, reread.transport),
     );
     return 0;
+  }
+
+  if (!reread.classification) {
+    // remove/add succeeded but the verification listing failed: name the
+    // exact subcommand (e.g. a timed-out `plugin list`) instead of a bare
+    // "unreadable".
+    console.log(
+      `${prefix}; Codex plugin reinstalled but post-install check failed (${reread.error ?? 'unknown error'}).`,
+    );
+    console.log(`Verify manually with: ${localListHint(marketplaceName)}`);
+    printManualSyncBlock(targetSelector, marketplaceName);
+    return 1;
   }
 
   console.log(
@@ -877,7 +1014,7 @@ export async function runCodexPluginDoctor(
   }
   if (state.error && !state.classification) {
     console.error(`FAIL: Codex plugin state unreadable (${state.error})`);
-    console.log('Run: codex plugin list --available --json');
+    console.log(`Run: ${localListHint()}`);
     return 1;
   }
 

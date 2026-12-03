@@ -521,7 +521,7 @@ function printNextSteps(
   if (client === 'codex') {
     console.log(`  ${step}. MCP endpoint → ${buildMcpUrl(endpoint)} (global headerless HTTP fallback; no executable lookup)`);
     step += 1;
-    console.log(`  ${step}. Verify the Agent Deck Codex plugin (skills) is installed, enabled, and current`);
+    console.log(`  ${step}. Verify the Agent Deck Codex plugin (skills) with \`codex plugin list --marketplace agent-deck\``);
     step += 1;
     console.log(`  ${step}. Run \`agent-deck use <deck>\` in each IDE folder that needs a persistent assignment`);
     step += 1;

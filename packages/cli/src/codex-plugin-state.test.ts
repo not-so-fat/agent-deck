@@ -177,7 +177,7 @@ describe('doctor codex plugin state (NOT-188)', () => {
     // Read-only: no fixture file changed and no mutating Codex command ran.
     expect(hashFixtures()).toBe(before);
     const calls = fs.readFileSync(path.join(codexHome, 'calls.log'), 'utf8');
-    expect(calls).toContain('codex plugin list --available --json');
+    expect(calls).toContain('codex plugin marketplace list --json');
     expect(calls).not.toContain('plugin remove');
     expect(calls).not.toContain('plugin add');
     expect(calls).not.toContain('marketplace upgrade');
