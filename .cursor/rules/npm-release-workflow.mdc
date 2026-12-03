@@ -15,6 +15,10 @@ verify, build, publish and GitHub Release, with no approval step.
 
 ## Order (do not skip)
 
+Merge feature and fix PRs to `main` without bumping, tagging, or publishing.
+Cut a release when the box needs it or several changes have accumulated, after
+Yusuke requests the release and specifies the bump level.
+
 1. `npm run release:prepare -- <patch|minor|major|X.Y.Z> --summary "<why>"` from a clean, up-to-date `main` — versions, pins, `server.json`, lockfile and `CHANGELOG.md` in one pass, then `build:release`, then branch `release/X.Y.Z` with one `Ship X.Y.Z: <why>` commit, pushed with an open PR.
 2. Review the release PR (CI, including `release:check`, must be green).
 3. `npm run release:finish` from the `release/X.Y.Z` branch — waits for CI, squash-merges, tags the merge commit `vX.Y.Z` and pushes the tag. This starts `release.yml`; finish never publishes and never creates the GitHub Release. Safe to re-run after the merge: it resumes at the tag step.
