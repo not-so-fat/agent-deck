@@ -20,6 +20,8 @@ concurrency:
 jobs:
   scan:
     # Draft PRs skip; a skipped job still reports this check name.
+    # Deliberately no docs-only skip: the scan input is the whole repo
+    # (plugin_dir "."), docs included, so it stays a pre-merge gate.
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10

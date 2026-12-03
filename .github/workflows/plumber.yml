@@ -17,9 +17,65 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  plumber:
-    # Draft PRs skip; a skipped job still reports this check name.
+  # Cheap change classification so a ready docs-only PR does not start the
+  # expensive jobs below. Those jobs keep their names and report "skipped"
+  # (which satisfies required checks) instead of being path-ignored.
+  # docs-only = every changed path (renames included) is under docs/ and no
+  # tracked code/test file names that doc (some tests read docs/*.md).
+  # Pushes to main, oversized PRs and any classifier failure run everything.
+  changes:
     if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$EVENT_NAME" = pull_request ]; then
+            files="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')"
+            count="$(printf '%s\n' "$files" | grep -c . || true)"
+            # The files API caps at 3000 entries; past that, assume code.
+            if [ "$count" -gt 0 ] && [ "$count" -lt 3000 ]; then
+              code=false
+              while IFS= read -r f; do
+                case "$f" in
+                  docs/*)
+                    if git grep -q -F -e "$(basename "$f")" -- packages apps scripts ':!*.md'; then
+                      echo "$f is referenced by code or tests"; code=true; break
+                    fi ;;
+                  *) echo "$f is not docs-only"; code=true; break ;;
+                esac
+              done <<< "$files"
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  plumber:
+    # Draft PRs and docs-only PRs skip; a skipped job still reports this
+    # check name. Runs if classification failed (output != 'false').
+    needs: changes
+    if: >-
+      !cancelled() && github.event.pull_request.draft != true &&
+      needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
