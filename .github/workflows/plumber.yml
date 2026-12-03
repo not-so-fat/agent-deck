@@ -5,12 +5,21 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
 
 permissions:
   contents: read
 
+# Supersede stale PR runs per workflow/ref. Main pushes get a per-run
+# group, so they are never cancelled or dropped from the queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   plumber:
+    # Draft PRs skip; a skipped job still reports this check name.
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -23,6 +23,8 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # Bounded, never cancelled by a newer tag (see concurrency above).
+    timeout-minutes: 30
     environment: npm
     permissions:
       contents: write
