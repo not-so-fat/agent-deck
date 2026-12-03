@@ -28,6 +28,7 @@ import { runInstall } from './install';
 import { runUseCommand } from './use';
 import { runDefaultCommand } from './default-deck';
 import { runRunCommand } from './run';
+import { runDrainRuns } from './drain-runs';
 import { runMcpLaunch } from './mcp-launcher';
 import { runExperimentCommand } from './experiment';
 import { getAgentDeckVersion } from './version';
@@ -62,6 +63,8 @@ function printUsage() {
   agent-deck run status <runId> [--json]
   agent-deck run log <runId> [--tail <n>] [--follow] [--json]
   agent-deck run list [--json] [--limit <n>]
+  agent-deck drain-runs --timeout <seconds> [--hold <seconds>] | --release
+    Before a planned restart: close run admission and wait for daemon-managed runs to finish.
   agent-deck install [--to VERSION] [--migrate-cli] [--purge-global]
   agent-deck upgrade [--check] [--to VERSION] [--scan DIR]...
   agent-deck doctor
@@ -97,6 +100,7 @@ const TOP_LEVEL_COMMANDS = [
   'use',
   'default',
   'run',
+  'drain-runs',
   'install',
   'upgrade',
   'doctor',
@@ -441,6 +445,8 @@ export async function runCli(argv: string[]): Promise<number> {
       return runDefaultCommand(rest);
     case 'run':
       return runRunCommand(rest);
+    case 'drain-runs':
+      return runDrainRuns(rest);
     // NOT-566/567/572: retained stdio launcher for Claude Desktop
     // (plus legacy entries until `agent-deck upgrade` or `setup`/`use`
     // rewrites them). Hidden from usage — hosts invoke it, humans need not.

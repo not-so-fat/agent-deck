@@ -102,7 +102,10 @@ original run; the same key with another body is `409 IDEMPOTENCY_CONFLICT`.
 Other pre-launch failures (no model work happens): `400 INVALID_REQUEST`,
 `413 REQUEST_TOO_LARGE`, `404 DECK_NOT_FOUND`, `422 WORKSPACE_INVALID`,
 `422 WORKSPACE_MISMATCH`, `503 CLIENT_UNAVAILABLE`, `422 PROFILE_UNSUPPORTED`,
-`422 RESUME_UNVERIFIED`.
+`422 RESUME_UNVERIFIED`, and `503 RUNS_DRAINING` while the host operator
+drains runs before a planned restart (`agent-deck drain-runs`, see
+[DELEGATION.md](./DELEGATION.md#planned-restarts-agent-deck-drain-runs); retry
+once the daemon is back).
 
 ### States
 

@@ -61,6 +61,11 @@ export const CreateAgentRunRequestSchema = z
   })
   .strict();
 
+/** NOT-750: host-provisioned opaque per-leader wake target. */
+export const RunWakeTargetSchema = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/, 'wakeTarget must be 64 lowercase hex characters');
+
 /**
  * NOT-539: trusted-session MCP start (`start_run`). The deck is the live
  * runtime-session deck and the cwd is the session's launch-bound workspace,
@@ -81,6 +86,14 @@ export const StartSessionAgentRunRequestSchema = z
       .object({ playbookId: z.string().min(1).max(200), versionId: z.string().min(1).max(200) })
       .strict()
       .optional(),
+    /**
+     * NOT-750: opt this run into a host-side terminal wake. An opaque
+     * per-leader target the host provisioned (64 lowercase hex). Stored
+     * privately with the run and passed only to the host-owned wake hook;
+     * never echoed in status or events, and never changes the run's starter,
+     * deck, or workspace scope.
+     */
+    wakeTarget: RunWakeTargetSchema.optional(),
   })
   .strict();
 
@@ -345,7 +358,64 @@ export const AgentRunErrorCodeSchema = z.enum([
   'REF_RACE',
   'FINALIZATION_CANCELED',
   'FINALIZATION_FAILED',
+  // NOT-750: an operator drain closed run admission before a planned restart.
+  'RUNS_DRAINING',
 ]);
+
+/**
+ * NOT-750: operator drain before a planned daemon restart. Host-only
+ * (admin-secret bearer from loopback). Acquisition closes daemon-managed run
+ * admission; the drain then waits, without canceling anything, until no
+ * live, finishing, or in-flight launch remains (`held`, kept closed until the
+ * daemon stops or the hold expires) or the deadline passes (admission
+ * reopens, outcome `timeout` with the remaining run ids).
+ */
+export const AGENT_RUN_DRAIN_MAX_TIMEOUT_SEC = 6 * 60 * 60;
+export const AGENT_RUN_DRAIN_DEFAULT_HOLD_SEC = 15 * 60;
+export const AGENT_RUN_DRAIN_MAX_HOLD_SEC = 60 * 60;
+
+export const AgentRunDrainRequestSchema = z
+  .object({
+    timeoutSec: z.number().int().min(0).max(AGENT_RUN_DRAIN_MAX_TIMEOUT_SEC),
+    /** How long a successful drain keeps admission closed if the daemon never stops. */
+    holdSec: z.number().int().min(1).max(AGENT_RUN_DRAIN_MAX_HOLD_SEC).optional(),
+    /**
+     * Client-chosen acquisition token. The operator CLI picks it before the
+     * request so it can release its own drain even when the acquisition
+     * response is lost; a retry with the same id is idempotent, and a
+     * released id can never acquire again.
+     */
+    drainId: z
+      .string()
+      .regex(/^drain_[0-9a-f]{32}$/)
+      .optional(),
+  })
+  .strict();
+
+export const AgentRunDrainOutcomeSchema = z
+  .object({
+    drainId: z.string(),
+    result: z.enum(['timeout', 'released', 'hold_expired']),
+    remaining: z.array(z.string()),
+    at: z.string(),
+  })
+  .strict();
+
+export const AgentRunDrainStatusSchema = z
+  .object({
+    state: z.enum(['open', 'draining', 'held']),
+    drainId: z.string().nullable(),
+    /** Live, finishing, and in-flight launch ids still holding the drain. */
+    remaining: z.array(z.string()),
+    deadline: z.string().nullable(),
+    holdExpiresAt: z.string().nullable(),
+    lastOutcome: AgentRunDrainOutcomeSchema.nullable(),
+  })
+  .strict();
+
+export type AgentRunDrainRequest = z.infer<typeof AgentRunDrainRequestSchema>;
+export type AgentRunDrainOutcome = z.infer<typeof AgentRunDrainOutcomeSchema>;
+export type AgentRunDrainStatus = z.infer<typeof AgentRunDrainStatusSchema>;
 
 export type AgentRunClient = z.infer<typeof AgentRunClientSchema>;
 export type AgentRunTools = z.infer<typeof AgentRunToolsSchema>;

@@ -71,7 +71,8 @@ launcher must provide the workspace when it starts the session.
 ```json
 { "client": "codex", "prompt": "…", "tools": "edit",
   "resumeSessionId": "…", "prepareFinalization": true,
-  "playbookVersion": { "playbookId": "pb_x", "versionId": "…" } }
+  "playbookVersion": { "playbookId": "pb_x", "versionId": "…" },
+  "wakeTarget": "<64 lowercase hex>" }
 ```
 
 `client` and `prompt` are required; `tools` defaults to `readonly`.
@@ -80,6 +81,11 @@ resume only a session an Agent Deck run started on the same deck,
 workspace, and tools).
 `prepareFinalization` needs `tools: "edit"` and a clean Git worktree.
 `playbookVersion` must name a version of a playbook on the session's deck.
+`wakeTarget` (optional, 64 lowercase hex, provisioned by the host) opts the
+run into a host-side wake once it is terminal — including `died` after a
+crash or restart; see [Terminal run wakes](./DELEGATION.md#terminal-run-wakes-for-leaders-not-750).
+It is stored privately and never returned. While an operator drains runs
+before a restart, `start_run` fails with `RUNS_DRAINING`.
 Returns `{ runId, state }`.
 
 ### `get_run`

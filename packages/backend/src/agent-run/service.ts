@@ -66,6 +66,7 @@ import {
   type RunResumeOrigin,
   type RunStatusInfo,
 } from './records';
+import { enqueueRunWake, isRunWakeTarget, removeRunWake } from './wake';
 import {
   cleanupRunScratch,
   createRunScratchDir,
@@ -203,6 +204,13 @@ export type AgentRunRequest = {
    * switch; the CLI and grant API never set it.
    */
   startedBySessionId?: string;
+  /**
+   * NOT-750: opaque per-leader wake target. The run records it privately and
+   * a durable pending wake is written before the worker starts; the
+   * daemon's wake dispatcher delivers it once the record is terminal. Only
+   * the trusted-session start route sets it.
+   */
+  wakeTarget?: string;
 };
 
 export type PreparedRun = {
@@ -336,6 +344,13 @@ export type AgentRunService = {
    * resolves, so a `rejected` result means no model work was started.
    */
   launch(request: AgentRunRequest, launch?: RunLaunchOptions): Promise<RejectedRun | LaunchedRun>;
+  /** Agent Deck home the run records live under. */
+  readonly homeDir: string;
+  /**
+   * NOT-750: ids of runs this service is streaming right now (canceled or
+   * abandoned runs leave once their stream has stopped).
+   */
+  liveRunIds(): string[];
   /** Allocate a run id and record paths without starting anything. */
   allocate(logPath?: string): { runId: string; logPath: string; metaPath: string };
   status(runId: string): CollectedStatus;
@@ -639,7 +654,22 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     const runId = launch.runId ?? newRunId();
     const scratchDir = scratchDirForRun(daemonTmpDir, runId);
     createRunScratchDir(scratchDir);
-    const drop = (): void => dropUnrecordedScratch(runId, scratchDir);
+    let wakeQueued = false;
+    const drop = (): void => {
+      dropUnrecordedScratch(runId, scratchDir);
+      if (wakeQueued) {
+        // NOT-750: a launch that never recorded a run leaves no pending wake.
+        try {
+          removeRunWake(deps.homeDir, runId);
+        } catch {
+          // The dispatcher drops an entry whose record never appears.
+        }
+      }
+    };
+    if (request.wakeTarget !== undefined && !isRunWakeTarget(request.wakeTarget)) {
+      drop();
+      throw new Error('Internal: wakeTarget must be 64 lowercase hex characters');
+    }
     let adapter: ClientAdapter;
     let startArgs: AdapterStartArgs;
     let meta: RunMeta;
@@ -697,6 +727,13 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       // the adapter only.
       const runToken = mintRunToken();
       startArgs.runToken = runToken;
+      // NOT-750: the wake intent is durable before the run record and before
+      // the worker starts, so a crash anywhere after this point still wakes
+      // the leader (with `died` once reconciled).
+      if (request.wakeTarget) {
+        enqueueRunWake(deps.homeDir, runId, request.wakeTarget);
+        wakeQueued = true;
+      }
       meta = {
         runId,
         deck: deck.id,
@@ -712,6 +749,10 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         ...(resumedFrom ? { resumedFrom } : {}),
         ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
         ...(request.startedBySessionId ? { startedBySessionId: request.startedBySessionId } : {}),
+        // NOT-750: a resume already names its provider session, so a run that
+        // dies before its first event still reports it for an explicit resume.
+        ...(request.resumeId ? { sessionId: request.resumeId } : {}),
+        ...(request.wakeTarget ? { wakeTarget: request.wakeTarget } : {}),
         runTokenHash: hashRunToken(runToken),
         scratchDir,
       };
@@ -996,6 +1037,8 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         begin(prepared, launchWithId),
       );
     },
+    homeDir: deps.homeDir,
+    liveRunIds: () => [...liveRuns.keys()],
     allocate,
     status: (runId) => collectRunStatus(runId, deps.homeDir),
     record(runId) {
@@ -1077,7 +1120,8 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           continue;
         }
         const meta = read.meta;
-        const state = reconcileRunState(meta, readRunLog(logPath));
+        const log = readRunLog(logPath);
+        const state = reconcileRunState(meta, log);
         if (state === 'running') {
           continue;
         }
@@ -1087,7 +1131,13 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           killGroup(meta.pgid);
           orphanSignaled = true;
         }
-        const next = { ...meta, state };
+        const next: RunMeta = { ...meta, state };
+        // NOT-750: carry the provider session forward so `get_run` on a
+        // reconciled (`died`) run still names it for an explicit resume.
+        const sessionId = meta.sessionId || log.lastSessionId;
+        if (sessionId) {
+          next.sessionId = sessionId;
+        }
         cleanupRunScratch(next, { daemonTmpDir, log: scratchLog });
         writeRunMeta(metaPath, next);
         reconciled.push({ runId, state, orphanSignaled });

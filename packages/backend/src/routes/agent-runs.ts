@@ -4,7 +4,9 @@ import path from 'node:path';
 import type { FastifyError, FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import {
+  AGENT_RUN_DRAIN_DEFAULT_HOLD_SEC,
   AGENT_RUN_EVENTS_DEFAULT_LIMIT,
+  AgentRunDrainRequestSchema,
   AGENT_RUN_WORKSPACE_REQUIRED_MESSAGE,
   SessionAgentRunResponseSchema,
   StartSessionAgentRunRequestSchema,
@@ -35,6 +37,9 @@ import {
 
 import {
   canonicalCwd,
+  createRunWakeDispatcher,
+  type RunWakeDispatcher,
+  type RunWakeDispatcherOptions,
   type AgentRunRejectionCode,
   type AgentRunService,
   type LaunchedRun,
@@ -42,6 +47,7 @@ import {
   type RunReconciliation,
 } from '../agent-run';
 import { auditRunTarget } from '../agent-run-api/auth';
+import { RunAdmission } from '../agent-run-api/drain';
 import { FinalizationStore, type StoredBaseline } from '../agent-run-api/finalization-store';
 import {
   createGitFinalizer,
@@ -94,6 +100,29 @@ export type AgentRunRoutesOptions = {
   finalizer?: GitFinalizer;
   /** NOT-486: defaults to a store over the backend database. */
   finalizations?: FinalizationStore;
+  /**
+   * NOT-750: terminal-wake dispatcher tuning (tests shorten the cadence and
+   * hook timeout). `false` disables the daemon dispatcher entirely.
+   */
+  wake?: Partial<Omit<RunWakeDispatcherOptions, 'homeDir'>> | false;
+  /** NOT-750: drain poll cadence and clock (tests). */
+  admission?: { pollMs?: number; now?: () => number };
+};
+
+/** NOT-750: the drain channel is host-only — loopback peers with the admin secret. */
+function isLoopbackPeer(address: string | undefined): boolean {
+  if (!address) {
+    return false;
+  }
+  const bare = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
+  return bare === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare);
+}
+
+const RUNS_DRAINING_ERROR: ErrorReply = {
+  status: 503,
+  code: 'RUNS_DRAINING',
+  message: 'Agent Deck is draining runs before a restart; retry once it is back',
+  reason: 'runs_draining',
 };
 
 type ErrorReply = { status: number; code: AgentRunErrorCode; message: string; reason: AuditReasonCode };
@@ -250,6 +279,11 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
   const inflight = new Map<string, Promise<CreateResult>>();
   /** In-process finalizations by run id; identical repeats await, cancel aborts (NOT-486). */
   const finalizing = new Map<string, { outcome: Promise<FinalizeOutcome>; controller: AbortController }>();
+  /** NOT-750: daemon-managed run admission (closed by an operator drain). */
+  const admission = new RunAdmission({ liveRunIds: () => service.liveRunIds(), ...(options.admission ?? {}) });
+  /** NOT-750: the one daemon-side terminal-wake dispatcher. */
+  const wakeDispatcher: RunWakeDispatcher | null =
+    options.wake === false ? null : createRunWakeDispatcher({ homeDir: service.homeDir, ...(options.wake ?? {}) });
 
   const audit = (
     actor: AuditActor,
@@ -444,8 +478,17 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
     }
   };
 
-  const watchCompletion = (grantId: string, launched: LaunchedRun): void => {
-    void launched.completion.then((finished) => {
+  /**
+   * Post-run handling; the returned promise settles once it is done, which is
+   * when a drain stops counting the run as finishing (NOT-750).
+   */
+  const watchCompletion = (grantId: string, launched: LaunchedRun): Promise<void> =>
+    launched.completion.then((finished) => {
+      // NOT-750: deliver a terminal wake at once when the run opted in (the
+      // record is already persisted terminal; the periodic pass retries).
+      if (finished.state !== 'died') {
+        void wakeDispatcher?.dispatchNow();
+      }
       // Cancellation audits itself; an abandoned run reconciles at the next start.
       if (finished.state === 'canceled' || finished.state === 'died') {
         return;
@@ -458,7 +501,6 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         finished.state === 'ended' ? null : 'run_error',
       );
     });
-  };
 
   const create = async (
     grant: GrantPrincipal,
@@ -498,6 +540,13 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
       return { ok: true, status: 202, body: { runId: existing.runId, state: publicState(existing.runId).state } };
     }
 
+    // NOT-750: admission is checked and reserved synchronously, so a drain
+    // either sees this launch in flight or this launch sees the drain.
+    if (!admission.admit(runId)) {
+      index.release(runId);
+      return { ok: false, error: RUNS_DRAINING_ERROR };
+    }
+
     const gate = body.prepareFinalization ? finalizationGate(runId, body.cwd) : null;
     const beforeStart = gate?.beforeStart;
 
@@ -517,15 +566,17 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         // Failed closed before model work: free the key so a corrected retry may reuse it.
         finalizations.deleteBaseline(runId);
         index.release(runId);
+        admission.settle(runId);
         return { ok: false, error: rejectionReply(outcome.code, body) };
       }
       audit(grant.grantId as AuditActor, 'agent_run.created', runId, 'succeeded', null);
       auditPrepared(grant.grantId as AuditActor, runId, gate);
-      watchCompletion(grant.grantId, outcome);
+      admission.settle(runId, watchCompletion(grant.grantId, outcome));
       return { ok: true, status: 202, body: { runId, state: publicState(runId).state } };
     })().catch((error: unknown): CreateResult => {
       finalizations.deleteBaseline(runId);
       index.release(runId);
+      admission.settle(runId);
       throw error;
     });
 
@@ -597,8 +648,13 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         : undefined,
     );
   }
+  // NOT-750: startup pass (reconciled `died`/terminal runs included), then
+  // every few seconds; only pending wake entries are read, never the run history.
+  wakeDispatcher?.start();
   // A run cannot outlive the process streaming it: stop owned groups on close.
   fastify.addHook('onClose', async () => {
+    wakeDispatcher?.stop();
+    admission.dispose();
     service.shutdown();
   });
 
@@ -992,6 +1048,72 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
       },
     );
 
+    // NOT-750: operator drain before a planned restart. Admin-secret bearer
+    // (policy `requireTrustedWriter`) from a loopback peer only.
+    const hostOnly = (request: FastifyRequest, reply: FastifyReply): boolean => {
+      if (isLoopbackPeer(request.socket?.remoteAddress ?? request.ip)) {
+        return true;
+      }
+      void reply
+        .status(httpStatusForTrustedError('DASHBOARD_REQUIRED'))
+        .send(trustedSessionError('DASHBOARD_REQUIRED', 'Run drain is available to the host operator only'));
+      return false;
+    };
+
+    scope.get('/agent-run-drain', { exposeHeadRoute: false }, async (request, reply) => {
+      if (!hostOnly(request, reply)) {
+        return reply;
+      }
+      return reply.header('Cache-Control', 'no-store').send({ success: true, data: admission.status() });
+    });
+
+    scope.post<{ Body: unknown }>('/agent-run-drain', async (request, reply) => {
+      if (!hostOnly(request, reply)) {
+        return reply;
+      }
+      const parsed = AgentRunDrainRequestSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply
+          .status(400)
+          .send(
+            agentRunError(
+              'INVALID_REQUEST',
+              'timeoutSec (seconds) is required; holdSec and drainId (drain_<32 hex>) are optional',
+            ),
+          );
+      }
+      const acquired = admission.acquire(
+        parsed.data.timeoutSec * 1000,
+        (parsed.data.holdSec ?? AGENT_RUN_DRAIN_DEFAULT_HOLD_SEC) * 1000,
+        parsed.data.drainId,
+      );
+      if (!acquired.ok) {
+        if (acquired.reason === 'retired') {
+          return reply
+            .status(409)
+            .header('Cache-Control', 'no-store')
+            .send({
+              ...agentRunError('RUNS_DRAINING', 'This drain id was already released; choose a new one'),
+              data: acquired.status,
+            });
+        }
+        return reply
+          .status(409)
+          .header('Cache-Control', 'no-store')
+          .send({ ...agentRunError('RUNS_DRAINING', 'Another run drain is already active'), data: acquired.status });
+      }
+      return reply.header('Cache-Control', 'no-store').send({ success: true, data: acquired.status });
+    });
+
+    scope.post<{ Body: unknown }>('/agent-run-drain/release', async (request, reply) => {
+      if (!hostOnly(request, reply)) {
+        return reply;
+      }
+      const raw = (request.body as { drainId?: unknown } | null | undefined)?.drainId;
+      const data = admission.release(typeof raw === 'string' && raw ? raw : undefined);
+      return reply.header('Cache-Control', 'no-store').send({ success: true, data });
+    });
+
     // NOT-539: trusted-session run routes behind the Agent Deck MCP
     // `start_run` / `get_run` / `cancel_run` tools. The deck is the runtime
     // session's live deck (a human-approved session-only switch included) and
@@ -1129,22 +1251,34 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         }
 
         const { runId } = service.allocate();
+        if (!admission.admit(runId)) {
+          return deny(RUNS_DRAINING_ERROR);
+        }
         const gate = body.prepareFinalization ? finalizationGate(runId, caller.workspace) : null;
-        const outcome = await service.launch(
-          {
-            deckRef: caller.deckId,
-            client: body.client,
-            cwd: caller.workspace,
-            prompt: body.prompt,
-            tools: body.tools,
-            ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
-            ...(body.playbookVersion ? { playbookPin: body.playbookVersion } : {}),
-            trustedBinding: { deckId: caller.deckId },
-            startedBySessionId: caller.sessionId,
-          },
-          { runId, ownProcessGroup: true, ...(gate ? { beforeStart: gate.beforeStart } : {}) },
-        );
+        let outcome: Awaited<ReturnType<AgentRunService['launch']>>;
+        try {
+          outcome = await service.launch(
+            {
+              deckRef: caller.deckId,
+              client: body.client,
+              cwd: caller.workspace,
+              prompt: body.prompt,
+              tools: body.tools,
+              ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
+              ...(body.playbookVersion ? { playbookPin: body.playbookVersion } : {}),
+              trustedBinding: { deckId: caller.deckId },
+              startedBySessionId: caller.sessionId,
+              // NOT-750: stored privately with the run; scope stays the session's.
+              ...(body.wakeTarget ? { wakeTarget: body.wakeTarget } : {}),
+            },
+            { runId, ownProcessGroup: true, ...(gate ? { beforeStart: gate.beforeStart } : {}) },
+          );
+        } catch (error) {
+          admission.settle(runId);
+          throw error;
+        }
         if (outcome.kind === 'rejected') {
+          admission.settle(runId);
           finalizations.deleteBaseline(runId);
           const error = rejectionReply(outcome.code, body);
           // The service's pin message names the exact problem and nothing host-private.
@@ -1152,7 +1286,7 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         }
         audit('local-launch', 'agent_run.created', runId, 'succeeded', null);
         auditPrepared('local-launch', runId, gate);
-        watchCompletion('local-launch', outcome);
+        admission.settle(runId, watchCompletion('local-launch', outcome));
         const data = CreateAgentRunResponseSchema.parse({ runId, state: publicState(runId).state });
         return reply.header('Cache-Control', 'no-store').status(202).send({ success: true, data });
       },

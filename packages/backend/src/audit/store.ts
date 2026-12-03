@@ -90,7 +90,9 @@ export type AuditReasonCode =
   // Credential runs: a worker-profile caller reached the execute route.
   | 'profile_denied'
   // NOT-703: a standing-admin session tried the assignment-update switch path.
-  | 'standing_admin';
+  | 'standing_admin'
+  // NOT-750: an operator drain closed run admission before a planned restart.
+  | 'runs_draining';
 
 /**
  * NOT-486: typed, identifier-only finalization facts. Every field is an
