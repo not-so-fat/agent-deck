@@ -11,11 +11,11 @@ permissions:
   contents: read
   security-events: write
 
-# Supersede stale PR runs per workflow/ref. Main pushes get a per-run
-# group, so they are never cancelled or dropped from the queue.
+# Supersede stale branch/PR runs per workflow/ref (main pushes included).
+# Release/tag work lives in release.yml and is never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   scan:
