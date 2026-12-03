@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   inspectCodexPlugin,
-  isUnsupportedMarketplaceScope,
   reconcileCodexPluginAfterUpgrade,
   type CodexRunResult,
 } from './codex-plugin';
@@ -392,35 +391,23 @@ describe('inspectCodexPlugin local listing (NOT-749)', () => {
     expect(fake.raw).toEqual([]);
   });
 
-  it('falls back to one unscoped listing on an older Codex CLI without --marketplace', async () => {
-    const fake = fakeCodex(STALE_VERSION, { support: 'no-marketplace-flag', marketplaces: ['other', 'agent-deck'] });
+  it('reports an unsupported scope without retrying against the remote catalog', async () => {
+    const fake = fakeCodex(STALE_VERSION, { support: 'no-marketplace-flag' });
 
     const state = await inspectCodexPlugin(CLI_VERSION, runnerFor(fake));
 
-    expect(state.error).toBeUndefined();
-    expect(state.classification).toBe('version-mismatch');
-    expect(fake.raw).toEqual([
-      MARKETPLACE_LIST,
-      ['plugin', 'list', '--marketplace', 'other', '--json'],
-      ['plugin', 'list', '--json'],
-    ]);
-  });
-});
-
-describe('isUnsupportedMarketplaceScope (NOT-749)', () => {
-  it.each([
-    ["error: unexpected argument '--marketplace' found", true],
-    ["error: Found argument '--marketplace' which wasn't expected", true],
-    ["error: unexpected argument '--json' found", false],
-    ['codex plugin list --marketplace agent-deck --json timed out after 60000ms', false],
-    ['Error: failed to list remote marketplace plugins', false],
-  ])('%s → %s', (stderr, expected) => {
-    expect(isUnsupportedMarketplaceScope({ code: 2, stdout: '', stderr })).toBe(expected);
+    expect(state.classification).toBeUndefined();
+    expect(state.error).toContain("`codex plugin list --marketplace agent-deck --json` exited 2");
+    expect(state.error).toContain("unexpected argument '--marketplace'");
+    expect(fake.raw).toEqual([MARKETPLACE_LIST, SCOPED_LIST]);
   });
 
-  it('never treats success or a missing binary as unsupported', () => {
-    expect(isUnsupportedMarketplaceScope({ code: 0, stdout: '', stderr: "unexpected argument '--marketplace'" })).toBe(false);
-    expect(isUnsupportedMarketplaceScope({ code: 127, stdout: '', stderr: "unexpected argument '--marketplace'" })).toBe(false);
+  it('skips the reserved remote marketplace when enumerating local marketplaces', async () => {
+    const fake = fakeCodex(CLI_VERSION, { marketplaces: ['openai-curated-remote', 'agent-deck'] });
+    const state = await inspectCodexPlugin(CLI_VERSION, runnerFor(fake));
+
+    expect(state.classification).toBe('compatible');
+    expect(fake.raw).toEqual([MARKETPLACE_LIST, SCOPED_LIST]);
   });
 });
 
@@ -521,15 +508,13 @@ describe('reconcileCodexPluginAfterUpgrade runner (NOT-749)', () => {
     expect(mutations(fake)).toEqual([]);
   });
 
-  it('reconciles a stale install on an older Codex CLI without --marketplace', async () => {
+  it('leaves a stale install unchanged when the CLI rejects marketplace scoping', async () => {
     const fake = fakeCodex(STALE_VERSION, { support: 'no-marketplace-flag' });
     const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION, runnerFor(fake));
-    expect(code).toBe(0);
-    expect(mutations(fake)).toEqual([
-      'plugin marketplace upgrade agent-deck',
-      `plugin remove ${SELECTOR}`,
-      `plugin add ${SELECTOR}`,
-    ]);
+
+    expect(code).toBe(1);
+    expect(mutations(fake)).toEqual([]);
+    expect(output.join('\n')).toContain("`codex plugin list --marketplace agent-deck --json` exited 2");
   });
 
   it.each([

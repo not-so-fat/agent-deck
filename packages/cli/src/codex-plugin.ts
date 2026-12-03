@@ -138,8 +138,7 @@ export function formatCodexCommand(args: readonly string[]): string {
  *   configured marketplace (≈0.1s) — no remote catalog request.
  * - Unscoped `codex plugin list [--available] --json` contacts the remote
  *   plugin catalog and stalls for the full subprocess timeout, *even with*
- *   `--disable remote_plugin`; Agent Deck therefore never runs it on a CLI
- *   that supports `--marketplace`.
+ *   `--disable remote_plugin`; Agent Deck never runs it.
  *
  * Nothing here changes the user's Codex config.
  */
@@ -149,24 +148,8 @@ export function scopedPluginListArgs(marketplace: string): string[] {
   return ['plugin', 'list', '--marketplace', marketplace, '--json'];
 }
 
-/** Fallback for a Codex CLI without `plugin list --marketplace`. */
-export const UNSCOPED_PLUGIN_LIST_ARGS: readonly string[] = ['plugin', 'list', '--json'];
-
-/**
- * True when Codex rejected the `--marketplace` scope flag itself (an older
- * CLI). Timeouts and other failures are never treated as unsupported —
- * retrying them unscoped would take the slow remote path.
- */
-export function isUnsupportedMarketplaceScope(result: CodexRunResult): boolean {
-  if (result.code === 0 || result.code === 127) {
-    return false;
-  }
-  const text = `${result.stderr}\n${result.stdout}`;
-  return (
-    /(unexpected|unrecognized|unknown) (argument|option|flag)[^\n]*--marketplace/i.test(text) ||
-    /Found argument '--marketplace'/i.test(text)
-  );
-}
+// Reserved by Codex for its remote catalog, even when supplied as a scope.
+const REMOTE_CATALOG_MARKETPLACE = 'openai-curated-remote';
 
 export type CodexInvocation = CodexRunResult & { command: string };
 type CodexInvoker = (args: string[]) => Promise<CodexInvocation>;
@@ -510,10 +493,8 @@ async function inspectWithInvoker(
     transport: 'unknown',
   };
 
-  // NOT-749: configured marketplaces first (local), then one
-  // marketplace-scoped listing per marketplace. The unscoped listing — the
-  // only `codex plugin` command that reaches the remote catalog — never runs
-  // unless this Codex rejects `--marketplace`.
+  // Discover the configured marketplaces before listing plugins by name.
+  // A CLI that rejects the scope fails without invoking remote discovery.
   let marketplaceOut: CodexInvocation;
   try {
     marketplaceOut = await invoke([...MARKETPLACE_LIST_ARGS]);
@@ -525,11 +506,7 @@ async function inspectWithInvoker(
     };
   }
   if (marketplaceOut.code !== 0) {
-    const missing =
-      marketplaceOut.code === 127 ||
-      /not found|no such file|ENOENT|command not found/i.test(
-        `${marketplaceOut.stderr} ${marketplaceOut.stdout}`,
-      );
+    const missing = marketplaceOut.code === 127;
     // A failed marketplace list never becomes "no marketplaces": that would
     // misreport an installed plugin as missing.
     return {
@@ -547,7 +524,7 @@ async function inspectWithInvoker(
   }
   const marketplaces = marketplaceEntries
     .map(parseMarketplace)
-    .filter((m): m is CodexMarketplace => m !== null);
+    .filter((m): m is CodexMarketplace => m !== null && m.name !== REMOTE_CATALOG_MARKETPLACE);
 
   const pluginEntries: unknown[] = [];
   const parseListing = (out: CodexInvocation): string | undefined => {
@@ -560,20 +537,6 @@ async function inspectWithInvoker(
   };
   for (const marketplace of marketplaces) {
     const listOut = await invoke(scopedPluginListArgs(marketplace.name));
-    if (listOut.code !== 0 && isUnsupportedMarketplaceScope(listOut)) {
-      // Older Codex without `--marketplace`: one bounded unscoped listing
-      // covers every marketplace.
-      pluginEntries.length = 0;
-      const fallback = await invoke([...UNSCOPED_PLUGIN_LIST_ARGS]);
-      if (fallback.code !== 0) {
-        return { ...base, marketplaces, error: describeCodexFailure(fallback) };
-      }
-      const parseError = parseListing(fallback);
-      if (parseError) {
-        return { ...base, marketplaces, error: parseError };
-      }
-      break;
-    }
     if (listOut.code !== 0) {
       return { ...base, marketplaces, error: describeCodexFailure(listOut) };
     }
