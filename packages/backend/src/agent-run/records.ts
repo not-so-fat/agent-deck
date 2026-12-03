@@ -133,6 +133,12 @@ export type RunMeta = {
   scratchRemoved?: boolean;
   /** NOT-727: why the scratch dir was not removed (removal failure, refusal, or the keep opt-out). */
   scratchRemoveError?: string;
+  /**
+   * NOT-750: opaque per-leader wake target (64 lowercase hex) for a run
+   * started with `start_run` `wakeTarget`. Host-private: passed only to the
+   * host-owned wake hook, never surfaced by status or events.
+   */
+  wakeTarget?: string;
 };
 
 export type RunInspectState = RunMetaState;
