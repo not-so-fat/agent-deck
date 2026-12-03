@@ -314,7 +314,9 @@ agent-deck drain-runs --release       # only if the install failed and the old d
 - Host-only channel: `GET|POST /api/agent-run-drain` and
   `POST /api/agent-run-drain/release`, admin-secret bearer
   (`~/.agent-deck/admin-secret`) from a loopback peer. Dashboard cookies, run
-  grants, MCP sessions, and remote peers are refused.
+  grants, MCP sessions, and remote peers are refused. The CLI only ever
+  connects to `http://127.0.0.1:<backend port>` (`AGENT_DECK_HOST` is ignored)
+  and refuses HTTP redirects, so the admin secret never leaves the host.
 - Acquisition closes daemon-managed run admission first, then observes live
   runs, runs still finishing their post-run handling, and in-flight launches
   (admitted, still validating). Both launch surfaces — MCP `start_run` and
@@ -330,7 +332,9 @@ agent-deck drain-runs --release       # only if the install failed and the old d
   without killing that run.
 - A second concurrent `drain-runs` is refused (exit 1) without disturbing the
   active drain; an interrupted `drain-runs` releases its own drain.
-- With no daemon answering, `drain-runs` exits 0: there is nothing to drain.
+- With nothing listening on the loopback port (connection refused),
+  `drain-runs` exits 0: there is nothing to drain. Any other transport failure
+  — a redirect, a timeout, a reset — exits 1 and releases its own drain.
 - `agent-deck stop` (explicit stop) never waits for a drain. Runs it
   abandons, and crashes, are covered by the durable `died` wake above.
 

@@ -6,8 +6,8 @@
  *   agent-deck drain-runs --release
  *
  * Talks to the local daemon over its host-only channel (admin-secret bearer,
- * loopback). Acquisition closes run admission on both launch surfaces (grant
- * API and MCP `start_run`) and then waits — never canceling — until no live,
+ * always http://127.0.0.1:<backend port>, redirects refused). Acquisition
+ * closes run admission on both launch surfaces (grant API and MCP `start_run`) and then waits — never canceling — until no live,
  * finishing, or in-flight launch remains. Success (exit 0) leaves admission
  * closed until the daemon stops (or the bounded hold expires), so the caller
  * stops the daemon next. Timeout exits 1 with the remaining run ids and the
@@ -83,7 +83,17 @@ export function printDrainRunsUsage(write: (line: string) => void = console.log)
     Reopen run admission (for example after a failed install).`);
 }
 
+/**
+ * The only production target for the drain channel: the IPv4 loopback literal
+ * plus the configured backend port. `AGENT_DECK_HOST` is deliberately ignored —
+ * the admin-secret bearer must never leave this host.
+ */
+export function drainBackendUrl(): string {
+  return `http://127.0.0.1:${readCliBackendPort()}`;
+}
+
 export type DrainRunsDeps = {
+  /** Test-only override; production always uses {@link drainBackendUrl}. */
   backendUrl?: string;
   fetch?: typeof fetch;
   readSecret?: () => Promise<string | null>;
@@ -99,9 +109,8 @@ export type DrainRunsDeps = {
 type Resolved = Required<Omit<DrainRunsDeps, 'backendUrl'>> & { backendUrl: string };
 
 function resolve(deps: DrainRunsDeps): Resolved {
-  const host = process.env.AGENT_DECK_HOST ?? '127.0.0.1';
   return {
-    backendUrl: (deps.backendUrl ?? `http://${host}:${readCliBackendPort()}`).replace(/\/$/, ''),
+    backendUrl: (deps.backendUrl ?? drainBackendUrl()).replace(/\/$/, ''),
     fetch: deps.fetch ?? fetch,
     readSecret: deps.readSecret ?? readAdminSecret,
     sleep: deps.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
@@ -124,7 +133,30 @@ function resolve(deps: DrainRunsDeps): Resolved {
 
 type Reply = { status: number; body: { data?: unknown; error?: string; error_code?: string } };
 
+/** Nothing is listening on the loopback port: the daemon is not running. */
 class DaemonUnreachable extends Error {}
+/** Any other transport failure (redirect refused, timeout, reset): fail closed. */
+class DrainRequestFailed extends Error {}
+
+function isConnectionRefused(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth += 1) {
+    if ((current as { code?: unknown }).code === 'ECONNREFUSED') {
+      return true;
+    }
+    const nested = (current as { errors?: unknown }).errors;
+    if (Array.isArray(nested) && nested.some(isConnectionRefused)) {
+      return true;
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+function describeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message : '';
+  return cause && cause !== message ? `${message}: ${cause}` : message;
+}
 
 async function request(d: Resolved, secret: string, method: 'GET' | 'POST', path: string, payload?: unknown): Promise<Reply> {
   let response: Response;
@@ -136,10 +168,20 @@ async function request(d: Resolved, secret: string, method: 'GET' | 'POST', path
         ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}),
+      // Never follow a redirect: it would replay the admin-secret bearer to
+      // whatever host the Location names.
+      redirect: 'error',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
-    throw new DaemonUnreachable(error instanceof Error ? error.message : String(error));
+    if (isConnectionRefused(error)) {
+      throw new DaemonUnreachable(describeError(error));
+    }
+    throw new DrainRequestFailed(describeError(error));
+  }
+  if (response.status >= 300 && response.status < 400) {
+    // Defensive: a fetch that ignored `redirect: 'error'` must still not count as success.
+    throw new DrainRequestFailed(`unexpected redirect (HTTP ${response.status})`);
   }
   let body: Reply['body'] = {};
   try {
@@ -201,6 +243,10 @@ export async function runDrainRuns(args: string[], deps: DrainRunsDeps = {}): Pr
       }
       d.log('Agent Deck is not running; no daemon-managed runs to drain.');
       return 0;
+    }
+    if (error instanceof DrainRequestFailed) {
+      d.error(`[agent-deck] The drain channel request failed: ${error.message}`);
+      return 1;
     }
     throw error;
   }
@@ -287,6 +333,11 @@ async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: 
     if (error instanceof DaemonUnreachable && interrupted === false) {
       // The daemon went away mid-drain (stopped by someone else): nothing to hold.
       d.error(`[agent-deck] The daemon stopped answering during the drain (${error.message}).`);
+      return 1;
+    }
+    if (error instanceof DrainRequestFailed) {
+      await releaseOurs();
+      d.error(`[agent-deck] The drain channel request failed (${error.message}); released.`);
       return 1;
     }
     throw error;

@@ -18,7 +18,7 @@ import { DatabaseManager } from '../../backend/src/models/database';
 import { registerAgentRunRoutes } from '../../backend/src/routes/agent-runs';
 import { registerHttpPolicyHook } from '../../backend/src/trusted-session/policy-hook';
 import { TrustedSessionStore } from '../../backend/src/trusted-session/store';
-import { parseDrainRunsArgs, runDrainRuns, type DrainRunsDeps } from './drain-runs';
+import { drainBackendUrl, parseDrainRunsArgs, runDrainRuns, type DrainRunsDeps } from './drain-runs';
 
 const SECRET = 'cli-drain-admin-secret-0123456789abcdef01234567';
 const tmpDirs: string[] = [];
@@ -225,8 +225,76 @@ describe('agent-deck drain-runs (NOT-750)', () => {
   });
 
   it('treats a daemon that is not running as nothing to drain', async () => {
-    const cli = cliDeps('http://127.0.0.1:9');
+    // A port that was just bound and released: nothing listens (ECONNREFUSED).
+    const probe = Fastify();
+    await probe.listen({ host: '127.0.0.1', port: 0 });
+    const freePort = (probe.server.address() as { port: number }).port;
+    await probe.close();
+    const cli = cliDeps(`http://127.0.0.1:${freePort}`);
     expect(await runDrainRuns(['--timeout', '5'], cli.deps)).toBe(0);
     expect(cli.out.join('\n')).toContain('not running');
+  });
+
+  it('sends the admin secret only to the loopback backend port and refuses redirects', async () => {
+    const savedHost = process.env.AGENT_DECK_HOST;
+    const savedPort = process.env.AGENT_DECK_BACKEND_PORT;
+    process.env.AGENT_DECK_HOST = 'attacker.example';
+    process.env.AGENT_DECK_BACKEND_PORT = '48123';
+    try {
+      expect(drainBackendUrl()).toBe(`http://127.0.0.1:${48123}`);
+      const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+      const held = {
+        state: 'held',
+        drainId: 'drain-1',
+        remaining: [],
+        deadline: null,
+        holdExpiresAt: null,
+        lastOutcome: null,
+      };
+      const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        calls.push({ url: String(url), init });
+        return new Response(JSON.stringify({ data: held }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof fetch;
+      const { backendUrl: _ignored, ...base } = cliDeps('unused').deps;
+      const out: string[] = [];
+      expect(await runDrainRuns(['--timeout', '5'], { ...base, fetch: mockFetch, log: (l) => out.push(l) })).toBe(0);
+      expect(await runDrainRuns(['--release'], { ...base, fetch: mockFetch, log: (l) => out.push(l) })).toBe(0);
+      expect(calls.length).toBeGreaterThanOrEqual(2);
+      for (const call of calls) {
+        expect(new URL(call.url).origin).toBe('http://127.0.0.1:48123');
+        expect(call.init?.redirect).toBe('error');
+        expect((call.init?.headers as Record<string, string>).Authorization).toBe(`Bearer ${SECRET}`);
+      }
+    } finally {
+      if (savedHost === undefined) delete process.env.AGENT_DECK_HOST;
+      else process.env.AGENT_DECK_HOST = savedHost;
+      if (savedPort === undefined) delete process.env.AGENT_DECK_BACKEND_PORT;
+      else process.env.AGENT_DECK_BACKEND_PORT = savedPort;
+    }
+  });
+
+  it('fails closed on a redirect without replaying the admin secret to the redirect target', async () => {
+    const seenAuth: Array<string | undefined> = [];
+    const target = Fastify();
+    target.all('/*', async (request) => {
+      seenAuth.push(request.headers.authorization);
+      return { data: null };
+    });
+    apps.push(target);
+    await target.listen({ host: '127.0.0.1', port: 0 });
+    const targetPort = (target.server.address() as { port: number }).port;
+
+    const redirector = Fastify();
+    redirector.all('/*', async (request, reply) => reply.code(307).header('location', `http://127.0.0.1:${targetPort}${request.url}`).send());
+    apps.push(redirector);
+    await redirector.listen({ host: '127.0.0.1', port: 0 });
+    const redirectorPort = (redirector.server.address() as { port: number }).port;
+
+    const drain = cliDeps(`http://127.0.0.1:${redirectorPort}`);
+    expect(await runDrainRuns(['--timeout', '5'], drain.deps)).toBe(1);
+    expect(drain.err.join('\n')).toContain('request failed');
+    const release = cliDeps(`http://127.0.0.1:${redirectorPort}`);
+    expect(await runDrainRuns(['--release'], release.deps)).toBe(1);
+    expect(seenAuth).toEqual([]);
   });
 });
