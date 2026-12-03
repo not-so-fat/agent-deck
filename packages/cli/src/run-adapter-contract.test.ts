@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   claudeAllowedToolsForProfile,
+  claudeQueryPromptText,
   createClaudeAdapter,
   createCodexAdapter,
   createCursorAdapter,
@@ -34,6 +35,7 @@ import {
   type RunClient,
   type RunQueryFn,
   type RunQueryMessage,
+  type RunQueryPrompt,
 } from '@agent-deck/backend/agent-run';
 
 import type { McpLaunchPlan } from './mcp-launcher';
@@ -253,10 +255,10 @@ function makeClaudeCase(): ContractCase {
         // Drain; the launch record is the assertion surface.
       }
       const params = query.mock.calls[callIndex][0] as {
-        prompt: string;
+        prompt: RunQueryPrompt;
         options: Record<string, unknown>;
       };
-      return { client: 'claude', prompt: params.prompt, options: params.options };
+      return { client: 'claude', prompt: claudeQueryPromptText(params.prompt), options: params.options };
     },
     runArgs: (cwd, extra = []) => ['planner', '--client', 'claude', '--cwd', cwd, ...extra],
     runDeps: (cwd, homeDir) => {

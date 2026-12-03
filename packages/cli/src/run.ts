@@ -39,7 +39,9 @@ import {
   type RunQueryFn,
   type RunQueryMessage,
   type RunQueryOptions,
+  type RunQueryPrompt,
   type RunToolsProfile,
+  claudeQueryPromptText,
 } from '@agent-deck/backend/agent-run';
 import { normalizePlaybookPin, type PlaybookPin } from '@agent-deck/shared';
 
@@ -257,14 +259,14 @@ function sleep(ms: number): Promise<void> {
 function fakeQueryFromBehavior(behavior: RunFakeBehavior): RunQueryFn {
   const sessionId = behavior.sessionId ?? 'ses_fake';
   return async function* ({ prompt, options }: {
-    prompt: string;
+    prompt: RunQueryPrompt;
     options: RunQueryOptions;
   }): AsyncGenerator<RunQueryMessage> {
     if (behavior.recordOptionsPath) {
       fs.mkdirSync(path.dirname(behavior.recordOptionsPath), { recursive: true });
       fs.writeFileSync(
         behavior.recordOptionsPath,
-        `${JSON.stringify({ prompt, options }, null, 2)}\n`,
+        `${JSON.stringify({ prompt: claudeQueryPromptText(prompt), options }, null, 2)}\n`,
         'utf8',
       );
     }

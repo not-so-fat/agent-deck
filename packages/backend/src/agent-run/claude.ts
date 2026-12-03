@@ -18,6 +18,12 @@
  * requested profile's options and additionally requires trusted
  * same-profile provenance (a resumed SDK session must never keep another
  * profile's permissions).
+ *
+ * NOT-748: the brief goes in as SDK streaming input, held open until the
+ * session's real end (a `result` with no live background task), so every
+ * turn — including turns woken by background Bash/Monitor work long after
+ * the first result — still reaches `canUseTool`; see
+ * `createClaudeWorkerInput`.
  */
 import os from 'node:os';
 
@@ -68,7 +74,213 @@ export type RunQueryMessage = {
    * `tool_input`).
    */
   permission_denials?: Array<{ tool_name?: string; tool_use_id?: string; tool_input?: unknown }>;
+  /**
+   * `system`/`background_tasks_changed` level signal (NOT-748): every live
+   * background task after the change (REPLACE semantics).
+   */
+  tasks?: Array<{ task_id?: string; ambient?: boolean }>;
+  /**
+   * `system`/`session_state_changed` (NOT-748): the CLI's authoritative turn
+   * state. Only emitted when the worker env sets
+   * {@link CLAUDE_WORKER_SESSION_STATE_ENV}.
+   */
+  state?: string;
 };
+
+/**
+ * Worker env flag (NOT-748) that makes the CLI forward
+ * `system`/`session_state_changed` frames (`running` / `requires_action` /
+ * `idle`): the authoritative signal that a (wake) turn has started, emitted
+ * before any model output.
+ */
+export const CLAUDE_WORKER_SESSION_STATE_ENV = { CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' } as const;
+
+/**
+ * Minimal structural view of the SDK's streaming-input `SDKUserMessage`
+ * (NOT-748): the worker sends exactly one, carrying the brief.
+ */
+export type RunQueryUserMessage = {
+  type: 'user';
+  /**
+   * Empty, as the SDK's own string-prompt path writes it: the CLI assigns
+   * the session (fresh or `resume`).
+   */
+  session_id: '';
+  message: { role: 'user'; content: string };
+  parent_tool_use_id: null;
+};
+
+/**
+ * The prompt handed to the SDK (NOT-748): a streaming input that yields the
+ * brief, then stays open until {@link ClaudeWorkerInput.close}. `text` is
+ * the brief itself, for launch records and tests.
+ */
+export type RunQueryPrompt = AsyncIterable<RunQueryUserMessage> & { readonly text: string };
+
+/** The brief carried by a query prompt (a plain string or a worker input). */
+export function claudeQueryPromptText(prompt: string | RunQueryPrompt): string {
+  return typeof prompt === 'string' ? prompt : prompt.text;
+}
+
+/**
+ * How long the input stays open after the last live background task ends
+ * with no follow-up turn starting (NOT-748). A finished background task
+ * normally wakes the session at once (and the next `result` closes the
+ * input); this only bounds the case where no wake turn follows.
+ */
+export const CLAUDE_WORKER_INPUT_SETTLE_MS = 30_000;
+
+/**
+ * Streaming input for one worker session, with its shutdown condition
+ * (NOT-748).
+ *
+ * Root cause: with a single-string prompt the SDK closes the CLI's stdin as
+ * soon as it considers the first turn ended (the first `result` once the
+ * session is idle, or a 10-minute ceiling after it). Background work (a
+ * `run_in_background` Bash, a Monitor) keeps waking the CLI for more turns
+ * after that, and every `canUseTool` control request on those turns fails
+ * with "Stream closed" — surfacing as `permission_denials` the adapter
+ * records as `worker profile "edit" denied Bash`, although the policy
+ * allowed the call.
+ *
+ * The fix keeps stdin open with supported SDK streaming input until a
+ * `result` arrives while no background task is live — the session's real
+ * end. Every entry of the `background_tasks_changed` snapshot counts,
+ * ambient ones included: `ambient` only excludes a task from activity
+ * indicators, and a live-update watcher is ambient yet can still wake a
+ * turn. A `result` while background work is live keeps the stream alive, so
+ * the wake turns that follow still reach `canUseTool` (and its
+ * readonly/edit policy). When the last task ends outside a turn, the input
+ * closes after {@link CLAUDE_WORKER_INPUT_SETTLE_MS} unless a turn starts
+ * first. Turn start is observed from the CLI's authoritative
+ * `session_state_changed` `running`/`requires_action` (forwarding enabled by
+ * {@link CLAUDE_WORKER_SESSION_STATE_ENV}), from the per-turn `system/init`,
+ * or from any turn output — so a wake turn whose model startup is slow is
+ * never cut off by the settle timer.
+ * Once the input ends, the SDK still waits for the CLI's idle signal before
+ * closing stdin and for the subprocess to exit, so the run service's drain
+ * to EOF is unchanged.
+ */
+export type ClaudeWorkerInput = {
+  readonly prompt: RunQueryPrompt;
+  /** Feed every SDK message through here, in order. */
+  observe(message: RunQueryMessage): void;
+  /** End the input (idempotent): stream end, cancel, or shutdown condition. */
+  close(): void;
+  readonly closed: boolean;
+};
+
+export function createClaudeWorkerInput(
+  text: string,
+  options: { settleMs?: number } = {},
+): ClaudeWorkerInput {
+  const settleMs = options.settleMs ?? CLAUDE_WORKER_INPUT_SETTLE_MS;
+  let closed = false;
+  let release: () => void = () => {};
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let liveTasks = new Set<string>();
+  // A turn is in flight from the first turn's start until its `result`, and
+  // again from any later message that starts a turn until the next result.
+  let turnActive = true;
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearSettle = (): void => {
+    if (settleTimer !== undefined) {
+      clearTimeout(settleTimer);
+      settleTimer = undefined;
+    }
+  };
+  const close = (): void => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    clearSettle();
+    release();
+  };
+
+  const prompt: RunQueryPrompt = {
+    text,
+    async *[Symbol.asyncIterator]() {
+      yield {
+        type: 'user',
+        session_id: '',
+        message: { role: 'user', content: text },
+        parent_tool_use_id: null,
+      };
+      await released;
+    },
+  };
+
+  return {
+    prompt,
+    get closed() {
+      return closed;
+    },
+    close,
+    observe(message) {
+      if (closed) {
+        return;
+      }
+      const turnStarted = (): void => {
+        turnActive = true;
+        clearSettle();
+      };
+      const armSettleIfIdle = (): void => {
+        if (!turnActive && liveTasks.size === 0 && settleTimer === undefined) {
+          settleTimer = setTimeout(close, settleMs);
+          settleTimer.unref?.();
+        }
+      };
+      if (message.type === 'result') {
+        turnActive = false;
+        clearSettle();
+        if (liveTasks.size === 0) {
+          close();
+        }
+        return;
+      }
+      if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
+        // Level signal: replace the set with the full live snapshot. Ambient
+        // tasks stay in it — `ambient` is display-only, and a live-update
+        // watcher can still wake a later turn.
+        liveTasks = new Set(
+          (message.tasks ?? []).map((task, index) =>
+            task && typeof task.task_id === 'string' ? task.task_id : `#${index}`,
+          ),
+        );
+        if (liveTasks.size > 0) {
+          clearSettle();
+        } else {
+          armSettleIfIdle();
+        }
+        return;
+      }
+      if (message.type === 'system' && message.subtype === 'session_state_changed') {
+        if (message.state === 'running' || message.state === 'requires_action') {
+          // Authoritative: a (wake) turn has started, before any model output.
+          turnStarted();
+        } else if (message.state === 'idle') {
+          turnActive = false;
+          armSettleIfIdle();
+        }
+        return;
+      }
+      if (
+        (message.type === 'system' && message.subtype === 'init') ||
+        message.type === 'assistant' ||
+        message.type === 'user' ||
+        message.type === 'stream_event'
+      ) {
+        // A (wake) turn is running (the CLI emits `init` at every turn
+        // start): its `result` decides.
+        turnStarted();
+      }
+    },
+  };
+}
 
 /**
  * Minimal structural view of the SDK `canUseTool` permission handler (the
@@ -214,7 +426,8 @@ export function buildClaudeRunMcpServer(
 }
 
 export type RunQueryFn = (params: {
-  prompt: string;
+  /** Always a streaming worker input (NOT-748); see {@link createClaudeWorkerInput}. */
+  prompt: RunQueryPrompt;
   options: RunQueryOptions;
 }) => AsyncIterable<RunQueryMessage>;
 
@@ -358,13 +571,25 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
       // (`allowedTools` plus flag-layer allow/ask/deny rules — `allow`
       // pre-approves exact tools only, shell and edit writes route through
       // `ask`), and host-gated (`canUseTool` from the same policy).
+      // NOT-748: streaming input instead of a single-string prompt, so the
+      // CLI's stdin (and with it every `canUseTool` verdict) stays open
+      // across turns woken by background work; see createClaudeWorkerInput.
+      const input = createClaudeWorkerInput(args.prompt);
+      if (abortController) {
+        if (abortController.signal.aborted) {
+          input.close();
+        } else {
+          abortController.signal.addEventListener('abort', () => input.close(), { once: true });
+        }
+      }
       const stream = query({
-        prompt: args.prompt,
+        prompt: input.prompt,
         options: {
           cwd: args.cwd,
           // Replaces (not merges) the subprocess env: a full copy minus the
           // daemon-only secrets, plus the run's scratch dir as TMPDIR/TMP/TEMP.
-          env: runWorkerEnv(args.scratchDir),
+          // NOT-748: plus session-state forwarding (authoritative turn start).
+          env: { ...runWorkerEnv(args.scratchDir), ...CLAUDE_WORKER_SESSION_STATE_ENV },
           ...(args.resumeId ? { resume: args.resumeId } : {}),
           settingSources: [...CLAUDE_WORKER_SETTING_SOURCES],
           permissionMode: CLAUDE_WORKER_PERMISSION_MODE,
@@ -410,101 +635,107 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
         toolUseId ? `id:${toolUseId}` : `name:${toolName}`;
       const denialInputFor = (toolUseId: string | undefined): unknown =>
         toolUseId ? toolInputs.get(toolUseId)?.input : undefined;
-      for await (const message of stream) {
-        const sessionId =
-          typeof message.session_id === 'string' && message.session_id ? message.session_id : undefined;
-        const withSession = sessionId ? { sessionId } : {};
-        if (message.type === 'assistant' && typeof message.message === 'object') {
-          for (const block of message.message?.content ?? []) {
-            if (block.type === 'text' && typeof block.text === 'string') {
-              yield { kind: 'text', text: block.text, ...withSession };
-            } else if (block.type === 'tool_use' && typeof block.name === 'string') {
-              if (typeof block.id === 'string' && block.id && !toolInputs.has(block.id)) {
-                toolInputs.set(block.id, { name: block.name, input: block.input });
+      try {
+        for await (const message of stream) {
+          input.observe(message);
+          const sessionId =
+            typeof message.session_id === 'string' && message.session_id ? message.session_id : undefined;
+          const withSession = sessionId ? { sessionId } : {};
+          if (message.type === 'assistant' && typeof message.message === 'object') {
+            for (const block of message.message?.content ?? []) {
+              if (block.type === 'text' && typeof block.text === 'string') {
+                yield { kind: 'text', text: block.text, ...withSession };
+              } else if (block.type === 'tool_use' && typeof block.name === 'string') {
+                if (typeof block.id === 'string' && block.id && !toolInputs.has(block.id)) {
+                  toolInputs.set(block.id, { name: block.name, input: block.input });
+                }
+                yield { kind: 'tool', name: block.name, ...withSession };
               }
-              yield { kind: 'tool', name: block.name, ...withSession };
             }
-          }
-        } else if (message.type === 'system' && message.subtype === 'permission_denied') {
-          const toolName = typeof message.tool_name === 'string' ? message.tool_name : 'unknown';
-          const toolUseId =
-            typeof message.tool_use_id === 'string' ? message.tool_use_id : undefined;
-          const key = denialKey(toolUseId, toolName);
-          if (!seenDenials.has(key) && !pendingDenials.has(key)) {
-            const reason =
-              (typeof message.decision_reason === 'string' && message.decision_reason) ||
-              (typeof message.message === 'string' && message.message) ||
-              `worker profile "${args.tools}" denied ${toolName}`;
-            pendingDenials.set(key, {
-              toolName,
-              toolUseId,
-              reason,
-              ...(sessionId ? { sessionId } : {}),
-            });
-          }
-        } else if (message.type === 'result') {
-          const authoritative = new Map<
-            string,
-            { toolName: string; toolUseId: string | undefined; input: unknown }
-          >();
-          for (const denial of message.permission_denials ?? []) {
-            const entry =
-              typeof denial === 'object' && denial !== null
-                ? (denial as { tool_name?: unknown; tool_use_id?: unknown; tool_input?: unknown })
-                : null;
-            const toolName =
-              entry && typeof entry.tool_name === 'string' ? entry.tool_name : 'unknown';
+          } else if (message.type === 'system' && message.subtype === 'permission_denied') {
+            const toolName = typeof message.tool_name === 'string' ? message.tool_name : 'unknown';
             const toolUseId =
-              entry && typeof entry.tool_use_id === 'string' ? entry.tool_use_id : undefined;
+              typeof message.tool_use_id === 'string' ? message.tool_use_id : undefined;
             const key = denialKey(toolUseId, toolName);
-            if (!seenDenials.has(key) && !authoritative.has(key)) {
-              authoritative.set(key, { toolName, toolUseId, input: entry?.tool_input });
+            if (!seenDenials.has(key) && !pendingDenials.has(key)) {
+              const reason =
+                (typeof message.decision_reason === 'string' && message.decision_reason) ||
+                (typeof message.message === 'string' && message.message) ||
+                `worker profile "${args.tools}" denied ${toolName}`;
+              pendingDenials.set(key, {
+                toolName,
+                toolUseId,
+                reason,
+                ...(sessionId ? { sessionId } : {}),
+              });
             }
-          }
-          // Pending frames first (arrival order), enriched by their
-          // authoritative twins; then authoritative-only records.
-          for (const [key, pending] of pendingDenials) {
-            if (seenDenials.has(key)) {
-              continue;
+          } else if (message.type === 'result') {
+            const authoritative = new Map<
+              string,
+              { toolName: string; toolUseId: string | undefined; input: unknown }
+            >();
+            for (const denial of message.permission_denials ?? []) {
+              const entry =
+                typeof denial === 'object' && denial !== null
+                  ? (denial as { tool_name?: unknown; tool_use_id?: unknown; tool_input?: unknown })
+                  : null;
+              const toolName =
+                entry && typeof entry.tool_name === 'string' ? entry.tool_name : 'unknown';
+              const toolUseId =
+                entry && typeof entry.tool_use_id === 'string' ? entry.tool_use_id : undefined;
+              const key = denialKey(toolUseId, toolName);
+              if (!seenDenials.has(key) && !authoritative.has(key)) {
+                authoritative.set(key, { toolName, toolUseId, input: entry?.tool_input });
+              }
             }
-            seenDenials.add(key);
-            const twin = authoritative.get(key);
-            authoritative.delete(key);
+            // Pending frames first (arrival order), enriched by their
+            // authoritative twins; then authoritative-only records.
+            for (const [key, pending] of pendingDenials) {
+              if (seenDenials.has(key)) {
+                continue;
+              }
+              seenDenials.add(key);
+              const twin = authoritative.get(key);
+              authoritative.delete(key);
+              yield {
+                kind: 'denial',
+                target: claudeDenialTargetForInput(
+                  pending.toolName,
+                  twin?.input ?? denialInputFor(pending.toolUseId),
+                ),
+                reason: pending.reason.slice(0, 500),
+                denialKind: claudeDenialKindForTool(pending.toolName),
+                ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
+              };
+            }
+            pendingDenials.clear();
+            for (const [key, record] of authoritative) {
+              if (seenDenials.has(key)) {
+                continue;
+              }
+              seenDenials.add(key);
+              yield {
+                kind: 'denial',
+                target: claudeDenialTargetForInput(
+                  record.toolName,
+                  record.input ?? denialInputFor(record.toolUseId),
+                ),
+                reason: `worker profile "${args.tools}" denied ${record.toolName}`.slice(0, 500),
+                denialKind: claudeDenialKindForTool(record.toolName),
+                ...(sessionId ? { sessionId } : {}),
+              };
+            }
             yield {
-              kind: 'denial',
-              target: claudeDenialTargetForInput(
-                pending.toolName,
-                twin?.input ?? denialInputFor(pending.toolUseId),
-              ),
-              reason: pending.reason.slice(0, 500),
-              denialKind: claudeDenialKindForTool(pending.toolName),
-              ...(pending.sessionId ? { sessionId: pending.sessionId } : {}),
+              kind: 'result',
+              subtype: message.subtype ?? '',
+              result: message.result,
+              ...withSession,
             };
           }
-          pendingDenials.clear();
-          for (const [key, record] of authoritative) {
-            if (seenDenials.has(key)) {
-              continue;
-            }
-            seenDenials.add(key);
-            yield {
-              kind: 'denial',
-              target: claudeDenialTargetForInput(
-                record.toolName,
-                record.input ?? denialInputFor(record.toolUseId),
-              ),
-              reason: `worker profile "${args.tools}" denied ${record.toolName}`.slice(0, 500),
-              denialKind: claudeDenialKindForTool(record.toolName),
-              ...(sessionId ? { sessionId } : {}),
-            };
-          }
-          yield {
-            kind: 'result',
-            subtype: message.subtype ?? '',
-            result: message.result,
-            ...withSession,
-          };
         }
+      } finally {
+        // The CLI exited (or the consumer stopped): never leave the input open.
+        input.close();
       }
       // No result arrived (the stream was cut short): flush whatever was
       // observed so the refusals are still recorded.
