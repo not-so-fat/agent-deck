@@ -197,9 +197,13 @@ is never an empty success: it writes a `failed` result whose `result` is
 and the run ends `error` (`CODEX_NO_FINAL_MESSAGE`). `meta.json` (`agent-run/records.ts` `RunMeta`) holds
 `runId`, `deck`, `client`, `tools`, `cwd`, `canonicalCwd` (realpath of `cwd`
 at launch), `pid`, `startedAt`, `state` (`running`|`ended`|`error`), plus
-`sessionId` once known, `trustOverride` only when the launch bypassed a client
-workspace-trust guard, and `resumedFrom` (`runId`, `sessionId`, `tools` of the
-run that started the session) only on a codex resume.
+`sessionId` once known (a resume records its resume id at launch),
+`trustOverride` only when the launch bypassed a client
+workspace-trust guard, `resumedFrom` (`runId`, `sessionId`, `tools` of the
+run that started the session) only on a codex resume, and `wakeTarget` only
+on a run started with a terminal wake (NOT-750). New fields are only ever
+added; existing ones keep their names and meaning, so external readers of
+`meta.json` (for example agent-box's `wait-run.sh`) keep working.
 `agent-deck run status` (`agent-run/records.ts` `RunStatusInfo`) reports `runId`,
 `deck`, `client`, `state` (`running`|`ended`|`error`|`died` — a `running` meta
 whose pid is gone reads as `died`), `sessionId`, `startedAt`, `lastLogTs`,
@@ -219,6 +223,116 @@ planner/Codex runs on one workstation (2026-10-12), each ending `ended`:
 `running` at ~42–44s and the two short runs read `ended` by ~67–71s, so their
 ends were seen within one 30-second poll. For the long run only the end time
 (196.119s) was recorded, not the poll that first read `ended`.
+
+## Terminal run wakes for leaders (NOT-750)
+
+An agent-box leader that delegates with `start_run` can be woken when the run
+reaches a terminal state, even if the leader or the Agent Deck daemon
+restarted in between. Opt-in per run; ordinary callers are unchanged.
+
+**Opt-in.** `start_run` (trusted-session MCP only) accepts an optional
+`wakeTarget`: exactly 64 lowercase hex characters, an opaque per-leader id
+the host (agent-box) provisions. Any other value — uppercase, wrong length,
+non-string — is rejected before launch, with nothing recorded. The grant HTTP
+API (`POST /api/agent-runs`) does not accept it. The target is stored
+privately on the run record (`meta.json` `wakeTarget`) and is never returned
+by `get_run`, run status, or events. It changes nothing about the run's
+starter, deck, workspace, or read/cancel scope. A transient MCP session id or
+the shared cwd cannot identify a leader across restarts; the target can.
+
+**Durable intent.** Before the worker starts (after every launch gate) the
+service writes `$AGENT_DECK_HOME/run-wake/pending/<runId>.json`
+(`{ v, runId, wakeTarget, createdAt }`, fsynced, mode 0600) and then the run
+record. A rejected launch leaves no entry; a launch that throws removes it.
+
+**Dispatch.** One dispatcher in the daemon (`agent-run/wake.ts`) runs a pass at
+startup — after restart reconciliation — then every 5 seconds, plus at once
+when a run finishes in-process. It reads only the pending directory, never
+the run history. An entry is delivered only when the run's **persisted**
+`meta.json` `state` is terminal: `ended`, `error`, `died`, or `canceled`. A
+run abandoned by a crash, `agent-deck stop`, or an out-of-band kill stays
+`running` on disk until the next daemon start reconciles it to `died`
+(`endedAt` is not required and is not written); that `died` record is then
+delivered like any other. `get_run` on a reconciled run still reports the
+last known provider `sessionId` (a resumed run records its resume id at
+launch), so the leader can resume explicitly with `resumeSessionId`. Runs
+started before this change, or without `wakeTarget`, have no entry and keep
+manual reconciliation (`get_run` polling).
+
+At most 4 hooks run at once, each bounded to 10 seconds (the hook's process
+group is killed at the timeout). A hook failure never affects the run record.
+An entry that cannot be parsed, whose run record never appeared, or whose
+record does not carry the same `wakeTarget` is dropped (logged) after 10
+minutes or at once for a mismatch, so it never blocks other entries.
+
+### Hook contract (for agent-box)
+
+Host setup, owned by the host installer, not by Agent Deck:
+
+1. Install an executable hook anywhere on the host.
+2. Write its absolute path, on one line, to `$AGENT_DECK_HOME/run-wake/hook`
+   (default `~/.agent-deck/run-wake/hook`). The file is re-read at every
+   dispatch, so installing or replacing the hook needs no daemon restart.
+   Missing file, a relative path, or a non-executable target: every wake
+   stays pending.
+
+Invocation: executed directly (never through a shell), argv exactly
+`<wakeTarget> <runId>`, stdin/stdout/stderr closed, cwd
+`$AGENT_DECK_HOME/run-wake`. No prompt, log, or result payload is passed; the
+hook reads what it needs through the leader's own `get_run`. The environment
+is minimal — `PATH`, `HOME`, `AGENT_DECK_HOME`, and `LANG`/`LC_ALL`/`TZ`/
+`USER`/`LOGNAME` when set — and never includes the daemon's or any worker's
+credential environment.
+
+| Hook exit | Meaning | Deck does |
+|---|---|---|
+| `0` | Consumed: delivered, deliberately suppressed (for example an unknown or retired target), or a duplicate receipt | Removes the pending entry (atomic unlink) |
+| `75` (EX_TEMPFAIL) | Leader offline | Keeps the entry; retries on the next 5 s pass |
+| any other code, a signal, a spawn failure, or the 10 s timeout | Failure | Keeps the entry; retries with exponential backoff (5 s doubling, capped at 5 minutes; reset on daemon restart) |
+
+**Idempotency and at-most-once are the hook's job.** Deck delivers
+at-least-once: an ambiguous delivery — the hook delivered but timed out, or
+the daemon died after the hook exited 0 but before the entry was removed —
+is retried with the same `<wakeTarget> <runId>`. The hook must record
+receipts by run id and answer a repeat with exit 0 without waking the leader
+again. It must also validate the target against its own local registry
+(Deck does not know which targets are live) and exit 0 to suppress a target
+it does not recognize.
+
+### Planned restarts: `agent-deck drain-runs`
+
+The daemon owns each run's adapter stdout and canonical log writes, so a
+daemon restart cannot keep a run alive: it is reconciled `died`. Before a
+planned restart, drain first:
+
+```sh
+agent-deck drain-runs --timeout 600   # exit 0: drained; admission stays closed
+agent-deck stop && <install> && agent-deck start
+agent-deck drain-runs --release       # only if the install failed and the old daemon keeps running
+```
+
+- Host-only channel: `GET|POST /api/agent-run-drain` and
+  `POST /api/agent-run-drain/release`, admin-secret bearer
+  (`~/.agent-deck/admin-secret`) from a loopback peer. Dashboard cookies, run
+  grants, MCP sessions, and remote peers are refused.
+- Acquisition closes daemon-managed run admission first, then observes live
+  runs, runs still finishing their post-run handling, and in-flight launches
+  (admitted, still validating). Both launch surfaces — MCP `start_run` and
+  grant `POST /api/agent-runs` — then fail with `503 RUNS_DRAINING`, recording
+  nothing. Independent `agent-deck run` CLI processes are not daemon-managed
+  and are not drained.
+- Nothing is canceled; runs finish naturally. Zero live runs succeeds at once.
+- Success holds admission closed until the daemon stops, or until the hold
+  expires (`--hold`, default 15 minutes, max 1 hour) so an abandoned restart
+  cannot block runs forever.
+- `--timeout` expiry exits 1, prints the remaining run ids, and the daemon
+  reopens admission. A deploy started from inside a run therefore times out
+  without killing that run.
+- A second concurrent `drain-runs` is refused (exit 1) without disturbing the
+  active drain; an interrupted `drain-runs` releases its own drain.
+- With no daemon answering, `drain-runs` exits 0: there is nothing to drain.
+- `agent-deck stop` (explicit stop) never waits for a drain. Runs it
+  abandons, and crashes, are covered by the durable `died` wake above.
 
 ## Fail-closed modes and remedies
 
