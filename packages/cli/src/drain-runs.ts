@@ -268,18 +268,22 @@ async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: 
   // daemon retires a released id, so a delayed acquisition that lands after
   // the release is refused instead of closing admission.
   const drainId = newDrainId();
-  const releaseOurs = async (): Promise<void> => {
+  const releaseOurs = async (): Promise<string> => {
     for (let attempt = 0; attempt < RELEASE_ATTEMPTS; attempt += 1) {
       try {
-        await request(d, secret, 'POST', '/api/agent-run-drain/release', { drainId });
-        return;
-      } catch (error) {
-        if (error instanceof DaemonUnreachable) {
-          return;
+        const reply = await request(d, secret, 'POST', '/api/agent-run-drain/release', { drainId });
+        const status = statusOf(reply);
+        if (reply.status === 200 && status && status.drainId !== drainId) {
+          return 'own drain released';
         }
-        // Transient failure: retry; the daemon reopens admission itself at the deadline.
+      } catch {
+        // An unconfirmed response leaves the same cleanup safe to retry.
+      }
+      if (attempt + 1 < RELEASE_ATTEMPTS) {
+        await d.sleep(d.pollMs);
       }
     }
+    return `cleanup unconfirmed for ${drainId}; check the daemon before restarting`;
   };
 
   let acquired: Reply;
@@ -292,8 +296,7 @@ async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: 
   } catch (error) {
     if (error instanceof DrainRequestFailed) {
       // The daemon may have accepted the acquisition before the response was lost.
-      await releaseOurs();
-      d.error(`[agent-deck] The drain channel request failed (${error.message}); released.`);
+      d.error(`[agent-deck] The drain channel request failed (${error.message}); ${await releaseOurs()}.`);
       return 1;
     }
     throw error;
@@ -307,8 +310,7 @@ async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: 
     return 1;
   }
   if (acquired.status !== 200 || !first || first.drainId !== drainId) {
-    await releaseOurs();
-    d.error(`[agent-deck] Could not start the drain: ${describeFailure(acquired)}; released.`);
+    d.error(`[agent-deck] Could not start the drain: ${describeFailure(acquired)}; ${await releaseOurs()}.`);
     return 1;
   }
 
@@ -343,21 +345,18 @@ async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: 
         return 1;
       }
       if (interrupted) {
-        await releaseOurs();
-        d.error('[agent-deck] Interrupted; drain released and run admission reopened.');
+        d.error(`[agent-deck] Interrupted; ${await releaseOurs()}.`);
         return 130;
       }
       if (d.now() > giveUpAt) {
-        await releaseOurs();
-        d.error(`[agent-deck] Drain did not settle; released. Still running: ${status.remaining.join(', ') || '(none)'}`);
+        d.error(`[agent-deck] Drain did not settle; ${await releaseOurs()}. Still running: ${status.remaining.join(', ') || '(none)'}`);
         return 1;
       }
       await d.sleep(d.pollMs);
       const reply = await request(d, secret, 'GET', '/api/agent-run-drain');
       const next = statusOf(reply);
       if (reply.status !== 200 || !next) {
-        await releaseOurs();
-        d.error(`[agent-deck] Lost the drain status: ${describeFailure(reply)}; released.`);
+        d.error(`[agent-deck] Lost the drain status: ${describeFailure(reply)}; ${await releaseOurs()}.`);
         return 1;
       }
       status = next;
@@ -369,8 +368,7 @@ async function drain(d: Resolved, secret: string, timeoutSec: number, holdSec?: 
       return 1;
     }
     if (error instanceof DrainRequestFailed) {
-      await releaseOurs();
-      d.error(`[agent-deck] The drain channel request failed (${error.message}); released.`);
+      d.error(`[agent-deck] The drain channel request failed (${error.message}); ${await releaseOurs()}.`);
       return 1;
     }
     throw error;

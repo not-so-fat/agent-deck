@@ -343,6 +343,40 @@ describe('agent-deck drain-runs (NOT-750)', () => {
       });
     }
 
+    for (const failedReleases of [2, 3]) {
+      it(`requires a confirmed release after ${failedReleases} failed cleanup requests`, async () => {
+        const d = await daemon();
+        const lossy = losingFetch('reset');
+        let releases = 0;
+        const flaky = (async (url: string | URL | Request, init?: RequestInit) => {
+          if (new URL(String(url)).pathname.endsWith('/release')) {
+            releases += 1;
+            if (releases <= failedReleases) {
+              return releases === 1
+                ? new Response(null, { status: 500 })
+                : new Response('invalid response', { status: 200 });
+            }
+          }
+          return lossy.wrapped(url, init);
+        }) as typeof fetch;
+
+        const cli = cliDeps(d.backendUrl, { fetch: flaky });
+        expect(await runDrainRuns(['--timeout', '600'], cli.deps)).toBe(1);
+        expect(releases).toBe(3);
+        if (failedReleases === 2) {
+          expect(await d.status()).toMatchObject({
+            state: 'open',
+            lastOutcome: { drainId: lossy.sentIds[0], result: 'released' },
+          });
+          expect(cli.err.join('\n')).toContain('own drain released');
+        } else {
+          expect(await d.status()).toMatchObject({ state: 'held', drainId: lossy.sentIds[0] });
+          expect(cli.err.join('\n')).toContain(`cleanup unconfirmed for ${lossy.sentIds[0]}`);
+          expect(cli.err.join('\n')).not.toContain('released');
+        }
+      });
+    }
+
     it("never releases another operator's drain after losing its own acquisition response", async () => {
       const d = await daemon();
       const run = await d.launchRun();
