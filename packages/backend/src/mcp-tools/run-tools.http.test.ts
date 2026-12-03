@@ -155,12 +155,20 @@ describe('MCP agent run tools (NOT-539)', () => {
     }
   });
 
-  async function setup(options: { steps?: () => Step[] } = {}) {
+  async function setup(
+    options: {
+      steps?: () => Step[];
+      /** NOT-750: seed the Agent Deck home before the routes reconcile it. */
+      seed?: (input: { home: string; deckA: { id: string; name: string } }) => void;
+      wake?: { intervalMs?: number; hookTimeoutMs?: number };
+    } = {},
+  ) {
     const db = new DatabaseManager(':memory:');
     const deckA = await db.createDeck({ name: 'alpha' });
     const deckB = await db.createDeck({ name: 'beta' });
     const store = new TrustedSessionStore(db.getSqliteDatabase());
     const home = makeDir('ad-mcp-run-home-');
+    options.seed?.({ home, deckA });
 
     const starts: AdapterStartArgs[] = [];
     const steps = options.steps ?? successSteps;
@@ -224,7 +232,11 @@ describe('MCP agent run tools (NOT-539)', () => {
     await fastify.register(registerDeckRoutes, { prefix: '/api/decks', storeWriter: { writeDeck: async () => {} } });
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
-    await fastify.register(registerAgentRunRoutes, { prefix: '/api', service });
+    await fastify.register(registerAgentRunRoutes, {
+      prefix: '/api',
+      service,
+      ...(options.wake ? { wake: { ...options.wake, log: () => {} } } : {}),
+    });
     await fastify.listen({ port: 0, host: '127.0.0.1' });
     servers.push(fastify);
     const address = fastify.server.address();
@@ -809,6 +821,175 @@ describe('MCP agent run tools (NOT-539)', () => {
         workspaceDefault: bindingAfter.data.workspace_default_deck_id,
         useJson: 'absent',
       }),
+    );
+  });
+
+  // NOT-750: terminal wakes for the initiating leader.
+  const WAKE_TARGET = 'c0ffee'.padEnd(64, '0');
+  const WAKE_HOOK = `#!/bin/sh
+printf '%s %s %s\n' "$#" "$1" "$2" >> "$AGENT_DECK_HOME/wakes.log"
+exit 0
+`;
+
+  function installWakeHook(home: string): void {
+    const hookPath = path.join(makeDir('ad-mcp-wake-hook-'), 'wake hook');
+    fs.writeFileSync(hookPath, WAKE_HOOK, { mode: 0o755 });
+    fs.mkdirSync(path.join(home, 'run-wake'), { recursive: true });
+    fs.writeFileSync(path.join(home, 'run-wake', 'hook'), `${hookPath}\n`);
+  }
+
+  function wakes(home: string): string[] {
+    try {
+      return fs.readFileSync(path.join(home, 'wakes.log'), 'utf8').trim().split('\n').filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  function pendingWakes(home: string): string[] {
+    try {
+      return fs.readdirSync(path.join(home, 'run-wake', 'pending')).sort();
+    } catch {
+      return [];
+    }
+  }
+
+  async function eventually(done: () => boolean, timeoutMs = 5000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!done()) {
+      if (Date.now() > deadline) {
+        throw new Error('timed out waiting for condition');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it('NOT-750: start_run wakeTarget reaches only the private run record; malformed values reject before launch; legacy starts are unchanged', async () => {
+    const ctx = await setup({ wake: { intervalMs: 20 } });
+    installWakeHook(ctx.home);
+    const wt = worktree();
+    const session = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+    const runtimeSessionId = ctx.store.findActiveRuntimeSessionByMcpSessionId(session.id)?.sessionId;
+
+    // Malformed targets fail schema validation before any launch or queue write.
+    for (const wakeTarget of ['A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), 42, '', `${'a'.repeat(63)}\n`]) {
+      const rejected = await rawCall(ctx, session, 'start_run', { client: 'claude', prompt: 'p', wakeTarget });
+      expect(rejected.isError, String(wakeTarget)).toBe(true);
+      expect(rejected.text).toContain('wakeTarget');
+    }
+    // The backend route enforces the same strict schema for a direct caller.
+    const direct = await fetch(`${ctx.backendUrl}/api/trusted-session/agent-runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', [AGENT_DECK_SESSION_HEADER]: runtimeSessionId ?? '' },
+      body: JSON.stringify({ client: 'claude', prompt: 'p', wakeTarget: 'nope' }),
+    });
+    expect(direct.status).toBe(400);
+    expect(await direct.json()).toMatchObject({ error_code: 'INVALID_REQUEST' });
+    expect(ctx.launch).not.toHaveBeenCalled();
+    expect(ctx.createAdapter).not.toHaveBeenCalled();
+    expect(pendingWakes(ctx.home)).toEqual([]);
+
+    // Opted in: the target is stored privately; scope stays the session's.
+    const opted = await startRun(ctx, session, { wakeTarget: WAKE_TARGET });
+    expect(ctx.launch.mock.calls[0][0]).toEqual({
+      deckRef: ctx.deckA.id,
+      client: 'claude',
+      cwd: wt,
+      prompt: 'do the thing',
+      tools: 'readonly',
+      trustedBinding: { deckId: ctx.deckA.id },
+      startedBySessionId: runtimeSessionId,
+      wakeTarget: WAKE_TARGET,
+    });
+    const optedStatus = await untilTerminal(ctx, session, opted);
+    expect(optedStatus).toMatchObject({ runId: opted, deckId: ctx.deckA.id, state: 'ended' });
+    expect(JSON.stringify(optedStatus)).not.toContain(WAKE_TARGET);
+    const meta = JSON.parse(fs.readFileSync(path.join(ctx.home, 'runs', opted, 'meta.json'), 'utf8'));
+    expect(meta).toMatchObject({
+      runId: opted,
+      deck: ctx.deckA.id,
+      cwd: wt,
+      state: 'ended',
+      startedBySessionId: runtimeSessionId,
+      wakeTarget: WAKE_TARGET,
+    });
+    await eventually(() => wakes(ctx.home).length === 1 && pendingWakes(ctx.home).length === 0);
+    expect(wakes(ctx.home)).toEqual([`2 ${WAKE_TARGET} ${opted}`]);
+
+    // Legacy/default callers: no target recorded, nothing queued, same run tools.
+    const legacy = await startRun(ctx, session);
+    const legacyStatus = await untilTerminal(ctx, session, legacy);
+    expect(legacyStatus.state).toBe('ended');
+    expect(ctx.launch.mock.calls[1][0]).not.toHaveProperty('wakeTarget');
+    const legacyMeta = JSON.parse(fs.readFileSync(path.join(ctx.home, 'runs', legacy, 'meta.json'), 'utf8'));
+    expect(legacyMeta).not.toHaveProperty('wakeTarget');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(wakes(ctx.home)).toEqual([`2 ${WAKE_TARGET} ${opted}`]);
+    expect(pendingWakes(ctx.home)).toEqual([]);
+  });
+
+  it('NOT-750: abrupt daemon loss — an opted-in running record wakes exactly once as died and get_run keeps the resume id', async () => {
+    const wt = worktree();
+    const runId = 'run-20261203T181132-0a1b2c';
+    const deadPid = spawnSync(process.execPath, ['-e', '']).pid ?? 999_999;
+    const ctx = await setup({
+      wake: { intervalMs: 20 },
+      seed: ({ home, deckA }) => {
+        // What the old daemon left behind: `running`, owner gone, no terminal
+        // log line, no endedAt, a provider session id, and the queued wake.
+        const dir = path.join(home, 'runs', runId);
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(
+          path.join(dir, 'meta.json'),
+          JSON.stringify({
+            runId,
+            deck: deckA.id,
+            deckName: deckA.name,
+            client: 'claude',
+            tools: 'edit',
+            cwd: wt,
+            canonicalCwd: wt,
+            pid: deadPid,
+            startedAt: '2026-12-03T18:00:00.000Z',
+            state: 'running',
+            sessionId: 'ses_resume_me',
+            startedBySessionId: 'old-runtime-session',
+            wakeTarget: WAKE_TARGET,
+          }),
+        );
+        fs.writeFileSync(
+          path.join(dir, 'run.jsonl'),
+          `${JSON.stringify({ t: 'text', ts: '2026-12-03T18:00:01.000Z', text: 'half way' })}\n`,
+        );
+        fs.mkdirSync(path.join(home, 'run-wake', 'pending'), { recursive: true });
+        fs.writeFileSync(
+          path.join(home, 'run-wake', 'pending', `${runId}.json`),
+          JSON.stringify({ v: 1, runId, wakeTarget: WAKE_TARGET, createdAt: '2026-12-03T18:00:00.000Z' }),
+        );
+        installWakeHook(home);
+      },
+    });
+
+    // Startup reconciliation persisted `died`; the startup dispatch woke the leader.
+    await eventually(() => wakes(ctx.home).length >= 1 && pendingWakes(ctx.home).length === 0);
+    const meta = JSON.parse(fs.readFileSync(path.join(ctx.home, 'runs', runId, 'meta.json'), 'utf8'));
+    expect(meta.state).toBe('died');
+    expect(meta.endedAt).toBeUndefined();
+    expect(meta.sessionId).toBe('ses_resume_me');
+
+    // The restarted leader reads the run through the ordinary tool.
+    const session = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+    const read = await call(ctx, session, 'get_run', { runId });
+    expect(read.isError, JSON.stringify(read.data)).toBe(false);
+    expect(read.data).toMatchObject({ runId, state: 'died', sessionId: 'ses_resume_me' });
+
+    // Several more dispatcher ticks: still exactly one notification.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(wakes(ctx.home)).toEqual([`2 ${WAKE_TARGET} ${runId}`]);
+    expect(ctx.launch).not.toHaveBeenCalled();
+    console.info(
+      'NOT-750 restart receipt',
+      JSON.stringify({ runId, state: read.data.state, sessionId: read.data.sessionId, notifications: wakes(ctx.home).length }),
     );
   });
 });

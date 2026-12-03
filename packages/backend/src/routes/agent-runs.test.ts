@@ -13,9 +13,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 import Fastify from 'fastify';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  AGENT_DECK_SESSION_HEADER,
   AGENT_RUN_PROMPT_MAX_CHARS,
   AGENT_RUN_REQUEST_BODY_LIMIT_BYTES,
   AgentRunCapabilitiesResponseSchema,
@@ -162,6 +163,8 @@ type BuildOptions = {
   restartOf?: App;
   /** NOT-486: Git finalizer (counting runner, pause seams). */
   finalizer?: GitFinalizer;
+  /** NOT-750: drain poll cadence. */
+  admission?: { pollMs?: number };
 };
 
 async function buildApp(options: BuildOptions = {}) {
@@ -194,6 +197,7 @@ async function buildApp(options: BuildOptions = {}) {
     prefix: '/api',
     service,
     ...(options.finalizer ? { finalizer: options.finalizer } : {}),
+    ...(options.admission ? { admission: options.admission } : {}),
   });
   await fastify.ready();
   apps.push(fastify);
@@ -2013,5 +2017,253 @@ describe('finalization restart recovery (NOT-486)', () => {
       state: 'finalized',
       commit,
     });
+  });
+});
+
+describe('operator run drain before a planned restart (NOT-750)', () => {
+  const ADMIN_SECRET = 'drain-admin-secret-0123456789abcdef0123456789';
+  let savedSecret: string | undefined;
+
+  beforeEach(() => {
+    savedSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+    process.env.AGENT_DECK_ADMIN_SECRET = ADMIN_SECRET;
+  });
+
+  afterEach(() => {
+    if (savedSecret === undefined) {
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
+    } else {
+      process.env.AGENT_DECK_ADMIN_SECRET = savedSecret;
+    }
+  });
+
+  const operator = { authorization: `Bearer ${ADMIN_SECRET}` };
+
+  function drain(app: App, payload: Record<string, unknown>, headers: Record<string, string> = operator, remoteAddress?: string) {
+    return app.fastify.inject({
+      method: 'POST',
+      url: '/api/agent-run-drain',
+      headers,
+      payload,
+      ...(remoteAddress ? { remoteAddress } : {}),
+    });
+  }
+
+  async function drainStatus(app: App) {
+    const response = await app.fastify.inject({ method: 'GET', url: '/api/agent-run-drain', headers: operator });
+    expect(response.statusCode, response.body).toBe(200);
+    return response.json().data as {
+      state: string;
+      drainId: string | null;
+      remaining: string[];
+      lastOutcome: { drainId: string; result: string; remaining: string[] } | null;
+    };
+  }
+
+  function release(app: App, drainId?: string) {
+    return app.fastify.inject({
+      method: 'POST',
+      url: '/api/agent-run-drain/release',
+      headers: operator,
+      payload: drainId ? { drainId } : {},
+    });
+  }
+
+  /** A trusted MCP session (launch deck + workspace) on the same daemon. */
+  function sessionStart(app: App, extra: Record<string, unknown> = {}) {
+    const session = app.sessions.createRuntimeSession({ deckId: app.deckA.id, executionWorkspace: app.cwdA });
+    return app.fastify.inject({
+      method: 'POST',
+      url: '/api/trusted-session/agent-runs',
+      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+      payload: { client: 'codex', prompt: PROMPT_SENTINEL, ...extra },
+    });
+  }
+
+  it('registers the drain channel under the admin-secret policy', () => {
+    expect(resolveRoutePolicy('GET', '/api/agent-run-drain')).toBe('requireTrustedWriter');
+    expect(resolveRoutePolicy('POST', '/api/agent-run-drain')).toBe('requireTrustedWriter');
+    expect(resolveRoutePolicy('POST', '/api/agent-run-drain/release')).toBe('requireTrustedWriter');
+  });
+
+  it('denies every caller that is not the host operator and leaves admission open', async () => {
+    const app = await buildApp();
+    const session = app.sessions.createRuntimeSession({ deckId: app.deckA.id, executionWorkspace: app.cwdA });
+    const denied: Array<{ label: string; headers: Record<string, string>; remoteAddress?: string }> = [
+      { label: 'anonymous', headers: {} },
+      { label: 'wrong secret', headers: bearer('not-the-admin-secret-0123456789abcdef') },
+      { label: 'run grant', headers: bearer(app.runGrant.token) },
+      { label: 'dashboard cookie', headers: dashboardAuthHeaders(app.sessions) },
+      { label: 'agent session', headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId } },
+      { label: 'remote peer with the secret', headers: operator, remoteAddress: '203.0.113.7' },
+    ];
+    for (const caller of denied) {
+      const response = await drain(app, { timeoutSec: 5 }, caller.headers, caller.remoteAddress);
+      expect(response.statusCode, caller.label).toBeGreaterThanOrEqual(401);
+      expect(response.statusCode, caller.label).toBeLessThan(500);
+      const releaseAttempt = await app.fastify.inject({
+        method: 'POST',
+        url: '/api/agent-run-drain/release',
+        headers: caller.headers,
+        ...(caller.remoteAddress ? { remoteAddress: caller.remoteAddress } : {}),
+      });
+      expect(releaseAttempt.statusCode, caller.label).toBeGreaterThanOrEqual(401);
+    }
+    expect((await drainStatus(app)).state).toBe('open');
+    const runId = await startRun(app);
+    expect((await terminalStatus(app, runId)).state).toBe('ended');
+  });
+
+  it('with zero live runs acquires at once, then both launch surfaces reject until release reopens admission', async () => {
+    const app = await buildApp({ admission: { pollMs: 10 } });
+    const acquired = await drain(app, { timeoutSec: 30 });
+    expect(acquired.statusCode, acquired.body).toBe(200);
+    expect(acquired.json().data).toMatchObject({ state: 'held', remaining: [] });
+    const drainId = acquired.json().data.drainId as string;
+
+    const key = freshKey();
+    const viaGrant = await post(app, app.runGrant.token, startBody(app), key);
+    expect(viaGrant.statusCode).toBe(503);
+    expect(viaGrant.json()).toMatchObject({ error_code: 'RUNS_DRAINING' });
+    const viaSession = await sessionStart(app);
+    expect(viaSession.statusCode).toBe(503);
+    expect(viaSession.json()).toMatchObject({ error_code: 'RUNS_DRAINING' });
+    expect(app.adapter.starts).toHaveLength(0);
+    expect(fs.existsSync(path.join(app.home, 'runs'))).toBe(false);
+
+    // A second operator cannot steal or merge the drain; a wrong id releases nothing.
+    const second = await drain(app, { timeoutSec: 30 });
+    expect(second.statusCode).toBe(409);
+    expect(second.json()).toMatchObject({ error_code: 'RUNS_DRAINING', data: { drainId } });
+    expect((await release(app, 'drain_0000000000000000')).json().data.state).toBe('held');
+
+    const released = await release(app, drainId);
+    expect(released.json().data).toMatchObject({ state: 'open', lastOutcome: { drainId, result: 'released' } });
+    // The rejected grant launch freed its idempotency reservation.
+    expect((await post(app, app.runGrant.token, startBody(app), key)).statusCode).toBe(202);
+    expect((await sessionStart(app)).statusCode).toBe(202);
+  });
+
+  it('waits for live runs on both surfaces to finish naturally, never canceling them', async () => {
+    const hold = deferred();
+    const app = await buildApp({
+      admission: { pollMs: 10 },
+      script: () => ({ steps: successSteps(), finishGate: hold.promise }),
+    });
+    const grantRun = await startRun(app);
+    const sessionResponse = await sessionStart(app);
+    expect(sessionResponse.statusCode, sessionResponse.body).toBe(202);
+    const sessionRun = sessionResponse.json().data.runId as string;
+
+    const acquired = await drain(app, { timeoutSec: 30 });
+    expect(acquired.json().data).toMatchObject({ state: 'draining', remaining: [grantRun, sessionRun].sort() });
+    expect((await post(app, app.runGrant.token, startBody(app))).statusCode).toBe(503);
+    expect((await sessionStart(app)).statusCode).toBe(503);
+
+    hold.release();
+    const held = await waitFor(() => drainStatus(app), (status) => status.state === 'held');
+    expect(held.remaining).toEqual([]);
+    expect((await terminalStatus(app, grantRun)).state).toBe('ended');
+    const sessionMeta = readRunMeta(runPaths(app.home, sessionRun).metaPath);
+    expect(sessionMeta.ok && sessionMeta.meta.state).toBe('ended');
+    expect(app.adapter.starts).toHaveLength(2);
+  });
+
+  it('closes admission before observing, so in-flight launches count toward the drain and later ones are rejected', async () => {
+    const hold = deferred();
+    const validating = deferred();
+    let preflights = 0;
+    const app = await buildApp({
+      admission: { pollMs: 5 },
+      script: () => ({ steps: successSteps(), finishGate: hold.promise }),
+    });
+    // Early launches are admitted and then held inside pre-launch validation.
+    const gatedAdapter: ClientAdapter = {
+      ...app.adapter,
+      async preflight() {
+        preflights += 1;
+        await validating.promise;
+        return { ok: true };
+      },
+    };
+    app.createAdapter.mockImplementation(() => gatedAdapter);
+    const early = Array.from({ length: 4 }, (_, index) =>
+      index % 2 === 0 ? post(app, app.runGrant.token, startBody(app)) : sessionStart(app),
+    );
+    await waitFor(() => preflights, (count) => count === 4);
+
+    const acquired = (await drain(app, { timeoutSec: 30 })).json().data;
+    // Nothing has a run record yet, but all four in-flight launches hold the drain.
+    expect(acquired.state).toBe('draining');
+    expect(acquired.remaining).toHaveLength(4);
+    const late = await Promise.all(
+      Array.from({ length: 4 }, (_, index) =>
+        index % 2 === 0 ? post(app, app.runGrant.token, startBody(app)) : sessionStart(app),
+      ),
+    );
+    expect(late.map((response) => response.statusCode)).toEqual([503, 503, 503, 503]);
+    expect(preflights).toBe(4);
+
+    validating.release();
+    const accepted = (await Promise.all(early)).map((response) => {
+      expect(response.statusCode, response.body).toBe(202);
+      return response.json().data.runId as string;
+    });
+    expect([...accepted].sort()).toEqual(acquired.remaining);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const waiting = await drainStatus(app);
+    expect(waiting.state).toBe('draining');
+    expect(waiting.remaining).toEqual([...accepted].sort());
+
+    hold.release();
+    await waitFor(() => drainStatus(app), (status) => status.state === 'held');
+    for (const runId of accepted) {
+      const meta = readRunMeta(runPaths(app.home, runId).metaPath);
+      expect(meta.ok && meta.meta.state).toBe('ended');
+    }
+    expect(app.adapter.starts).toHaveLength(4);
+  });
+
+  it('times out with the remaining run ids, reopens admission, and leaves the run running', async () => {
+    const hold = deferred();
+    const app = await buildApp({
+      admission: { pollMs: 10 },
+      script: () => ({ steps: successSteps(), finishGate: hold.promise }),
+    });
+    const runId = await startRun(app);
+    const acquired = await drain(app, { timeoutSec: 1 });
+    const drainId = acquired.json().data.drainId as string;
+    const after = await waitFor(() => drainStatus(app), (status) => status.state === 'open');
+    expect(after.lastOutcome).toMatchObject({ drainId, result: 'timeout', remaining: [runId] });
+    // Not canceled: still live, and new launches are admitted again.
+    expect((await getStatus(app, app.runGrant.token, runId)).json().data.state).toBe('running');
+    hold.release();
+    expect((await terminalStatus(app, runId)).state).toBe('ended');
+    expect((await post(app, app.runGrant.token, startBody(app))).statusCode).toBe(202);
+  }, 10_000);
+
+  it('expires an abandoned hold so a restart that never happened cannot block runs forever', async () => {
+    const app = await buildApp({ admission: { pollMs: 10 } });
+    const acquired = await drain(app, { timeoutSec: 5, holdSec: 1 });
+    expect(acquired.json().data.state).toBe('held');
+    const after = await waitFor(() => drainStatus(app), (status) => status.state === 'open');
+    expect(after.lastOutcome).toMatchObject({ result: 'hold_expired' });
+    expect((await post(app, app.runGrant.token, startBody(app))).statusCode).toBe(202);
+  }, 10_000);
+
+  it('rejects a malformed drain request without closing admission', async () => {
+    const app = await buildApp();
+    for (const payload of [{}, { timeoutSec: -1 }, { timeoutSec: 'soon' }, { timeoutSec: 5, extra: true }]) {
+      const response = await drain(app, payload);
+      expect(response.statusCode).toBe(400);
+    }
+    expect((await drainStatus(app)).state).toBe('open');
+  });
+
+  it('rejects wakeTarget on the grant API (trusted-session start_run only)', async () => {
+    const app = await buildApp();
+    const response = await post(app, app.runGrant.token, startBody(app, { wakeTarget: 'a'.repeat(64) }));
+    expect(response.statusCode).toBe(400);
+    expect(app.adapter.starts).toHaveLength(0);
   });
 });
