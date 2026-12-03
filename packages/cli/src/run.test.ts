@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { writeAssignment } from './assignment';
-import { createRunAdapter } from '@agent-deck/backend/agent-run';
+import { claudeQueryPromptText, createRunAdapter, type RunQueryPrompt } from '@agent-deck/backend/agent-run';
 import { runCli, suggestTopLevelCommand } from './index';
 import { resolveMcpLaunchPlan, type McpLaunchPlan } from './mcp-launcher';
 import {
@@ -134,8 +134,8 @@ describe('agent-deck run (NOT-400)', () => {
     const code = await runRunCommand(baseArgs(cwd), deps);
 
     expect(code).toBe(0);
-    const loggedOptions = deps.query.mock.calls[0][0] as { prompt: string };
-    expect(loggedOptions.prompt).toBe('one-line brief');
+    const loggedOptions = deps.query.mock.calls[0][0] as { prompt: RunQueryPrompt };
+    expect(claudeQueryPromptText(loggedOptions.prompt)).toBe('one-line brief');
     const finalLine = logs.at(-1) ?? '';
     const logPath = (finalLine.match(/log (\S+) sessionId/) ?? [])[1] ?? '';
     expect(logPath).toContain(path.join(homeDir, 'runs'));
@@ -331,8 +331,8 @@ describe('agent-deck run (NOT-400)', () => {
     );
 
     expect(code).toBe(0);
-    const params = deps.query.mock.calls[0][0] as { prompt: string };
-    expect(params.prompt).toBe('file brief text');
+    const params = deps.query.mock.calls[0][0] as { prompt: RunQueryPrompt };
+    expect(claudeQueryPromptText(params.prompt)).toBe('file brief text');
     expect(fs.existsSync(logPath)).toBe(true);
     const meta = JSON.parse(
       fs.readFileSync(path.join(homeDir, 'custom', 'meta.json'), 'utf8'),
