@@ -42,7 +42,7 @@ export type McpOAuthDiscovery = {
 };
 
 export type McpOAuthDiscoveryOptions = {
-  /** Discovery budget from {@link beginMcpDiscovery}; not re-wrapped when provided. */
+  /** Upstream cancellation; always combined with the discovery budget by this entry point. */
   signal?: AbortSignal;
 };
 
@@ -236,7 +236,7 @@ export async function discoverMcpOAuthRequirements(
   serviceUrl: string,
   options?: McpOAuthDiscoveryOptions,
 ): Promise<McpOAuthDiscovery> {
-  const signal = options?.signal ?? beginMcpDiscovery();
+  const signal = beginMcpDiscovery(options?.signal);
   const oauth: McpOAuthDiscovery = { required: false };
 
   try {
