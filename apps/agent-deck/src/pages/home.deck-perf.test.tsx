@@ -198,4 +198,50 @@ describe("Home deck controls during collection load (NOT-764)", () => {
     expect(fetchCounts.warnings).toBe(warningsBefore);
     expect(DASHBOARD_COLLECTION_STALE_MS).toBe(30_000);
   });
+
+  it("shows collection services error instead of empty state when services fail", async () => {
+    const decks: Deck[] = [
+      {
+        id: DECK_ID,
+        name: "Alpha",
+        isActive: true,
+        operatingInstructions: "",
+        services: [],
+        credentials: [],
+        playbooks: [],
+        createdAt: "2026-10-01T00:00:00.000Z",
+        updatedAt: "2026-10-01T00:00:00.000Z",
+      },
+    ];
+
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/decks" && method === "GET") {
+        return jsonResponse({ success: true, data: decks });
+      }
+      if (url === "/api/services" && method === "GET") {
+        return new Response(JSON.stringify({ error: "Services unavailable" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const collection = emptyCollectionEndpoints(url, method);
+      if (collection) {
+        return collection;
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    render(
+      <QueryClientProvider client={makeClient()}>
+        <Home />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("deck-management-panel")).toBeTruthy();
+    expect(await screen.findByTestId("collection-services-error")).toBeTruthy();
+    expect(screen.queryByText("No cards yet")).toBeNull();
+    expect(screen.getByTestId("button-retry-services")).toBeTruthy();
+  });
 });

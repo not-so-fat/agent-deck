@@ -6,15 +6,20 @@ function invalidateServiceQueryKeys(
   queryClient: QueryClient,
   serviceIds: Iterable<string>,
 ) {
-  queryClient.invalidateQueries({ queryKey: ["/api/services"] });
-  queryClient.invalidateQueries({ queryKey: ["/api/collection/warnings"] });
+  // Prefix matching would re-hit detail/tools queries when the list key
+  // invalidates — request exact keys so one coalesced flush is one refetch each.
+  queryClient.invalidateQueries({ queryKey: ["/api/services"], exact: true });
+  queryClient.invalidateQueries({ queryKey: ["/api/collection/warnings"], exact: true });
 
   for (const serviceId of serviceIds) {
-    queryClient.invalidateQueries({ queryKey: ["/api/services", serviceId] });
-    queryClient.invalidateQueries({ queryKey: ["/api/services", serviceId, "tools"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/services", serviceId], exact: true });
+    queryClient.invalidateQueries({
+      queryKey: ["/api/services", serviceId, "tools"],
+      exact: true,
+    });
     // NOT-655: the details modal reads the same server auth state as the
     // face badge, so a post-callback service update clears both at once.
-    queryClient.invalidateQueries({ queryKey: ["/api/oauth", serviceId, "status"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/oauth", serviceId, "status"], exact: true });
   }
 }
 
