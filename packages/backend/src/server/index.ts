@@ -135,7 +135,21 @@ export async function createServer(options: CreateServerOptions = {}) {
   }
   const playbookManager = new PlaybookManager(db, storeWriter);
   const patchManager = new PatchManager(db, playbookManager);
-  const collectionWarningService = new CollectionWarningService(oauthManager);
+  const collectionWarningService = new CollectionWarningService(oauthManager, db, {
+    onProbeSettled: (serviceId) => {
+      void db.getService(serviceId).then((service) => {
+        if (!service) return;
+        fastify.broadcastServiceUpdate({
+          serviceId,
+          health: service.health,
+          isConnected: service.isConnected,
+          lastPing: service.lastPing,
+        });
+      }).catch((err) => {
+        fastify.log.debug({ err, serviceId }, 'Could not publish collection probe update');
+      });
+    },
+  });
   const liveDisplayRegistry = new LiveDisplayRegistry();
 
   fastify.decorate('db', db);

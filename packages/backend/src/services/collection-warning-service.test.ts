@@ -24,7 +24,9 @@ describe('CollectionWarningService', () => {
     const clientSecrets = new OAuthClientSecretVault(secretStore, db);
     tokens = new OAuthTokenVault(secretStore, db);
     oauthManager = new OAuthManager(db, clientSecrets, tokens);
-    warnings = new CollectionWarningService(oauthManager);
+    warnings = new CollectionWarningService(oauthManager, db, {
+      blockingProbes: true,
+    });
     // Never hit the network: the probe only runs for config-less cards, and
     // each test below pins its answer explicitly.
     stubDiscovery(warnings, false);
@@ -34,10 +36,9 @@ describe('CollectionWarningService', () => {
     service: CollectionWarningService,
     required: boolean,
   ): void {
-    (service as unknown as { discoveryService: unknown }).discoveryService =
-      {
-        discoverService: async () => ({ oauth: { required } }),
-      };
+    (service as unknown as { discoveryService: unknown }).discoveryService = {
+      discoverService: async () => ({ oauth: { required } }),
+    };
   }
 
   async function createGoogleService(name = 'Gmail') {
