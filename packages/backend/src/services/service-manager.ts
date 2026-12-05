@@ -21,7 +21,7 @@ import { isGoogleMcpServiceUrl } from './google-oauth-config';
 import { OAuthClientSecretVault } from '../vault/oauth-client-secret-vault';
 import { CredentialManager } from '../vault/credential-manager';
 import { ConfigManager } from './config-manager';
-import { IconBackfillCoordinator } from './icon-backfill';
+import { hasExplicitServiceIcon, IconBackfillCoordinator } from './icon-backfill';
 import {
   cacheIconForService,
   persistResolvedIcon,
@@ -84,10 +84,18 @@ export class ServiceManager {
         const iconPath = await persistResolvedIcon(serviceId, resolved.buffer);
         return { iconPath, source: resolved.source, domain: resolved.domain };
       },
-      updateIconUrl: async (serviceId) => {
+      updateIconUrl: async (serviceId, expected) => {
+        const current = await this.db.getService(serviceId);
+        if (!current || current.url !== expected.url) {
+          return false;
+        }
+        if (hasExplicitServiceIcon(current)) {
+          return false;
+        }
         await this.db.updateService(serviceId, {
           iconUrl: serviceIconApiPath(serviceId),
         });
+        return true;
       },
       shouldResolveIcon: (service) => this.shouldResolveIcon(service),
       onError: (error, serviceId) => {

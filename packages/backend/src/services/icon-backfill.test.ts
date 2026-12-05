@@ -35,7 +35,7 @@ function deps(overrides: Partial<IconBackfillDeps> = {}): IconBackfillDeps {
       source: 'x',
       domain: 'example.com',
     }),
-    updateIconUrl: async () => {},
+    updateIconUrl: async () => true,
     shouldResolveIcon: () => true,
     ...overrides,
   };
@@ -47,6 +47,47 @@ describe('icon backfill coordinator (NOT-761)', () => {
     expect(
       normalizeBrandingLookupKey('https://api.example.com/other-path'),
     ).toBe('example.com');
+  });
+
+  it('does not collapse unrelated multi-label public suffix hosts to one key', () => {
+    expect(normalizeBrandingLookupKey('https://api.foo.co.uk/mcp')).toBe('foo.co.uk');
+    expect(normalizeBrandingLookupKey('https://api.bar.co.uk/mcp')).toBe('bar.co.uk');
+    expect(
+      normalizeBrandingLookupKey('https://api.foo.co.uk/mcp'),
+    ).not.toBe(normalizeBrandingLookupKey('https://api.bar.co.uk/mcp'));
+  });
+
+  it('records one lookup failure for concurrent consumers of the same miss', async () => {
+    let now = 0;
+    let resolveCalls = 0;
+    const left = service({ id: 'left', url: 'https://mcp.example.com/a' });
+    const right = service({ id: 'right', url: 'https://api.example.com/b' });
+    const rows = new Map<string, Service>([
+      ['left', left],
+      ['right', right],
+    ]);
+
+    const coordinator = new IconBackfillCoordinator(
+      deps({
+        getService: async (id) => rows.get(id) ?? null,
+        resolveBranding: async () => {
+          resolveCalls += 1;
+          return null;
+        },
+      }),
+      () => now,
+    );
+
+    await Promise.all([coordinator.schedule(left), coordinator.schedule(right)]);
+    expect(resolveCalls).toBe(1);
+
+    now += 30_000;
+    await coordinator.schedule(left);
+    expect(resolveCalls).toBe(1);
+
+    now += 31_000;
+    await coordinator.schedule(left);
+    expect(resolveCalls).toBe(2);
   });
 
   it('detects explicit non-generated icon URLs', () => {
@@ -240,6 +281,34 @@ describe('icon backfill coordinator (NOT-761)', () => {
 
     await coordinator.schedule(rows.get('svc')!);
     expect(updateIconUrl).not.toHaveBeenCalled();
+  });
+
+  it('drops cached files when compare-and-update rejects a stale row', async () => {
+    const rows = new Map<string, Service>();
+    rows.set('svc', service({ id: 'svc', url: 'https://race.example/mcp' }));
+    const updateIconUrl = vi.fn().mockResolvedValue(false);
+
+    const coordinator = new IconBackfillCoordinator(
+      deps({
+        getService: async (id) => rows.get(id) ?? null,
+        resolveBranding: async () => ({
+          buffer: Buffer.from('x'),
+          source: 'x',
+          domain: 'race.example',
+        }),
+        persistIcon: async () => ({
+          iconPath: '/tmp/icon.ico',
+          source: 'x',
+          domain: 'race.example',
+        }),
+        updateIconUrl,
+      }),
+    );
+
+    await coordinator.schedule(rows.get('svc')!);
+    expect(updateIconUrl).toHaveBeenCalledWith('svc', {
+      url: 'https://race.example/mcp',
+    });
   });
 
   it('does not overwrite an explicit icon installed before backfill finishes', async () => {
