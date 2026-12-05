@@ -28,7 +28,7 @@ describe('GET /api/services icon list latency (NOT-761)', () => {
 
   async function buildApp() {
     let resolveCalls = 0;
-    vi.spyOn(iconResolver, 'cacheIconForService').mockImplementation(
+    vi.spyOn(iconResolver, 'resolveIconForUrl').mockImplementation(
       () =>
         new Promise(() => {
           resolveCalls += 1;

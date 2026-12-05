@@ -1,6 +1,11 @@
 import type { Service } from '@agent-deck/shared';
 
-import type { IconResolveResult } from './icon-resolver';
+import {
+  brandingDomainsFromUrl,
+  removeCachedIcon,
+  serviceIconApiPath,
+  type IconResolveResult,
+} from './icon-resolver';
 
 /** First retry delay after a failed branding lookup. */
 export const ICON_BACKFILL_FAILURE_BASE_MS = 60_000;
@@ -17,22 +22,37 @@ export function computeIconBackfillDelayMs(failures: number): number {
   );
 }
 
-/** Stable key for branding lookup failure backoff (shared across concurrent list requests). */
+export type BrandingIconPayload = {
+  buffer: Buffer;
+  source: string;
+  domain: string;
+};
+
+/** Stable key for shared branding resolver work and failure backoff. */
 export function normalizeBrandingLookupKey(urlString: string): string {
+  const domains = brandingDomainsFromUrl(urlString);
+  if (domains.length > 0) {
+    return [...domains].sort((a, b) => a.length - b.length)[0]!;
+  }
   try {
-    const url = new URL(urlString);
-    const host = url.hostname.toLowerCase();
-    const path = url.pathname.replace(/\/+$/, '') || '';
-    return `${url.protocol}//${host}${path}`;
+    return new URL(urlString).hostname.toLowerCase();
   } catch {
     return urlString.trim().toLowerCase();
   }
 }
 
+export function hasExplicitServiceIcon(service: Service): boolean {
+  if (!service.iconUrl) {
+    return false;
+  }
+  return service.iconUrl !== serviceIconApiPath(service.id);
+}
+
 export interface IconBackfillDeps {
   getService: (serviceId: string) => Promise<Service | null>;
   iconFileExists: (serviceId: string) => Promise<boolean>;
-  cacheIcon: (serviceId: string, url: string) => Promise<IconResolveResult>;
+  resolveBranding: (url: string) => Promise<BrandingIconPayload | null>;
+  persistIcon: (serviceId: string, resolved: BrandingIconPayload) => Promise<IconResolveResult>;
   updateIconUrl: (serviceId: string) => Promise<void>;
   shouldResolveIcon: (service: Service) => boolean;
   onError?: (error: unknown, serviceId: string) => void;
@@ -40,14 +60,15 @@ export interface IconBackfillDeps {
 
 /**
  * NOT-761: resolve missing service icons in the background so list routes
- * never await outbound branding fetches. Concurrent callers dedupe on
- * service id; failures back off per normalized URL lookup key.
+ * never await outbound branding fetches. Branding fetches dedupe on normalized
+ * lookup keys; per-service apply work dedupes on service id + URL.
  */
 export class IconBackfillCoordinator {
-  private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly serviceInFlight = new Map<string, { url: string; promise: Promise<void> }>();
+  private readonly brandingInFlight = new Map<string, Promise<BrandingIconPayload | null>>();
   private readonly lookupFailures = new Map<
     string,
-    { failures: number; nextAttemptAt: number; url: string }
+    { failures: number; nextAttemptAt: number }
   >();
 
   constructor(
@@ -70,31 +91,27 @@ export class IconBackfillCoordinator {
   }
 
   inFlightCount(): number {
-    return this.inFlight.size;
+    return this.serviceInFlight.size;
   }
 
   pendingResolverCount(): number {
-    return this.inFlight.size;
+    return this.serviceInFlight.size;
   }
 
-  private isDue(lookupKey: string, url: string): boolean {
+  private isDue(lookupKey: string): boolean {
     const state = this.lookupFailures.get(lookupKey);
     if (!state) {
-      return true;
-    }
-    if (state.url !== url) {
       return true;
     }
     return this.now() >= state.nextAttemptAt;
   }
 
-  private recordFailure(lookupKey: string, url: string): void {
+  private recordFailure(lookupKey: string): void {
     const prev = this.lookupFailures.get(lookupKey);
-    const failures = prev && prev.url === url ? prev.failures + 1 : 1;
+    const failures = prev ? prev.failures + 1 : 1;
     this.lookupFailures.set(lookupKey, {
       failures,
       nextAttemptAt: this.now() + computeIconBackfillDelayMs(failures),
-      url,
     });
   }
 
@@ -103,24 +120,56 @@ export class IconBackfillCoordinator {
       return;
     }
 
-    if (!options?.force && service.iconUrl && (await this.deps.iconFileExists(service.id))) {
+    if (!options?.force && hasExplicitServiceIcon(service)) {
+      return;
+    }
+
+    if (
+      !options?.force &&
+      service.iconUrl &&
+      (await this.deps.iconFileExists(service.id))
+    ) {
       return;
     }
 
     const lookupKey = normalizeBrandingLookupKey(service.url);
-    if (!options?.force && !this.isDue(lookupKey, service.url)) {
+    if (!options?.force && !this.isDue(lookupKey)) {
       return;
     }
 
-    const existing = this.inFlight.get(service.id);
+    const existing = this.serviceInFlight.get(service.id);
+    if (existing) {
+      if (existing.url === service.url) {
+        return existing.promise;
+      }
+    }
+
+    const job = this.run(service.id, service.url, lookupKey, Boolean(options?.force));
+    this.serviceInFlight.set(service.id, { url: service.url, promise: job });
+    void job.finally(() => {
+      const current = this.serviceInFlight.get(service.id);
+      if (current?.promise === job) {
+        this.serviceInFlight.delete(service.id);
+      }
+    });
+    return job;
+  }
+
+  private async resolveBrandingShared(
+    lookupKey: string,
+    url: string,
+  ): Promise<BrandingIconPayload | null> {
+    const existing = this.brandingInFlight.get(lookupKey);
     if (existing) {
       return existing;
     }
 
-    const job = this.run(service.id, service.url, lookupKey, Boolean(options?.force));
-    this.inFlight.set(service.id, job);
+    const job = this.deps.resolveBranding(url);
+    this.brandingInFlight.set(lookupKey, job);
     void job.finally(() => {
-      this.inFlight.delete(service.id);
+      if (this.brandingInFlight.get(lookupKey) === job) {
+        this.brandingInFlight.delete(lookupKey);
+      }
     });
     return job;
   }
@@ -134,24 +183,29 @@ export class IconBackfillCoordinator {
     try {
       if (!force) {
         const before = await this.deps.getService(serviceId);
-        if (
-          before &&
-          before.url === urlAtStart &&
-          before.iconUrl &&
-          (await this.deps.iconFileExists(serviceId))
-        ) {
+        if (!before || before.url !== urlAtStart) {
+          return;
+        }
+        if (hasExplicitServiceIcon(before)) {
+          return;
+        }
+        if (before.iconUrl && (await this.deps.iconFileExists(serviceId))) {
           return;
         }
       }
 
-      const result = await this.deps.cacheIcon(serviceId, urlAtStart);
+      const branding = await this.resolveBrandingShared(lookupKey, urlAtStart);
       const after = await this.deps.getService(serviceId);
       if (!after || after.url !== urlAtStart) {
         return;
       }
 
-      if (!result.iconPath) {
-        this.recordFailure(lookupKey, urlAtStart);
+      if (!branding) {
+        this.recordFailure(lookupKey);
+        return;
+      }
+
+      if (!force && hasExplicitServiceIcon(after)) {
         return;
       }
 
@@ -159,11 +213,32 @@ export class IconBackfillCoordinator {
         return;
       }
 
+      const result = await this.deps.persistIcon(serviceId, branding);
+      const latest = await this.deps.getService(serviceId);
+      if (!latest || latest.url !== urlAtStart) {
+        if (result.iconPath) {
+          await removeCachedIcon(serviceId);
+        }
+        return;
+      }
+
+      if (!force && hasExplicitServiceIcon(latest)) {
+        if (result.iconPath) {
+          await removeCachedIcon(serviceId);
+        }
+        return;
+      }
+
+      if (!result.iconPath) {
+        this.recordFailure(lookupKey);
+        return;
+      }
+
       this.lookupFailures.delete(lookupKey);
       await this.deps.updateIconUrl(serviceId);
     } catch (error) {
       this.deps.onError?.(error, serviceId);
-      this.recordFailure(lookupKey, urlAtStart);
+      this.recordFailure(lookupKey);
     }
   }
 }

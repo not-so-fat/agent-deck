@@ -4,8 +4,10 @@ import type { Service } from '@agent-deck/shared';
 
 import {
   computeIconBackfillDelayMs,
+  hasExplicitServiceIcon,
   IconBackfillCoordinator,
   normalizeBrandingLookupKey,
+  type IconBackfillDeps,
 } from './icon-backfill';
 
 function service(overrides: Partial<Service> = {}): Service {
@@ -23,11 +25,39 @@ function service(overrides: Partial<Service> = {}): Service {
   };
 }
 
+function deps(overrides: Partial<IconBackfillDeps> = {}): IconBackfillDeps {
+  return {
+    getService: async () => service(),
+    iconFileExists: async () => false,
+    resolveBranding: async () => null,
+    persistIcon: async () => ({
+      iconPath: '/tmp/icon.ico',
+      source: 'x',
+      domain: 'example.com',
+    }),
+    updateIconUrl: async () => {},
+    shouldResolveIcon: () => true,
+    ...overrides,
+  };
+}
+
 describe('icon backfill coordinator (NOT-761)', () => {
-  it('normalizes branding lookup keys', () => {
-    expect(normalizeBrandingLookupKey('https://MCP.Example.COM/mcp/')).toBe(
-      'https://mcp.example.com/mcp',
-    );
+  it('normalizes branding lookup keys from hostname candidates', () => {
+    expect(normalizeBrandingLookupKey('https://MCP.Example.COM/mcp/')).toBe('example.com');
+    expect(
+      normalizeBrandingLookupKey('https://api.example.com/other-path'),
+    ).toBe('example.com');
+  });
+
+  it('detects explicit non-generated icon URLs', () => {
+    const card = service({ iconUrl: 'https://cdn.example.com/icon.png' });
+    expect(hasExplicitServiceIcon(card)).toBe(true);
+    expect(
+      hasExplicitServiceIcon({
+        ...card,
+        iconUrl: `/api/services/${card.id}/icon`,
+      }),
+    ).toBe(false);
   });
 
   it('backs off failed lookups with a capped delay', () => {
@@ -39,23 +69,17 @@ describe('icon backfill coordinator (NOT-761)', () => {
   it('dedupes concurrent schedules for the same service', async () => {
     const now = 0;
     let resolveCalls = 0;
-    const hanging = new Promise<{
-      iconPath: string | null;
-      source: string | null;
-      domain: string | null;
-    }>(() => {});
+    const hanging = new Promise<{ buffer: Buffer; source: string; domain: string } | null>(
+      () => {},
+    );
 
     const coordinator = new IconBackfillCoordinator(
-      {
-        getService: async () => service(),
-        iconFileExists: async () => false,
-        cacheIcon: async () => {
+      deps({
+        resolveBranding: async () => {
           resolveCalls += 1;
           return hanging;
         },
-        updateIconUrl: async () => {},
-        shouldResolveIcon: () => true,
-      },
+      }),
       () => now,
     );
 
@@ -68,6 +92,94 @@ describe('icon backfill coordinator (NOT-761)', () => {
     expect(coordinator.pendingResolverCount()).toBe(1);
   });
 
+  it('shares branding resolution across services on the same domain', async () => {
+    let resolveCalls = 0;
+
+    const left = service({ id: 'left', url: 'https://mcp.example.com/a' });
+    const right = service({ id: 'right', url: 'https://api.example.com/b' });
+    const rows = new Map<string, Service>([
+      ['left', left],
+      ['right', right],
+    ]);
+    const sharingCoordinator = new IconBackfillCoordinator(
+      deps({
+        getService: async (id) => rows.get(id) ?? null,
+        resolveBranding: async () => {
+          resolveCalls += 1;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return {
+            buffer: Buffer.from('x'),
+            source: 'https://example.com/favicon.ico',
+            domain: 'example.com',
+          };
+        },
+        persistIcon: async () => ({
+          iconPath: '/tmp/icon.ico',
+          source: 'x',
+          domain: 'example.com',
+        }),
+      }),
+    );
+    await Promise.all([
+      sharingCoordinator.schedule(left),
+      sharingCoordinator.schedule(right),
+    ]);
+
+    expect(resolveCalls).toBe(1);
+  });
+
+  it('starts a new resolve when the URL changes while the previous resolve is pending', async () => {
+    let releaseFirst: (() => void) | undefined;
+    const firstHang = new Promise<{ buffer: Buffer; source: string; domain: string } | null>(
+      (resolve) => {
+        releaseFirst = () =>
+          resolve({
+            buffer: Buffer.from('a'),
+            source: 'x',
+            domain: 'hang.example',
+          });
+      },
+    );
+    let resolveCalls = 0;
+    const rows = new Map<string, Service>();
+    rows.set('svc', service({ id: 'svc', url: 'https://hang.example/mcp' }));
+
+    const coordinator = new IconBackfillCoordinator(
+      deps({
+        getService: async (id) => rows.get(id) ?? null,
+        resolveBranding: async (url) => {
+          resolveCalls += 1;
+          if (url === 'https://hang.example/mcp') {
+            return firstHang;
+          }
+          return {
+            buffer: Buffer.from('b'),
+            source: 'y',
+            domain: 'fresh.example',
+          };
+        },
+        persistIcon: async () => ({
+          iconPath: '/tmp/icon.ico',
+          source: 'x',
+          domain: 'fresh.example',
+        }),
+      }),
+    );
+
+    void coordinator.schedule(rows.get('svc')!);
+    await Promise.resolve();
+    expect(resolveCalls).toBe(1);
+
+    rows.set('svc', { ...rows.get('svc')!, url: 'https://fresh.example/mcp' });
+    coordinator.clearLookupBackoff('https://fresh.example/mcp');
+    void coordinator.schedule(rows.get('svc')!);
+    await Promise.resolve();
+    expect(resolveCalls).toBe(2);
+
+    releaseFirst?.();
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
   it('skips until retry eligibility, then allows an immediate retry after URL change', async () => {
     let now = 0;
     const resolveCalls: string[] = [];
@@ -75,16 +187,13 @@ describe('icon backfill coordinator (NOT-761)', () => {
     rows.set('svc', service({ id: 'svc', url: 'https://hang.example/mcp' }));
 
     const coordinator = new IconBackfillCoordinator(
-      {
+      deps({
         getService: async (id) => rows.get(id) ?? null,
-        iconFileExists: async () => false,
-        cacheIcon: async (_id, url) => {
+        resolveBranding: async (url) => {
           resolveCalls.push(url);
-          return { iconPath: null, source: null, domain: null };
+          return null;
         },
-        updateIconUrl: async () => {},
-        shouldResolveIcon: () => true,
-      },
+      }),
       () => now,
     );
 
@@ -110,17 +219,74 @@ describe('icon backfill coordinator (NOT-761)', () => {
     const updateIconUrl = vi.fn();
 
     const coordinator = new IconBackfillCoordinator({
-      getService: async (id) => rows.get(id) ?? null,
-      iconFileExists: async () => false,
-      cacheIcon: async () => {
-        rows.set('svc', { ...rows.get('svc')!, url: 'https://new.example/mcp' });
-        return { iconPath: '/tmp/icon.ico', source: 'x', domain: 'old.example' };
-      },
+      ...deps({
+        getService: async (id) => rows.get(id) ?? null,
+        resolveBranding: async () => {
+          rows.set('svc', { ...rows.get('svc')!, url: 'https://new.example/mcp' });
+          return {
+            buffer: Buffer.from('x'),
+            source: 'x',
+            domain: 'old.example',
+          };
+        },
+        persistIcon: async () => ({
+          iconPath: '/tmp/icon.ico',
+          source: 'x',
+          domain: 'old.example',
+        }),
+      }),
       updateIconUrl,
-      shouldResolveIcon: () => true,
     });
 
     await coordinator.schedule(rows.get('svc')!);
     expect(updateIconUrl).not.toHaveBeenCalled();
+  });
+
+  it('does not overwrite an explicit icon installed before backfill finishes', async () => {
+    const rows = new Map<string, Service>();
+    rows.set('svc', service({ id: 'svc', url: 'https://slow.example/mcp' }));
+    const updateIconUrl = vi.fn();
+    const persistIcon = vi.fn().mockResolvedValue({
+      iconPath: '/tmp/icon.ico',
+      source: 'x',
+      domain: 'slow.example',
+    });
+
+    const coordinator = new IconBackfillCoordinator(
+      deps({
+        getService: async (id) => rows.get(id) ?? null,
+        resolveBranding: async () => {
+          rows.set('svc', {
+            ...rows.get('svc')!,
+            iconUrl: 'https://cdn.example.com/manual.png',
+          });
+          return {
+            buffer: Buffer.from('x'),
+            source: 'x',
+            domain: 'slow.example',
+          };
+        },
+        persistIcon,
+        updateIconUrl,
+      }),
+    );
+
+    await coordinator.schedule(rows.get('svc')!);
+    expect(persistIcon).not.toHaveBeenCalled();
+    expect(updateIconUrl).not.toHaveBeenCalled();
+  });
+
+  it('does not backfill when an explicit iconUrl is set without a cached file', async () => {
+    const resolveBranding = vi.fn();
+    const coordinator = new IconBackfillCoordinator(
+      deps({
+        resolveBranding,
+      }),
+    );
+
+    await coordinator.schedule(
+      service({ iconUrl: 'https://cdn.example.com/manual.png' }),
+    );
+    expect(resolveBranding).not.toHaveBeenCalled();
   });
 });

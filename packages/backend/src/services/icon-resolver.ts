@@ -263,16 +263,21 @@ export async function cacheIconForCredential(
   return cacheIconForEntity(credentialId, urlString);
 }
 
+export async function persistResolvedIcon(entityId: string, buffer: Buffer): Promise<string> {
+  const iconsDir = getServiceIconsDir();
+  await fs.mkdir(iconsDir, { recursive: true });
+  const iconPath = getServiceIconPath(entityId);
+  await fs.writeFile(iconPath, buffer);
+  return iconPath;
+}
+
 async function cacheIconForEntity(entityId: string, urlString: string): Promise<IconResolveResult> {
   const resolved = await resolveIconForUrl(urlString);
   if (!resolved) {
     return { iconPath: null, source: null, domain: null };
   }
 
-  const iconsDir = getServiceIconsDir();
-  await fs.mkdir(iconsDir, { recursive: true });
-  const iconPath = getServiceIconPath(entityId);
-  await fs.writeFile(iconPath, resolved.buffer);
+  const iconPath = await persistResolvedIcon(entityId, resolved.buffer);
 
   return {
     iconPath,

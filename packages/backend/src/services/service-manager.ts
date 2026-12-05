@@ -24,6 +24,8 @@ import { ConfigManager } from './config-manager';
 import { IconBackfillCoordinator } from './icon-backfill';
 import {
   cacheIconForService,
+  persistResolvedIcon,
+  resolveIconForUrl,
   serviceIconApiPath,
   serviceIconFileExists,
 } from './icon-resolver';
@@ -77,7 +79,11 @@ export class ServiceManager {
     this.iconBackfill = new IconBackfillCoordinator({
       getService: (id) => this.db.getService(id),
       iconFileExists: serviceIconFileExists,
-      cacheIcon: (serviceId, url) => cacheIconForService(serviceId, url),
+      resolveBranding: (url) => resolveIconForUrl(url),
+      persistIcon: async (serviceId, resolved) => {
+        const iconPath = await persistResolvedIcon(serviceId, resolved.buffer);
+        return { iconPath, source: resolved.source, domain: resolved.domain };
+      },
       updateIconUrl: async (serviceId) => {
         await this.db.updateService(serviceId, {
           iconUrl: serviceIconApiPath(serviceId),
