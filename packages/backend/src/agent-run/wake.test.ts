@@ -558,7 +558,7 @@ describe('run wake claim cleanup eligibility (NOT-768)', () => {
     enqueueRunWake(ctx.home, inflight, TARGET);
     const hold = gate();
     const dispatcher = ctx.dispatcher({
-      spawn: (command, args, options) => {
+      spawn: (_command, args, _options) => {
         const child = new EventEmitter() as unknown as ChildProcess;
         Object.assign(child, { pid: 4242, unref() {}, kill() {} });
         void hold.promise.then(() => (child as unknown as EventEmitter).emit('exit', 0, null));
