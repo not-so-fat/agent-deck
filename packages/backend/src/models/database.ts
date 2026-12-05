@@ -45,6 +45,7 @@ import {
   generateId,
   generateShortId,
 } from '@agent-deck/shared';
+import type { CollectionOAuthProbeRecord } from './collection-oauth-probe-record';
 
 export const STORE_CONTENT_HASH = 'store_content_hash';
 export const STORE_LAST_REINDEX = 'store_last_reindex';
@@ -487,6 +488,20 @@ export class DatabaseManager {
         value TEXT NOT NULL
       )
     `);
+
+    // NOT-763: background MCP OAuth-required discovery cache for collection warnings.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS collection_oauth_probe_cache (
+        service_id TEXT PRIMARY KEY,
+        discovery_identity TEXT NOT NULL,
+        oauth_required INTEGER,
+        probed_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        next_retry_at TEXT,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (service_id) REFERENCES services (id) ON DELETE CASCADE
+      )
+    `);
   }
 
   hasAnyServices(): boolean {
@@ -507,6 +522,84 @@ export class DatabaseManager {
       VALUES (?, ?)
       ON CONFLICT(key) DO UPDATE SET value = excluded.value
     `).run(key, value);
+  }
+
+  getCollectionOAuthProbeCache(serviceId: string): CollectionOAuthProbeRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT service_id, discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
+         FROM collection_oauth_probe_cache WHERE service_id = ?`,
+      )
+      .get(serviceId) as
+      | {
+          service_id: string;
+          discovery_identity: string;
+          oauth_required: number | null;
+          probed_at: string;
+          expires_at: string;
+          next_retry_at: string | null;
+          failure_count: number;
+        }
+      | undefined;
+
+    if (!row) {
+      return null;
+    }
+
+    return {
+      serviceId: row.service_id,
+      discoveryIdentity: row.discovery_identity,
+      oauthRequired:
+        row.oauth_required === null
+          ? null
+          : row.oauth_required !== 0,
+      probedAt: row.probed_at,
+      expiresAt: row.expires_at,
+      nextRetryAt: row.next_retry_at,
+      failureCount: row.failure_count,
+    };
+  }
+
+  upsertCollectionOAuthProbeCache(record: CollectionOAuthProbeRecord): void {
+    const oauthRequiredSql =
+      record.oauthRequired === null || record.oauthRequired === undefined
+        ? null
+        : record.oauthRequired
+          ? 1
+          : 0;
+
+    this.db
+      .prepare(
+        `INSERT INTO collection_oauth_probe_cache (
+          service_id, discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(service_id) DO UPDATE SET
+          discovery_identity = excluded.discovery_identity,
+          oauth_required = excluded.oauth_required,
+          probed_at = excluded.probed_at,
+          expires_at = excluded.expires_at,
+          next_retry_at = excluded.next_retry_at,
+          failure_count = excluded.failure_count`,
+      )
+      .run(
+        record.serviceId,
+        record.discoveryIdentity,
+        oauthRequiredSql,
+        record.probedAt,
+        record.expiresAt,
+        record.nextRetryAt,
+        record.failureCount,
+      );
+  }
+
+  deleteCollectionOAuthProbeCache(serviceId: string): void {
+    this.db
+      .prepare('DELETE FROM collection_oauth_probe_cache WHERE service_id = ?')
+      .run(serviceId);
+  }
+
+  clearCollectionOAuthProbeCache(): void {
+    this.db.prepare('DELETE FROM collection_oauth_probe_cache').run();
   }
 
   applyStoreSnapshot(snapshot: StoreSnapshot, contentHash: string): void {
