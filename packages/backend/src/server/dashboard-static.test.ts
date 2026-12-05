@@ -45,7 +45,7 @@ describe('registerDashboardStatic headers and compression', () => {
     mkdirSync(path.join(root, 'assets'), { recursive: true });
     writeFileSync(
       path.join(root, 'assets', 'index-a1b2c3d4e5f6.js'),
-      'console.log("x".repeat(4000));\n',
+      `// fixture > compress threshold\n${'x'.repeat(5000)}\n`,
     );
     writeFileSync(path.join(root, 'assets', 'index-a1b2c3d4e5f6.css'), `${'body{'.repeat(800)}color:red}`);
     writeFileSync(path.join(root, 'favicon.png'), 'png');
@@ -63,22 +63,29 @@ describe('registerDashboardStatic headers and compression', () => {
     return { base: `http://127.0.0.1:${port}` };
   }
 
-  it('compresses JS/CSS when Accept-Encoding allows gzip', async () => {
+  it('compresses fingerprinted JS and CSS when Accept-Encoding allows gzip', async () => {
     const { base } = await start(seedUiDist());
-    const gzip = await fetch(`${base}/assets/index-a1b2c3d4e5f6.js`, {
-      headers: { 'Accept-Encoding': 'gzip' },
-    });
-    expect(gzip.status).toBe(200);
-    expect(gzip.headers.get('content-encoding')).toBe('gzip');
-    expect(gzip.headers.get('cache-control')).toBe(CACHE_IMMUTABLE_ONE_YEAR);
-    expect(gzip.headers.get('vary')).toMatch(/accept-encoding/i);
+    const assetPaths = [
+      '/assets/index-a1b2c3d4e5f6.js',
+      '/assets/index-a1b2c3d4e5f6.css',
+    ] as const;
 
-    const plain = await fetch(`${base}/assets/index-a1b2c3d4e5f6.js`, {
-      headers: { 'Accept-Encoding': 'identity' },
-    });
-    expect(plain.status).toBe(200);
-    expect(plain.headers.get('content-encoding')).toBeNull();
-    expect(plain.headers.get('cache-control')).toBe(CACHE_IMMUTABLE_ONE_YEAR);
+    for (const assetPath of assetPaths) {
+      const gzip = await fetch(`${base}${assetPath}`, {
+        headers: { 'Accept-Encoding': 'gzip' },
+      });
+      expect(gzip.status).toBe(200);
+      expect(gzip.headers.get('content-encoding')).toBe('gzip');
+      expect(gzip.headers.get('cache-control')).toBe(CACHE_IMMUTABLE_ONE_YEAR);
+      expect(gzip.headers.get('vary')).toMatch(/accept-encoding/i);
+
+      const plain = await fetch(`${base}${assetPath}`, {
+        headers: { 'Accept-Encoding': 'identity' },
+      });
+      expect(plain.status).toBe(200);
+      expect(plain.headers.get('content-encoding')).toBeNull();
+      expect(plain.headers.get('cache-control')).toBe(CACHE_IMMUTABLE_ONE_YEAR);
+    }
   });
 
   it('revalidates index.html and unversioned favicon', async () => {
