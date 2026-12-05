@@ -15,4 +15,12 @@ describe('brandingDomainsFromUrl', () => {
   it('returns empty for local MCP URLs', () => {
     expect(brandingDomainsFromUrl('local://Memory')).toEqual([]);
   });
+
+  it('returns empty for IPv4, IPv6, and loopback hosts (NOT-761)', () => {
+    expect(brandingDomainsFromUrl('https://192.168.0.4/mcp')).toEqual([]);
+    expect(brandingDomainsFromUrl('http://127.0.0.1:8080/mcp')).toEqual([]);
+    expect(brandingDomainsFromUrl('http://[::1]/mcp')).toEqual([]);
+    expect(brandingDomainsFromUrl('http://localhost/mcp')).toEqual([]);
+    expect(brandingDomainsFromUrl('http://tenant.localhost/mcp')).toEqual([]);
+  });
 });
