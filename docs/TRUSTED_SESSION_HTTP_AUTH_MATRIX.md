@@ -37,20 +37,25 @@ Statuses below assume the policy hook is registered (production server and `auth
 | `GET /api/services` | `requireAgentOrDashboard` | 200 | 200 | 200 (bound / admin scope) | 200 | 401 | 401 |
 | `GET /api/collection/warnings` | `requireDashboard` (+ handler `requireDashboardClient`) | 200 | 200 | 403 `DASHBOARD_REQUIRED` | 403 | 401 | 401 |
 | `GET /api/agent-grants` | `requireDashboard` | 200 | 200 | 403 `DASHBOARD_REQUIRED` | 403 | 401 | 401 |
-| `POST /api/agent-runs` | `requireRunGrant` | 403 / N/A | 403 / N/A | 403 / N/A | 403 / N/A | 200 (valid grant + capability) | 401 |
-| `GET /api/agent-runs/:id` | `requireRunGrantOrDashboard` | 200 | 200 | 403 | 403 | 200 (scoped to run) | 401 |
+| `POST /api/agent-runs` | `requireRunGrant` | 401 `GRANT_REQUIRED` | 401 `GRANT_REQUIRED` | 401 `GRANT_REQUIRED` | 401 `GRANT_REQUIRED` | 200 (run-enabled grant) / 403 (MCP-only or wrong deck) | 401 |
+| `GET /api/agent-runs/:id` | `requireRunGrantOrDashboard` | 200 | 200 | 401 `GRANT_REQUIRED` | 401 `GRANT_REQUIRED` | 200 (scoped to run) | 401 |
 | `POST /api/decks` | `requireDeckAdmin` | 200 | 200 | 403 `ADMIN_REQUIRED` | 403 | 401 | 401 |
 | `POST /api/decks` (agent-admin) | `requireDeckAdmin` | — | — | 200 | 200 when `mode=agent-admin` | — | — |
 
 Wrong bearer (no cookie, no session, invalid secret) on `requireDashboard` routes: **401** `GRANT_REQUIRED` (invalid secret does not grant dashboard principal).
 
+**Agent-run policies:** `requireRunGrant` never calls `resolveRequestPrincipal`; non–run-grant credentials (cookie, admin-secret bearer, runtime/launch session headers) all fail in `authenticateRunGrant` with **401** `GRANT_REQUIRED`. `requireRunGrantOrDashboard` tries `resolveDashboardPrincipal` first (cookie or admin-secret bearer → **200** on GET), then the same grant path for everyone else.
+
 ## Standing / elevation
 
-| Route / action | Policy | Dashboard | Agent `normal` | Agent `agent-admin` |
-| --- | --- | --- | --- | --- |
-| Deck create / admin mutations | `requireDeckAdmin` | 200 | 403 `ADMIN_REQUIRED` | 200 |
-| Trusted writer backup routes | `requireTrustedWriter` | 403 (bearer-only in hook) | 403 | 403 |
-| Elevation approval | `requireDashboard` + handler dual auth | 200 cookie | 200 bearer | 403 on dashboard-only surfaces |
+The tables below use the same **transport credential** columns as the representative routes matrix. After the policy hook runs, admin-secret bearer and dashboard cookie both resolve to a `dashboard` **principal**; runtime/launch headers resolve to an `agent` principal. Do not read a bearer success cell as “agent session.”
+
+| Route / action | Policy | Cookie dashboard | Bearer admin secret | Runtime session (bound) | Launch session |
+| --- | --- | --- | --- | --- | --- |
+| Deck create / admin mutations (`POST /api/decks`) | `requireDeckAdmin` | 200 | 200 | 403 `ADMIN_REQUIRED` | 403 `ADMIN_REQUIRED` |
+| Deck create after elevation | `requireDeckAdmin` | — | — | 200 when `mode=agent-admin` | 200 when `mode=agent-admin` |
+| Trusted writer routes (e.g. `POST /api/agent-run-drain`) | `requireTrustedWriter` | 403 `DASHBOARD_REQUIRED` | 200 | 403 `DASHBOARD_REQUIRED` | 403 `DASHBOARD_REQUIRED` |
+| Elevation approval (`POST /api/trusted-session/admin/approve`) | `requireDashboard` + handler dual auth | 200 | 200 | 401 / 403 without dashboard credentials | 401 / 403 without dashboard credentials |
 
 Forged `x-agent-deck-client: dashboard` without a dashboard principal: **403** `DASHBOARD_REQUIRED` (`auth-matrix.test.ts` §8).
 
@@ -76,7 +81,13 @@ Forged `x-agent-deck-client: dashboard` without a dashboard principal: **403** `
 | Collection warnings internal fault → 5xx | `client-scope.test.ts` — `clientScopeFailureResponse`; `auth-matrix.test.ts` — decks 5xx |
 | Principal-aware client scope | `client-scope.test.ts` — NOT-773 |
 | Policy registry enumeration | `route-policy-registry.test.ts` |
-| Agent-run grant principal | `agent-runs.test.ts` — hosted / grant auth |
+| `POST /api/agent-runs` non-grant credentials → 401 | `agent-runs.test.ts` — `agent run authorization (NOT-480)` — dashboard owner start + missing/malformed grant cases |
+| `GET /api/agent-runs/:id` dashboard inspect vs session without grant | `agent-runs.test.ts` — same describe — owner GET 200, owner POST start 401 |
+| `POST /api/agent-runs` grant capability / deck scope → 403 | `agent-runs.test.ts` — `mcp-only`, `wrong-deck` cases |
+| Agent-run grant principal (hosted) | `agent-runs.test.ts` — `agent runs in hosted mode (NOT-480)` |
+| Trusted writer deny non–admin-secret | `agent-runs.test.ts` — `denies every caller that is not the host operator` |
+| Elevation approve cookie path | `auth-matrix.test.ts` — `elevation request → dashboard approve → deck creation succeeds` |
+| Elevation approve without dashboard | `trusted-session.launch.test.ts` — `approval fails explicitly without a dashboard session` |
 | Launch scoped deck access | `auth-matrix.test.ts` — launch session / out-of-scope deck |
 | §8 elevation / forged-header cells | `auth-matrix.test.ts` (existing describe) |
 | Hosted cross-site cookie mutation | `hosted-mode.test.ts` — cross-site rejection |
