@@ -2,7 +2,11 @@ import { FastifyRequest } from 'fastify';
 import { DatabaseManager } from '../models/database';
 import { AgentDeckContextError, resolveAgentDeckId } from './agent-deck-context';
 import { isDashboardClient } from './client-scope';
-import { trustedSessionError, type TrustedSessionErrorCode } from '@agent-deck/shared';
+import {
+  httpStatusForTrustedError,
+  trustedSessionError,
+  type TrustedSessionErrorCode,
+} from '@agent-deck/shared';
 
 export class BoundDeckScopeError extends Error {
   constructor(
@@ -109,6 +113,15 @@ function boundDeckScopeResponse(error: unknown): {
     };
   }
   if (error instanceof AgentDeckContextError) {
+    const code = error.errorCode as TrustedSessionErrorCode | undefined;
+    if (code) {
+      return {
+        status: httpStatusForTrustedError(code),
+        message: error.message,
+        error_code: code,
+        body: trustedSessionError(code, error.message),
+      };
+    }
     return { status: 400, message: error.message };
   }
   return {

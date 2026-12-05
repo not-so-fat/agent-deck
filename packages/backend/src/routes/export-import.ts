@@ -6,7 +6,9 @@ import {
   type BundleV2,
 } from '@agent-deck/shared';
 import {
+  ClientScopeError,
   DashboardOnlyError,
+  clientScopeFailureResponse,
   requireDashboardClient,
 } from '../lib/client-scope';
 import {
@@ -17,6 +19,10 @@ import {
 } from '../export-import';
 
 function clientErrorResponse(error: unknown): { status: number; body: ApiResponse } {
+  if (error instanceof ClientScopeError) {
+    const { status, body } = clientScopeFailureResponse(error);
+    return { status, body: body as ApiResponse };
+  }
   if (error instanceof DashboardOnlyError) {
     return { status: 403, body: { success: false, error: error.message } };
   }
@@ -30,8 +36,8 @@ function clientErrorResponse(error: unknown): { status: number; body: ApiRespons
   if (error instanceof ImportBundleError) {
     return { status: 400, body: { success: false, error: error.message } };
   }
-  const message = error instanceof Error ? error.message : 'Unknown error';
-  return { status: 400, body: { success: false, error: message } };
+  const { status, body } = clientScopeFailureResponse(error);
+  return { status, body: body as ApiResponse };
 }
 
 export async function registerExportImportRoutes(fastify: FastifyInstance) {

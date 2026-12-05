@@ -348,6 +348,50 @@ describe('agent run authorization (NOT-480)', () => {
     expect((await getEvents(app, app.runGrant.token, runId)).statusCode).toBe(200);
   });
 
+  it('requires a run grant for runtime and launch sessions on the public run routes', async () => {
+    const app = await buildApp();
+    const runId = await startRun(app);
+    await terminalStatus(app, runId);
+    const boundSession = app.sessions.createRuntimeSession({ deckId: app.deckA.id });
+    const launchSession = app.sessions.createRuntimeSession({
+      deckId: app.deckA.id,
+      executionWorkspace: app.cwdA,
+    });
+    const adminSecret = 'run-matrix-admin-secret-0123456789abcdef';
+    vi.stubEnv('AGENT_DECK_ADMIN_SECRET', adminSecret);
+
+    try {
+      const admin = bearer(adminSecret);
+      for (const [principal, headers, inspectStatus] of [
+        ['bound runtime session', { [AGENT_DECK_SESSION_HEADER]: boundSession.sessionId }, 401],
+        ['launch session', { [AGENT_DECK_SESSION_HEADER]: launchSession.sessionId }, 401],
+        ['admin-secret bearer', admin, 200],
+      ] as const) {
+        const start = await app.fastify.inject({
+          method: 'POST',
+          url: '/api/agent-runs',
+          headers: { ...headers, 'idempotency-key': freshKey() },
+          payload: startBody(app),
+        });
+        expect(start.statusCode, principal).toBe(401);
+        expect(start.json()).toMatchObject({ success: false, error_code: 'GRANT_REQUIRED' });
+
+        const inspect = await app.fastify.inject({
+          method: 'GET',
+          url: `/api/agent-runs/${runId}`,
+          headers,
+        });
+        expect(inspect.statusCode, principal).toBe(inspectStatus);
+        if (inspectStatus === 401) {
+          expect(inspect.json()).toMatchObject({ success: false, error_code: 'GRANT_REQUIRED' });
+        }
+      }
+      expect(app.adapter.starts).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('a grant allowing several decks may run on each, and the owner can enable an existing MCP-only grant', async () => {
     const app = await buildApp();
     const grant = app.grants.issueGrant({

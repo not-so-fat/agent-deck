@@ -47,7 +47,8 @@ describe('export-import routes', () => {
       headers: agentHeaders,
       payload: { scope: 'collection' },
     });
-    expect(response.statusCode).toBe(403);
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toMatchObject({ error_code: 'GRANT_REQUIRED' });
   });
 
   it('exports collection and imports for dashboard clients', async () => {

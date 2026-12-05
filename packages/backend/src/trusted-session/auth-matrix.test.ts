@@ -18,19 +18,30 @@ import { registerAgentGrantRoutes } from '../routes/agent-grants';
 import { registerPlaybookPatchRoutes } from '../routes/playbook-patches';
 import { registerPlaybookRoutes } from '../routes/playbooks';
 import { registerServiceRoutes } from '../routes/services';
+import { registerCollectionRoutes } from '../routes/collection';
 import { registerDashboardAuthRoutes, registerTrustedSessionRoutes } from '../routes/trusted-session';
-import { dashboardAuthHeaders } from '../test/auth-fixtures';
+import { CollectionWarningService } from '../services/collection-warning-service';
+import { dashboardAuthHeaders, dashboardBearerHeaders } from '../test/auth-fixtures';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import type { ServiceManager } from '../services/service-manager';
 
+const NOT773_ADMIN_SECRET = 'not773-auth-matrix-test-secret-0123456789abcdef';
+
 describe('trusted session auth matrix (§8)', () => {
   const servers: Array<Awaited<ReturnType<typeof Fastify>>> = [];
+  let savedAdminSecret: string | undefined;
 
   afterEach(async () => {
     while (servers.length) {
       await servers.pop()?.close();
     }
+    if (savedAdminSecret === undefined) {
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
+    } else {
+      process.env.AGENT_DECK_ADMIN_SECRET = savedAdminSecret;
+    }
+    savedAdminSecret = undefined;
   });
 
   async function buildApp() {
@@ -79,6 +90,7 @@ describe('trusted session auth matrix (§8)', () => {
         id === serviceOnBound.id ? serviceOnBound : id === serviceOffDeck.id ? serviceOffDeck : null,
       updateToolSettings: async (id: string) =>
         id === serviceOnBound.id ? serviceOnBound : null,
+      refreshUnknownServiceHealth: async () => {},
     } as unknown as ServiceManager);
     fastify.decorate('broadcastServiceUpdate', () => {});
     fastify.decorate('storeWriter', { writeDeck: async () => {} });
@@ -90,6 +102,12 @@ describe('trusted session auth matrix (§8)', () => {
     fastify.decorate('patchManager', patchManager);
     fastify.decorate('grantStore', grantStore);
     fastify.decorate('auditStore', audit);
+    fastify.decorate(
+      'collectionWarningService',
+      {
+        summarize: async () => ({ services: [], credentials: [], playbooks: [] }),
+      } as unknown as CollectionWarningService,
+    );
 
     registerHttpPolicyHook(fastify);
     await fastify.register(registerServiceRoutes, { prefix: '/api/services' });
@@ -100,6 +118,7 @@ describe('trusted session auth matrix (§8)', () => {
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.register(registerDashboardAuthRoutes, { prefix: '/api/dashboard-auth' });
     await fastify.register(registerAgentGrantRoutes, { prefix: '/api' });
+    await fastify.register(registerCollectionRoutes, { prefix: '/api/collection' });
     await fastify.ready();
     servers.push(fastify);
 
@@ -484,6 +503,158 @@ describe('trusted session auth matrix (§8)', () => {
     });
     expect(response.statusCode).toBe(403);
     expect(response.json()).toMatchObject({ error_code: 'RESOURCE_OUT_OF_SCOPE' });
+  });
+
+  describe('NOT-773: resolved requestPrincipal + consistent 401/403', () => {
+    function enableAdminSecret() {
+      savedAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+      process.env.AGENT_DECK_ADMIN_SECRET = NOT773_ADMIN_SECRET;
+    }
+
+    it('cookie and bearer dashboard agree on GET /api/decks and GET /api/services', async () => {
+      enableAdminSecret();
+      const { fastify, store, session, serviceOnBound } = await buildApp();
+
+      const cookieDecks = await fastify.inject({
+        method: 'GET',
+        url: '/api/decks',
+        headers: dashboardAuthHeaders(store),
+      });
+      const bearerDecks = await fastify.inject({
+        method: 'GET',
+        url: '/api/decks',
+        headers: dashboardBearerHeaders(NOT773_ADMIN_SECRET),
+      });
+      expect(cookieDecks.statusCode).toBe(200);
+      expect(bearerDecks.statusCode).toBe(200);
+
+      const cookieServices = await fastify.inject({
+        method: 'GET',
+        url: '/api/services',
+        headers: dashboardAuthHeaders(store),
+      });
+      const bearerServices = await fastify.inject({
+        method: 'GET',
+        url: '/api/services',
+        headers: dashboardBearerHeaders(NOT773_ADMIN_SECRET),
+      });
+      expect(cookieServices.statusCode).toBe(200);
+      expect(bearerServices.statusCode).toBe(200);
+
+      const agentServices = await fastify.inject({
+        method: 'GET',
+        url: '/api/services',
+        headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+      });
+      expect(agentServices.statusCode).toBe(200);
+      expect((agentServices.json().data as Array<{ id: string }>).map((s) => s.id)).toContain(
+        serviceOnBound.id,
+      );
+    });
+
+    it('returns 401 without credentials on protected routes', async () => {
+      const { fastify } = await buildApp();
+      for (const url of ['/api/decks', '/api/services', '/api/collection/warnings', '/api/agent-grants']) {
+        const response = await fastify.inject({ method: 'GET', url });
+        expect(response.statusCode).toBe(401);
+        expect(response.json()).toMatchObject({ error_code: 'GRANT_REQUIRED' });
+      }
+    });
+
+    it('returns 403 when an agent session hits dashboard-only routes', async () => {
+      const { fastify, session } = await buildApp();
+      const warnings = await fastify.inject({
+        method: 'GET',
+        url: '/api/collection/warnings',
+        headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+      });
+      expect(warnings.statusCode).toBe(403);
+      expect(warnings.json()).toMatchObject({ error_code: 'DASHBOARD_REQUIRED' });
+
+      const grants = await fastify.inject({
+        method: 'GET',
+        url: '/api/agent-grants',
+        headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
+      });
+      expect(grants.statusCode).toBe(403);
+      expect(grants.json()).toMatchObject({ error_code: 'DASHBOARD_REQUIRED' });
+    });
+
+    it('returns 401 for an invalid bearer and 200 for the admin secret on grants', async () => {
+      enableAdminSecret();
+      const { fastify, store } = await buildApp();
+
+      const invalid = await fastify.inject({
+        method: 'GET',
+        url: '/api/agent-grants',
+        headers: dashboardBearerHeaders('not-the-admin-secret-0123456789abcdef'),
+      });
+      expect(invalid.statusCode).toBe(401);
+
+      const bearer = await fastify.inject({
+        method: 'GET',
+        url: '/api/agent-grants',
+        headers: dashboardBearerHeaders(NOT773_ADMIN_SECRET),
+      });
+      expect(bearer.statusCode).toBe(200);
+
+      const cookie = await fastify.inject({
+        method: 'GET',
+        url: '/api/agent-grants',
+        headers: dashboardAuthHeaders(store),
+      });
+      expect(cookie.statusCode).toBe(200);
+    });
+
+    it('cookie and bearer dashboard agree on GET /api/collection/warnings', async () => {
+      enableAdminSecret();
+      const { fastify, store } = await buildApp();
+
+      const cookie = await fastify.inject({
+        method: 'GET',
+        url: '/api/collection/warnings',
+        headers: dashboardAuthHeaders(store),
+      });
+      const bearer = await fastify.inject({
+        method: 'GET',
+        url: '/api/collection/warnings',
+        headers: dashboardBearerHeaders(NOT773_ADMIN_SECRET),
+      });
+      expect(cookie.statusCode).toBe(200);
+      expect(bearer.statusCode).toBe(200);
+    });
+
+    it('keeps genuine handler failures as 5xx on GET /api/collection/warnings', async () => {
+      const { fastify, store } = await buildApp();
+      const original = fastify.collectionWarningService.summarize.bind(fastify.collectionWarningService);
+      fastify.collectionWarningService.summarize = async () => {
+        throw new Error('simulated summarizer failure');
+      };
+
+      const response = await fastify.inject({
+        method: 'GET',
+        url: '/api/collection/warnings',
+        headers: dashboardAuthHeaders(store),
+      });
+      expect(response.statusCode).toBe(500);
+      fastify.collectionWarningService.summarize = original;
+    });
+
+    it('keeps genuine handler failures as 5xx on GET /api/decks', async () => {
+      const { fastify, store } = await buildApp();
+      const original = fastify.db.getAllDecks.bind(fastify.db);
+      fastify.db.getAllDecks = async () => {
+        throw new Error('simulated datastore failure');
+      };
+
+      const response = await fastify.inject({
+        method: 'GET',
+        url: '/api/decks',
+        headers: dashboardAuthHeaders(store),
+      });
+      expect(response.statusCode).toBe(500);
+      fastify.db.getAllDecks = original;
+    });
   });
 
   it('launch session can propose signal_only playbook patch', async () => {

@@ -1,6 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { applyDeckCredentialScope, sanitizeServiceForAgent } from './client-scope';
+import Fastify from 'fastify';
+import {
+  applyDeckCredentialScope,
+  isDashboardClient,
+  requireDashboardClient,
+  ClientScopeError,
+  clientScopeFailureResponse,
+  sanitizeServiceForAgent,
+} from './client-scope';
 import { Deck, Service } from '@agent-deck/shared';
+import { DatabaseManager } from '../models/database';
+import { TrustedSessionStore } from '../trusted-session/store';
+import { dashboardAuthHeaders, dashboardBearerHeaders } from '../test/auth-fixtures';
 
 const baseDeck = (overrides: Partial<Deck>): Deck => ({
   id: 'deck-1',
@@ -12,6 +23,67 @@ const baseDeck = (overrides: Partial<Deck>): Deck => ({
   createdAt: new Date().toISOString(),
   updatedAt: new Date().toISOString(),
   ...overrides,
+});
+
+describe('requestPrincipal-backed dashboard detection (NOT-773)', () => {
+  const ADMIN_SECRET = 'not773-client-scope-test-secret-0123456789abcdef';
+
+  it('treats policy-hook dashboard principal like a dashboard cookie', async () => {
+    const db = new DatabaseManager(':memory:');
+    const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const app = Fastify();
+    app.decorate('trustedSessionStore', store);
+    const request = {
+      server: app,
+      headers: dashboardBearerHeaders(ADMIN_SECRET),
+      requestPrincipal: { kind: 'dashboard' as const },
+    } as Parameters<typeof isDashboardClient>[0];
+
+    expect(isDashboardClient(request)).toBe(true);
+    expect(() => requireDashboardClient(request)).not.toThrow();
+    await app.close();
+    db.close();
+  });
+
+  it('denies agent principal with DASHBOARD_REQUIRED at route scope check', () => {
+    const request = {
+      headers: {},
+      requestPrincipal: {
+        kind: 'agent' as const,
+        mode: 'normal' as const,
+        deckId: 'deck-1',
+        session: { sessionId: 'ses_x', deckId: 'deck-1', mode: 'normal' as const },
+      },
+    } as Parameters<typeof requireDashboardClient>[0];
+
+    let caught: ClientScopeError | undefined;
+    try {
+      requireDashboardClient(request);
+    } catch (error) {
+      caught = error as ClientScopeError;
+    }
+    expect(caught?.code).toBe('DASHBOARD_REQUIRED');
+  });
+
+  it('maps unexpected scope handler errors to 5xx', () => {
+    const { status } = clientScopeFailureResponse(new Error('simulated datastore failure'));
+    expect(status).toBe(500);
+  });
+
+  it('falls back to dashboard cookie when the policy hook did not run', async () => {
+    const db = new DatabaseManager(':memory:');
+    const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const app = Fastify();
+    app.decorate('trustedSessionStore', store);
+    const request = {
+      server: app,
+      headers: dashboardAuthHeaders(store),
+    } as Parameters<typeof isDashboardClient>[0];
+
+    expect(isDashboardClient(request)).toBe(true);
+    await app.close();
+    db.close();
+  });
 });
 
 describe('applyDeckCredentialScope', () => {
