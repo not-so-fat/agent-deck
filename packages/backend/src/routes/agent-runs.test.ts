@@ -2299,3 +2299,64 @@ describe('operator run drain before a planned restart (NOT-750)', () => {
     expect(app.adapter.starts).toHaveLength(0);
   });
 });
+
+describe('wake-claim cleanup eligibility maintenance boundary (NOT-768)', () => {
+  const ADMIN_SECRET = 'wake-cleanup-admin-secret-0123456789abcdef0123';
+  let savedSecret: string | undefined;
+
+  beforeEach(() => {
+    savedSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+    process.env.AGENT_DECK_ADMIN_SECRET = ADMIN_SECRET;
+  });
+
+  afterEach(() => {
+    if (savedSecret === undefined) {
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
+    } else {
+      process.env.AGENT_DECK_ADMIN_SECRET = savedSecret;
+    }
+  });
+
+  const operator = { authorization: `Bearer ${ADMIN_SECRET}` };
+
+  function eligibility(
+    app: App,
+    runIds: string[],
+    headers: Record<string, string> = operator,
+    remoteAddress?: string,
+  ) {
+    return app.fastify.inject({
+      method: 'POST',
+      url: '/api/agent-run-wake-cleanup-eligibility',
+      headers,
+      payload: { runIds },
+      ...(remoteAddress ? { remoteAddress } : {}),
+    });
+  }
+
+  it('registers the cleanup channel under the admin-secret policy', () => {
+    expect(resolveRoutePolicy('POST', '/api/agent-run-wake-cleanup-eligibility')).toBe('requireTrustedWriter');
+  });
+
+  it('denies unauthorized callers and returns eligibility only for the host operator', async () => {
+    const app = await buildApp();
+    const runId = 'run-20261205T120000-abcdef';
+    const session = app.sessions.createRuntimeSession({ deckId: app.deckA.id, executionWorkspace: app.cwdA });
+    const denied: Array<{ label: string; headers: Record<string, string>; remoteAddress?: string }> = [
+      { label: 'anonymous', headers: {} },
+      { label: 'wrong secret', headers: bearer('not-the-admin-secret-0123456789abcdef') },
+      { label: 'run grant', headers: bearer(app.runGrant.token) },
+      { label: 'dashboard cookie', headers: dashboardAuthHeaders(app.sessions) },
+      { label: 'agent session', headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId } },
+      { label: 'remote peer with the secret', headers: operator, remoteAddress: '203.0.113.7' },
+    ];
+    for (const caller of denied) {
+      const response = await eligibility(app, [runId], caller.headers, caller.remoteAddress);
+      expect(response.statusCode, caller.label).toBeGreaterThanOrEqual(401);
+      expect(response.statusCode, caller.label).toBeLessThan(500);
+    }
+    const allowed = await eligibility(app, [runId]);
+    expect(allowed.statusCode, allowed.body).toBe(200);
+    expect(allowed.json().data.results).toEqual([{ runId, eligible: expect.any(Boolean), reason: expect.anything() }]);
+  });
+});

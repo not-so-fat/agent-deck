@@ -7,6 +7,7 @@ import {
   AGENT_RUN_DRAIN_DEFAULT_HOLD_SEC,
   AGENT_RUN_EVENTS_DEFAULT_LIMIT,
   AgentRunDrainRequestSchema,
+  AgentRunWakeCleanupEligibilityRequestSchema,
   AGENT_RUN_WORKSPACE_REQUIRED_MESSAGE,
   SessionAgentRunResponseSchema,
   StartSessionAgentRunRequestSchema,
@@ -38,6 +39,8 @@ import {
 import {
   canonicalCwd,
   createRunWakeDispatcher,
+  evaluateRunWakeClaimCleanup,
+  EMPTY_RUN_WAKE_DISPATCHER_SNAPSHOT,
   type RunWakeDispatcher,
   type RunWakeDispatcherOptions,
   type AgentRunRejectionCode,
@@ -1112,6 +1115,22 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
       const raw = (request.body as { drainId?: unknown } | null | undefined)?.drainId;
       const data = admission.release(typeof raw === 'string' && raw ? raw : undefined);
       return reply.header('Cache-Control', 'no-store').send({ success: true, data });
+    });
+
+    // NOT-768: wake-claim cleanup eligibility for agent-box (host-only).
+    scope.post<{ Body: unknown }>('/agent-run-wake-cleanup-eligibility', async (request, reply) => {
+      if (!hostOnly(request, reply)) {
+        return reply;
+      }
+      const parsed = AgentRunWakeCleanupEligibilityRequestSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        return reply
+          .status(400)
+          .send(agentRunError('INVALID_REQUEST', 'runIds (non-empty array of run ids) is required'));
+      }
+      const snapshot = wakeDispatcher?.snapshot() ?? EMPTY_RUN_WAKE_DISPATCHER_SNAPSHOT;
+      const results = evaluateRunWakeClaimCleanup(service.homeDir, parsed.data.runIds, snapshot);
+      return reply.header('Cache-Control', 'no-store').send({ success: true, data: { results } });
     });
 
     // NOT-539: trusted-session run routes behind the Agent Deck MCP
