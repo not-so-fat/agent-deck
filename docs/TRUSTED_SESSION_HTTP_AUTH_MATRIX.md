@@ -81,8 +81,8 @@ Forged `x-agent-deck-client: dashboard` without a dashboard principal: **403** `
 | Collection warnings internal fault → 5xx | `client-scope.test.ts` — `clientScopeFailureResponse`; `auth-matrix.test.ts` — decks 5xx |
 | Principal-aware client scope | `client-scope.test.ts` — NOT-773 |
 | Policy registry enumeration | `route-policy-registry.test.ts` |
-| `POST /api/agent-runs` non-grant credentials → 401 | `agent-runs.test.ts` — `agent run authorization (NOT-480)` — dashboard owner start + missing/malformed grant cases |
-| `GET /api/agent-runs/:id` dashboard inspect vs session without grant | `agent-runs.test.ts` — same describe — owner GET 200, owner POST start 401 |
+| `POST /api/agent-runs` non-grant credentials → 401 | `agent-runs.test.ts` — `agent run authorization (NOT-480)` — dashboard cookie and admin-secret bearer start, bound runtime and launch session start, missing/malformed grant cases |
+| `GET /api/agent-runs/:id` dashboard inspect vs session without grant | `agent-runs.test.ts` — same describe — dashboard cookie and admin-secret bearer GET 200, bound runtime and launch session GET 401 |
 | `POST /api/agent-runs` grant capability / deck scope → 403 | `agent-runs.test.ts` — `mcp-only`, `wrong-deck` cases |
 | Agent-run grant principal (hosted) | `agent-runs.test.ts` — `agent runs in hosted mode (NOT-480)` |
 | Trusted writer deny non–admin-secret | `agent-runs.test.ts` — `denies every caller that is not the host operator` |
