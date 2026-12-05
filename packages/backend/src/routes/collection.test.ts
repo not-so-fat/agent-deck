@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -104,8 +104,7 @@ describe('GET /api/collection/warnings (NOT-763)', () => {
   });
 
   it('serves persisted warnings after reopening a file-backed database', async () => {
-    const scratchRoot = join(tmpdir(), `agent-deck-warnings-${process.pid}`);
-    mkdirSync(scratchRoot, { recursive: true });
+    const scratchRoot = mkdtempSync(join(tmpdir(), 'agent-deck-warnings-'));
     const dbPath = join(scratchRoot, `warnings-${Date.now()}.db`);
 
     const service = await (async () => {
@@ -155,6 +154,7 @@ describe('GET /api/collection/warnings (NOT-763)', () => {
     } finally {
       await restarted.app.close();
       restartDb.close();
+      rmSync(scratchRoot, { recursive: true, force: true });
     }
   });
 
