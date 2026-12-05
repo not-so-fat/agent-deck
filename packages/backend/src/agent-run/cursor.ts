@@ -105,6 +105,8 @@ export type CursorArgvArgs = {
   prompt: string;
   tools: RunToolsProfile;
   resumeId?: string;
+  /** NOT-767: `--model`, fresh starts only. */
+  model?: string;
 };
 
 /**
@@ -172,6 +174,9 @@ export function buildCursorArgv(args: CursorArgvArgs): string[] {
   ];
   argv.push(...CURSOR_FLAGS_FOR_PROFILE[args.tools]);
   argv.push('--approve-mcps');
+  if (args.model !== undefined) {
+    argv.push('--model', args.model);
+  }
   if (args.resumeId !== undefined) {
     assertSafeCursorResumeId(args.resumeId);
     argv.push('--resume', args.resumeId);
@@ -1100,7 +1105,15 @@ export function cursorEventsFromOutput(
       ...withSession,
     });
   }
-  events.push({ kind: 'result', subtype: 'success', result: resultObject, ...withSession });
+  const reportedModel =
+    firstString(resultObject, ['actual_model', 'actualModel', 'model', 'model_id', 'modelId']) ?? undefined;
+  events.push({
+    kind: 'result',
+    subtype: 'success',
+    result: resultObject,
+    ...withSession,
+    ...(reportedModel ? { reportedModel } : {}),
+  });
   return sessionId
     ? events.map((event) => ('sessionId' in event && event.sessionId ? event : { ...event, sessionId }))
     : events;
@@ -1268,6 +1281,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
         prompt: args.prompt,
         tools: args.tools,
         ...(args.resumeId !== undefined ? { resumeId: args.resumeId } : {}),
+        ...(args.model ? { model: args.model } : {}),
       });
       // Authenticated worker MCP only: without the run token the worker
       // session could not bind its profile server-side.

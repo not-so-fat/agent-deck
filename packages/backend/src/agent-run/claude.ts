@@ -74,6 +74,8 @@ export type RunQueryMessage = {
    * `tool_input`).
    */
   permission_denials?: Array<{ tool_name?: string; tool_use_id?: string; tool_input?: unknown }>;
+  /** NOT-767: `system/init` carries the effective model for the turn. */
+  model?: string;
   /**
    * `system`/`background_tasks_changed` level signal (NOT-748): every live
    * background task after the change (REPLACE semantics).
@@ -342,6 +344,8 @@ export type RunQueryOptions = {
   canUseTool?: RunCanUseTool;
   /** Full child env; the SDK REPLACES (not merges) the subprocess env with it. */
   env?: Record<string, string>;
+  /** NOT-767: Claude model alias or id for this session. */
+  model?: string;
 };
 
 /**
@@ -605,6 +609,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
             tools: args.tools,
           }),
           ...(abortController ? { abortController } : {}),
+          ...(args.model ? { model: args.model } : {}),
           mcpServers: {
             [CLAUDE_WORKER_MCP_SERVER]: buildClaudeRunMcpServer({
               cwd: args.cwd,
@@ -641,7 +646,9 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           const sessionId =
             typeof message.session_id === 'string' && message.session_id ? message.session_id : undefined;
           const withSession = sessionId ? { sessionId } : {};
-          if (message.type === 'assistant' && typeof message.message === 'object') {
+          if (message.type === 'system' && message.subtype === 'init' && typeof message.model === 'string') {
+            yield { kind: 'reported_model', model: message.model, ...(sessionId ? { sessionId } : {}) };
+          } else if (message.type === 'assistant' && typeof message.message === 'object') {
             for (const block of message.message?.content ?? []) {
               if (block.type === 'text' && typeof block.text === 'string') {
                 yield { kind: 'text', text: block.text, ...withSession };

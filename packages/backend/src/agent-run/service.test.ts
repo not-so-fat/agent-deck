@@ -27,6 +27,9 @@ import {
   type RunMeta,
   type RunQueryFn,
 } from './index';
+import { buildCursorArgv } from './cursor';
+import { buildMuseArgv } from './muse';
+import { collectRunStatus } from './records';
 
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const DECK = { id: 'deck-api', name: 'api' };
@@ -1151,6 +1154,117 @@ describe('worker profile enforcement gate and run token (NOT-669)', () => {
       effectiveProfile: 'readonly',
       denials: meta.meta.denials,
     });
+  });
+});
+
+describe('worker model (NOT-767)', () => {
+  it('passes claude-fable-5-2 to the SDK and separates requested from client-reported model', async () => {
+    const home = makeDir('ad-svc-model-');
+    const cwd = makeDir('ad-svc-model-cwd-');
+    let lastModel: string | undefined;
+    const query: RunQueryFn = async function* (params) {
+      lastModel = params.options.model;
+      yield { type: 'system', subtype: 'init', session_id: THREAD, model: 'claude-fable-5-2-resolved' };
+      yield {
+        type: 'assistant',
+        session_id: THREAD,
+        message: { content: [{ type: 'text', text: '◆ api · 1 MCP · 0 keys · 2 playbooks' }] },
+      };
+      yield { type: 'result', subtype: 'success', session_id: THREAD, result: 'done' };
+    };
+    const service = createAgentRunService({
+      homeDir: home,
+      resolveDeck: async (ref) => (ref === DECK.name || ref === DECK.id ? { ...DECK } : null),
+      resolveDeckBinding: async () => ({ deckId: DECK.id, deckName: DECK.name }),
+      claudeProbe: async () => ({ ok: true }),
+      createAdapter: (client) => createRunAdapter(client, { claude: { query } }),
+    });
+    const outcome = await service.start(request(cwd, { client: 'claude', model: 'claude-fable-5-2' }));
+    if (outcome.kind !== 'finished') throw new Error(outcome.message);
+    expect(lastModel).toBe('claude-fable-5-2');
+    expect(readMeta(outcome.metaPath)).toMatchObject({
+      model: 'claude-fable-5-2',
+      actualModel: 'claude-fable-5-2-resolved',
+    });
+    const status = service.status(outcome.runId);
+    expect(status.found && status.info).toMatchObject({
+      model: 'claude-fable-5-2',
+      actualModel: 'claude-fable-5-2-resolved',
+    });
+  });
+
+  it('rejects unsupported models and codex resume overrides before spawn', async () => {
+    const home = makeDir('ad-svc-model-rej-');
+    const cwd = makeDir('ad-svc-model-rej-cwd-');
+    const { service, calls } = codexService(home);
+    const bad = await service.start(request(cwd, { model: 'not-listed' }));
+    expect(bad).toMatchObject({ kind: 'rejected', code: 'model_unsupported' });
+    expect(calls).toHaveLength(0);
+    await startOrigin(service, cwd, 'readonly');
+    const resumeOverride = await service.start(
+      request(cwd, { model: 'gpt-6.2-sol-high', resumeId: THREAD, prompt: 'again' }),
+    );
+    expect(resumeOverride).toMatchObject({ kind: 'rejected', code: 'model_resume_rejected' });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('puts codex model override on fresh start argv only', async () => {
+    const home = makeDir('ad-svc-model-codex-');
+    const cwd = makeDir('ad-svc-model-codex-cwd-');
+    const { service, calls } = codexService(home);
+    const outcome = await service.start(request(cwd, { model: 'gpt-6.2-sol-high' }));
+    if (outcome.kind !== 'finished') throw new Error(outcome.message);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].argv).toContain('model="gpt-6.2-sol-high"');
+  });
+
+  it('puts cursor and muse model overrides on start argv', () => {
+    expect(
+      buildCursorArgv({ tools: 'readonly', prompt: 'hi', model: 'composer-2.5' }),
+    ).toEqual(expect.arrayContaining(['--model', 'composer-2.5']));
+    expect(buildMuseArgv({ tools: 'readonly', prompt: 'hi', model: 'muse-wonder-1.0-high' })).toEqual(
+      expect.arrayContaining(['--model', 'muse-wonder-1.0-high']),
+    );
+  });
+
+  it('survives a new service instance over the same home and keeps legacy runs readable', async () => {
+    const home = makeDir('ad-svc-model-restart-');
+    const cwd = makeDir('ad-svc-model-restart-cwd-');
+    const adapter = fixtureAdapter('claude', {
+      events: [
+        { kind: 'reported_model', model: 'claude-fable-5-2-seen', sessionId: THREAD },
+        ...successEvents(THREAD),
+      ],
+    });
+    const { service } = makeService(home, adapter);
+    const outcome = await service.start(request(cwd, { client: 'claude', model: 'claude-fable-5-2' }));
+    if (outcome.kind !== 'finished') throw new Error(outcome.message);
+    const runId = outcome.runId;
+
+    const restarted = makeService(home, adapter).service;
+    const status = restarted.status(runId);
+    expect(status.found && status.info).toMatchObject({
+      model: 'claude-fable-5-2',
+      actualModel: 'claude-fable-5-2-seen',
+    });
+
+    const legacyRunId = 'run-20260101T000000-dead01';
+    const legacyPaths = runPaths(home, legacyRunId);
+    fs.mkdirSync(path.dirname(legacyPaths.metaPath), { recursive: true });
+    writeRunMeta(legacyPaths.metaPath, {
+      runId: legacyRunId,
+      deck: DECK.id,
+      client: 'claude',
+      tools: 'readonly',
+      cwd,
+      pid: DEAD_PID,
+      startedAt: new Date().toISOString(),
+      state: 'ended',
+    });
+    const legacy = collectRunStatus(legacyRunId, home);
+    expect(legacy.found && legacy.info).toMatchObject({ runId: legacyRunId, state: 'ended' });
+    expect(legacy.found && legacy.info).not.toHaveProperty('model');
+    expect(legacy.found && legacy.info).not.toHaveProperty('actualModel');
   });
 });
 

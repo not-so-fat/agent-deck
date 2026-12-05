@@ -20,6 +20,29 @@ export class DestinationGuardError extends Error {
   }
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw signal.reason ?? new Error('Aborted');
+}
+
+async function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 const defaultResolver: DestinationResolver = async (hostname) => {
   if (isIP(hostname)) {
     return [{ address: hostname, family: isIP(hostname) as 4 | 6 }];
@@ -114,16 +137,18 @@ export class DestinationGuard {
     );
   }
 
-  async assertUrlAllowed(input: string | URL): Promise<void> {
+  async assertUrlAllowed(input: string | URL, signal?: AbortSignal): Promise<void> {
+    throwIfAborted(signal);
     if (!this.enabled) return;
     const url = input instanceof URL ? input : new URL(input);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       throw new Error('Remote service destinations must use HTTP or HTTPS');
     }
-    await this.resolveAndValidate(url.hostname);
+    await this.resolveAndValidate(url.hostname, signal);
   }
 
-  async resolveAndValidate(hostname: string): Promise<ResolvedAddress[]> {
+  async resolveAndValidate(hostname: string, signal?: AbortSignal): Promise<ResolvedAddress[]> {
+    throwIfAborted(signal);
     if (!this.enabled) return [];
     const normalized = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
     if (normalized === 'localhost') throw new DestinationGuardError('loopback');
@@ -136,7 +161,7 @@ export class DestinationGuard {
       return [{ address: normalized, family: literalFamily as 4 | 6 }];
     }
 
-    const answers = await this.resolver(normalized);
+    const answers = await awaitWithAbort(this.resolver(normalized), signal);
     if (answers.length === 0) throw new Error('Remote destination hostname did not resolve');
     for (const { address } of answers) {
       const category = classifyDeniedAddress(address);
@@ -249,7 +274,7 @@ async function followRedirects(
   remaining = 20,
   requester: GuardedRequester = requestOnce,
 ): Promise<Response> {
-  await guard.assertUrlAllowed(state.url);
+  await guard.assertUrlAllowed(state.url, state.signal);
   const response = await requester(state, guard);
   const location = response.headers.get('location');
   if (![301, 302, 303, 307, 308].includes(response.status) || !location) return response;

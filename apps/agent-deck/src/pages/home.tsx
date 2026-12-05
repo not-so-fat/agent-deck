@@ -43,7 +43,7 @@ import { Search, Layers, Bolt, Server, KeyRound, BookOpen, Plus, Filter, ArrowUp
 import { Link } from "wouter";
 import { listPlaybookPatches } from "@/lib/playbook-patches";
 import { getFeedbackSignalCount } from "@/lib/feedback-signals";
-import { isDashboardAuthError } from "@/lib/queryClient";
+import { DASHBOARD_COLLECTION_STALE_MS, isDashboardAuthError } from "@/lib/queryClient";
 import { copyMcpEndpointToClipboard } from "@/lib/mcp-endpoint";
 import AgentDeckLogo from "@/assets/AgentDeckLogo3.png";
 import { useToast } from "@/hooks/use-toast";
@@ -151,22 +151,31 @@ export default function Home() {
   } = useDragAndDrop(editingDeckId);
 
   // Fetch services
-  const { data: servicesResponse, isLoading: servicesLoading, error: servicesError } = useQuery<{success: boolean, data: Service[]}>({
-    queryKey: ['/api/services'],
+  const {
+    data: servicesResponse,
+    isLoading: servicesLoading,
+    error: servicesError,
+    refetch: refetchServices,
+    isFetching: servicesFetching,
+  } = useQuery<{ success: boolean; data: Service[] }>({
+    queryKey: ["/api/services"],
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   // Fetch credentials (API keys)
   const { data: credentialsResponse, isLoading: credentialsLoading } = useQuery<{ success: boolean; data: Credential[] }>({
     queryKey: ["/api/credentials/vault"],
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   const { data: playbooksResponse, isLoading: playbooksLoading } = useQuery<{ success: boolean; data: Playbook[] }>({
     queryKey: ["/api/playbooks/vault"],
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   const { data: collectionWarningsResponse } = useQuery<{ success: boolean; data: CollectionWarningsPayload }>({
     queryKey: ["/api/collection/warnings"],
-    staleTime: 60_000,
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   // One shared trailing-30-day usage classification for the whole grid —
@@ -304,7 +313,7 @@ export default function Home() {
     setHoveredCardId(cardId);
   };
 
-  const hasFatalError = servicesError || decksError;
+  const hasFatalError = decksError;
   
   if (hasFatalError) {
     if (isDashboardAuthError(decksError) || isDashboardAuthError(servicesError)) {
@@ -336,7 +345,7 @@ export default function Home() {
   }
 
   // Add loading state
-  if (servicesLoading || decksLoading || credentialsLoading || playbooksLoading) {
+  if (decksLoading || credentialsLoading || playbooksLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-900">
         <div className="text-center">
@@ -759,6 +768,26 @@ export default function Home() {
                     </div>
                   ))}
                 </div>
+              ) : servicesError && isDashboardAuthError(servicesError) ? (
+                <DashboardRecovery />
+              ) : collectionCount === 0 && servicesError ? (
+                <div className="text-center py-12 px-4" data-testid="collection-services-error">
+                  <h3 className="text-lg font-semibold text-red-400 mb-2">Could not load services</h3>
+                  <p className="text-gray-400 text-sm mb-4">
+                    {servicesError instanceof Error
+                      ? servicesError.message
+                      : "The services request failed."}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void refetchServices()}
+                    disabled={servicesFetching}
+                    data-testid="button-retry-services"
+                  >
+                    {servicesFetching ? "Retrying…" : "Retry"}
+                  </Button>
+                </div>
               ) : collectionCount === 0 ? (
                 <div className="text-center py-12">
                   <div className="text-gray-400 mb-4">
@@ -801,6 +830,25 @@ export default function Home() {
                   )}
                 </div>
               ) : (
+                <>
+                  {servicesError ? (
+                    <div
+                      className="mb-3 rounded-lg border border-red-400/30 bg-red-500/10 px-3 py-2 text-sm text-red-100"
+                      data-testid="collection-services-error-banner"
+                    >
+                      <span className="font-medium">Could not load services.</span>{" "}
+                      {servicesError instanceof Error ? servicesError.message : "The request failed."}{" "}
+                      <button
+                        type="button"
+                        className="ml-1 underline hover:text-white disabled:opacity-50"
+                        onClick={() => void refetchServices()}
+                        disabled={servicesFetching}
+                        data-testid="button-retry-services"
+                      >
+                        {servicesFetching ? "Retrying…" : "Retry"}
+                      </button>
+                    </div>
+                  ) : null}
                 <div
                   className="relative isolate grid grid-cols-[repeat(auto-fill,5rem)] gap-y-2 pr-12"
                   style={{ isolation: "isolate" }}
@@ -866,6 +914,7 @@ export default function Home() {
                     );
                   })}
                 </div>
+                </>
               )}
               </div>
             </div>

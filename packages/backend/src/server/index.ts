@@ -1,9 +1,8 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyServerOptions } from 'fastify';
 import websocket from '@fastify/websocket';
 import { registerCors } from './cors-origins';
-import fastifyStatic from '@fastify/static';
+import { registerDashboardStatic } from './dashboard-static';
 import fs from 'node:fs';
-import path from 'node:path';
 import { DatabaseManager } from '../models/database';
 import { ServiceManager } from '../services/service-manager';
 import { MCPClientManager } from '../services/mcp-client-manager';
@@ -53,12 +52,15 @@ import { registerHealthRoutes } from './health';
 import { resolveAgentDeckHome } from '../lib/paths';
 import { AuditStore } from '../audit/store';
 import { registerAuditRoutes } from '../routes/audit';
+import { buildFastifyLoggerOptions } from './log-level';
 
-export async function createServer() {
+export type CreateServerOptions = {
+  logger?: FastifyServerOptions['logger'];
+};
+
+export async function createServer(options: CreateServerOptions = {}) {
   const fastify = Fastify({
-    logger: {
-      level: 'info',
-    },
+    logger: options.logger ?? buildFastifyLoggerOptions(),
     // Fastify's default ('idle') also drops a connection whose handler has not
     // written a byte yet; graceful shutdown must let that request finish.
     // Node's server.close() already closes truly idle keep-alive sockets.
@@ -212,17 +214,7 @@ export async function createServer() {
 
   const uiDist = process.env.AGENT_DECK_UI_DIST?.trim();
   if (uiDist && fs.existsSync(uiDist)) {
-    await fastify.register(fastifyStatic, {
-      root: path.resolve(uiDist),
-      prefix: '/',
-    });
-
-    fastify.setNotFoundHandler(async (request, reply) => {
-      if (request.url.startsWith('/api/')) {
-        return reply.status(404).send({ success: false, error: 'Not found' });
-      }
-      return reply.sendFile('index.html', path.resolve(uiDist));
-    });
+    await registerDashboardStatic(fastify, uiDist);
   } else if (!uiDist) {
     // Root endpoint when UI is not bundled (API-only mode)
     fastify.get('/', async () => ({

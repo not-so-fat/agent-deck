@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { AgentRunModelRequestSchema } from './worker-model';
+
 /**
  * Agent run HTTP contract (NOT-480): one coding-agent attempt on the Agent
  * Deck host, started or continued by an authenticated remote coordinator.
@@ -58,6 +60,8 @@ export const CreateAgentRunRequestSchema = z
      * worktree `cwd`, and a clean Git index.
      */
     prepareFinalization: z.boolean().default(false),
+    /** NOT-767: worker model override (client-specific allowlist; resume rules apply). */
+    model: AgentRunModelRequestSchema,
   })
   .strict();
 
@@ -94,6 +98,8 @@ export const StartSessionAgentRunRequestSchema = z
      * deck, or workspace scope.
      */
     wakeTarget: RunWakeTargetSchema.optional(),
+    /** NOT-767: worker model override (client-specific allowlist; resume rules apply). */
+    model: AgentRunModelRequestSchema,
   })
   .strict();
 
@@ -180,6 +186,10 @@ export const AgentRunStatusSchema = z
     effectiveProfile: AgentRunToolsSchema,
     /** NOT-669: profile denials recorded on this run, oldest first. */
     denials: z.array(AgentRunDenialSchema),
+    /** NOT-767: requested worker model when start_run passed `model`; absent on older runs. */
+    model: z.string().nullable().optional(),
+    /** NOT-767: client-reported effective model when the adapter observed one; never inferred. */
+    actualModel: z.string().nullable().optional(),
   })
   .strict();
 
@@ -360,6 +370,9 @@ export const AgentRunErrorCodeSchema = z.enum([
   'FINALIZATION_FAILED',
   // NOT-750: an operator drain closed run admission before a planned restart.
   'RUNS_DRAINING',
+  // NOT-767: worker model allowlist / resume override.
+  'MODEL_UNSUPPORTED',
+  'MODEL_RESUME_REJECTED',
 ]);
 
 /**
@@ -416,6 +429,45 @@ export const AgentRunDrainStatusSchema = z
 export type AgentRunDrainRequest = z.infer<typeof AgentRunDrainRequestSchema>;
 export type AgentRunDrainOutcome = z.infer<typeof AgentRunDrainOutcomeSchema>;
 export type AgentRunDrainStatus = z.infer<typeof AgentRunDrainStatusSchema>;
+
+/**
+ * NOT-768: host-only maintenance check for agent-box wake-claim cleanup.
+ * Answers whether Deck still has pending or in-flight dispatch for each run id.
+ */
+export const AGENT_RUN_WAKE_CLEANUP_ELIGIBILITY_MAX_RUN_IDS = 100;
+
+export const RunWakeCleanupIneligibilityReasonSchema = z.enum([
+  'pending_wake_entry',
+  'in_flight_dispatch',
+  'retry_backoff',
+  'inconsistent_wake_state',
+  'uncertain',
+]);
+
+export const RunWakeCleanupEligibilityRowSchema = z
+  .object({
+    runId: AgentRunIdSchema,
+    eligible: z.boolean(),
+    reason: RunWakeCleanupIneligibilityReasonSchema.nullable(),
+  })
+  .strict();
+
+export const AgentRunWakeCleanupEligibilityRequestSchema = z
+  .object({
+    runIds: z.array(AgentRunIdSchema).min(1).max(AGENT_RUN_WAKE_CLEANUP_ELIGIBILITY_MAX_RUN_IDS),
+  })
+  .strict();
+
+export const AgentRunWakeCleanupEligibilityResponseSchema = z
+  .object({
+    results: z.array(RunWakeCleanupEligibilityRowSchema),
+  })
+  .strict();
+
+export type RunWakeCleanupIneligibilityReason = z.infer<typeof RunWakeCleanupIneligibilityReasonSchema>;
+export type RunWakeCleanupEligibilityRow = z.infer<typeof RunWakeCleanupEligibilityRowSchema>;
+export type AgentRunWakeCleanupEligibilityRequest = z.infer<typeof AgentRunWakeCleanupEligibilityRequestSchema>;
+export type AgentRunWakeCleanupEligibilityResponse = z.infer<typeof AgentRunWakeCleanupEligibilityResponseSchema>;
 
 export type AgentRunClient = z.infer<typeof AgentRunClientSchema>;
 export type AgentRunTools = z.infer<typeof AgentRunToolsSchema>;

@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 
 import { resolveAgentDeckHome } from '../lib/paths';
 import { registerHealthRoutes } from './health';
+import { buildFastifyLoggerOptions } from './log-level';
 
 const STORAGE_ERROR_CODES = new Set([
   'EACCES',
@@ -40,7 +41,7 @@ export function createStorageFailureServer(
   options: { env?: NodeJS.ProcessEnv; dataPath?: string } = {},
 ) {
   const fastify = Fastify({
-    logger: { level: 'info' },
+    logger: buildFastifyLoggerOptions(options.env),
     // Fastify's default ('idle') also drops a connection whose handler has not
     // written a byte yet; graceful shutdown must let that request finish.
     // Node's server.close() already closes truly idle keep-alive sockets.

@@ -62,6 +62,9 @@ export type AuditReasonCode =
   | 'workspace_mismatch'
   | 'client_unavailable'
   | 'profile_unsupported'
+  // NOT-767: worker model rejected before spawn.
+  | 'model_unsupported'
+  | 'model_resume_rejected'
   | 'resume_unverified'
   | 'run_error'
   // NOT-481: cancellation and reconciliation reasons.

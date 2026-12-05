@@ -536,6 +536,37 @@ describe('POST /api/agent-runs validation (NOT-480)', () => {
   });
 });
 
+describe('worker model on HTTP routes (NOT-767)', () => {
+  it('rejects unsafe syntax with MODEL_UNSUPPORTED, service messaging, and audit before spawn', async () => {
+    const app = await buildApp();
+    const response = await post(app, app.runGrant.token, startBody(app, { client: 'claude', model: 'bad id' }));
+    expect(response.statusCode).toBe(422);
+    const body = response.json();
+    expect(body).toMatchObject({ success: false, error_code: 'MODEL_UNSUPPORTED' });
+    expect(body.error).toContain('claude');
+    expect(body.error).toContain('safe identifier');
+    expect(app.adapter.starts).toHaveLength(0);
+    expect(
+      app.audit.list({ limit: 20 }).filter((row) => row.event === 'agent_run.denied' && row.reasonCode === 'model_unsupported'),
+    ).toHaveLength(1);
+  });
+
+  it('rejects empty and overlong models with MODEL_UNSUPPORTED before spawn', async () => {
+    const app = await buildApp();
+    for (const [model, client] of [
+      ['', 'claude'],
+      ['x'.repeat(201), 'codex'],
+    ] as const) {
+      const response = await post(app, app.runGrant.token, startBody(app, { client, model }));
+      expect(response.statusCode).toBe(422);
+      const body = response.json();
+      expect(body).toMatchObject({ success: false, error_code: 'MODEL_UNSUPPORTED' });
+      expect(body.error).toContain(client);
+    }
+    expect(app.adapter.starts).toHaveLength(0);
+  });
+});
+
 describe('Idempotency-Key (NOT-480)', () => {
   it('returns the original run for the same normalized body and 409 for another body', async () => {
     const app = await buildApp();
@@ -564,6 +595,19 @@ describe('Idempotency-Key (NOT-480)', () => {
     expect(otherRun.json().data.runId).not.toBe(runId);
 
     expect(app.adapter.starts).toHaveLength(2);
+  });
+
+  it('returns 409 when the same key is reused with a different model (NOT-767)', async () => {
+    const app = await buildApp();
+    const key = freshKey();
+    const first = await post(app, app.runGrant.token, startBody(app, { model: 'gpt-6.2-sol-high' }), key);
+    expect(first.statusCode).toBe(202);
+    await terminalStatus(app, first.json().data.runId);
+
+    const conflict = await post(app, app.runGrant.token, startBody(app, { model: 'gpt-6.2-astra-max' }), key);
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json()).toMatchObject({ error_code: 'IDEMPOTENCY_CONFLICT' });
+    expect(app.adapter.starts).toHaveLength(1);
   });
 
   it('concurrent requests with one key start exactly one run', async () => {
@@ -722,12 +766,14 @@ describe('redaction and audit (NOT-480)', () => {
 
     const statusKeys = Object.keys(status.json().data).sort();
     expect(statusKeys).toEqual([
+      'actualModel',
       'client',
       'deckId',
       'denials',
       'effectiveProfile',
       'finalization',
       'lastEventAt',
+      'model',
       'runId',
       'sessionId',
       'startedAt',
@@ -2297,5 +2343,66 @@ describe('operator run drain before a planned restart (NOT-750)', () => {
     const response = await post(app, app.runGrant.token, startBody(app, { wakeTarget: 'a'.repeat(64) }));
     expect(response.statusCode).toBe(400);
     expect(app.adapter.starts).toHaveLength(0);
+  });
+});
+
+describe('wake-claim cleanup eligibility maintenance boundary (NOT-768)', () => {
+  const ADMIN_SECRET = 'wake-cleanup-admin-secret-0123456789abcdef0123';
+  let savedSecret: string | undefined;
+
+  beforeEach(() => {
+    savedSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+    process.env.AGENT_DECK_ADMIN_SECRET = ADMIN_SECRET;
+  });
+
+  afterEach(() => {
+    if (savedSecret === undefined) {
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
+    } else {
+      process.env.AGENT_DECK_ADMIN_SECRET = savedSecret;
+    }
+  });
+
+  const operator = { authorization: `Bearer ${ADMIN_SECRET}` };
+
+  function eligibility(
+    app: App,
+    runIds: string[],
+    headers: Record<string, string> = operator,
+    remoteAddress?: string,
+  ) {
+    return app.fastify.inject({
+      method: 'POST',
+      url: '/api/agent-run-wake-cleanup-eligibility',
+      headers,
+      payload: { runIds },
+      ...(remoteAddress ? { remoteAddress } : {}),
+    });
+  }
+
+  it('registers the cleanup channel under the admin-secret policy', () => {
+    expect(resolveRoutePolicy('POST', '/api/agent-run-wake-cleanup-eligibility')).toBe('requireTrustedWriter');
+  });
+
+  it('denies unauthorized callers and returns eligibility only for the host operator', async () => {
+    const app = await buildApp();
+    const runId = 'run-20261205T120000-abcdef';
+    const session = app.sessions.createRuntimeSession({ deckId: app.deckA.id, executionWorkspace: app.cwdA });
+    const denied: Array<{ label: string; headers: Record<string, string>; remoteAddress?: string }> = [
+      { label: 'anonymous', headers: {} },
+      { label: 'wrong secret', headers: bearer('not-the-admin-secret-0123456789abcdef') },
+      { label: 'run grant', headers: bearer(app.runGrant.token) },
+      { label: 'dashboard cookie', headers: dashboardAuthHeaders(app.sessions) },
+      { label: 'agent session', headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId } },
+      { label: 'remote peer with the secret', headers: operator, remoteAddress: '203.0.113.7' },
+    ];
+    for (const caller of denied) {
+      const response = await eligibility(app, [runId], caller.headers, caller.remoteAddress);
+      expect(response.statusCode, caller.label).toBeGreaterThanOrEqual(401);
+      expect(response.statusCode, caller.label).toBeLessThan(500);
+    }
+    const allowed = await eligibility(app, [runId]);
+    expect(allowed.statusCode, allowed.body).toBe(200);
+    expect(allowed.json().data.results).toEqual([{ runId, eligible: expect.any(Boolean), reason: expect.anything() }]);
   });
 });
