@@ -102,12 +102,18 @@ export function enqueueRunWake(homeDir: string, runId: string, wakeTarget: strin
   fs.renameSync(tmp, target);
 }
 
-function hasPendingWakeEntryFile(homeDir: string, runId: string): boolean {
+type PendingWakeEntryProbe = 'present' | 'absent' | 'uncertain';
+
+function probePendingWakeEntryFile(homeDir: string, runId: string): PendingWakeEntryProbe {
   try {
     fs.accessSync(entryPath(homeDir, runId));
-    return true;
-  } catch {
-    return false;
+    return 'present';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return 'absent';
+    }
+    return 'uncertain';
   }
 }
 
@@ -134,8 +140,12 @@ export function evaluateRunWakeClaimCleanup(
     if (backingOff.has(runId)) {
       return { runId, eligible: false, reason: 'retry_backoff' as const };
     }
-    if (hasPendingWakeEntryFile(homeDir, runId)) {
+    const pendingEntry = probePendingWakeEntryFile(homeDir, runId);
+    if (pendingEntry === 'present') {
       return { runId, eligible: false, reason: 'pending_wake_entry' as const };
+    }
+    if (pendingEntry === 'uncertain') {
+      return { runId, eligible: false, reason: 'uncertain' as const };
     }
 
     const read = readRunMeta(runPaths(homeDir, runId).metaPath);

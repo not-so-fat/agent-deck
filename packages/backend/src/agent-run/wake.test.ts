@@ -521,6 +521,36 @@ describe('run wake claim cleanup eligibility (NOT-768)', () => {
     });
   });
 
+  it('safety matrix: unreadable pending entry probe stays uncertain (not safe absence)', () => {
+    const ctx = setup();
+    const runId = fakeRunId();
+    writeRecord(ctx.home, runId, { state: 'ended', wakeTarget: TARGET });
+    enqueueRunWake(ctx.home, runId, TARGET);
+
+    const realAccess = fs.accessSync.bind(fs);
+    const restore = (): void => {
+      fs.accessSync = realAccess;
+    };
+    const pendingFile = path.join(runWakePendingDir(ctx.home), `${runId}.json`);
+    fs.accessSync = (target: fs.PathLike, mode?: number) => {
+      if (String(target) === pendingFile) {
+        const error = new Error('EACCES') as NodeJS.ErrnoException;
+        error.code = 'EACCES';
+        throw error;
+      }
+      return realAccess(target, mode);
+    };
+    try {
+      expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [runId]), runId)).toEqual({
+        runId,
+        eligible: false,
+        reason: 'uncertain',
+      });
+    } finally {
+      restore();
+    }
+  });
+
   it('safety matrix: leader-offline retry keeps the pending entry ineligible', async () => {
     const ctx = setup();
     installHook(ctx.home);
