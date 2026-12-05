@@ -52,6 +52,7 @@ describe('GET /api/services icon list latency (NOT-761)', () => {
     const store = new TrustedSessionStore(db.getSqliteDatabase());
     const fastify = Fastify();
     fastify.decorate('db', db);
+    fastify.addHook('onClose', async () => db.close());
     fastify.decorate('trustedSessionStore', store);
     fastify.decorate('serviceManager', serviceManager);
     fastify.decorate('broadcastServiceUpdate', () => {});
@@ -84,12 +85,16 @@ describe('GET /api/services icon list latency (NOT-761)', () => {
     expect(getResolveCalls()).toBe(1);
     expect(serviceManager.iconBackfillInFlightCount()).toBe(1);
 
+    const burstStarted = Date.now();
     const burst = await Promise.all(
       Array.from({ length: 4 }, () =>
         fastify.inject({ method: 'GET', url: '/api/services', headers }),
       ),
     );
+    const burstElapsed = Date.now() - burstStarted;
     expect(burst.every((r) => r.statusCode === 200)).toBe(true);
+    expect(burstElapsed).toBeLessThan(1_000);
+    console.info('Services GET ms:', elapsed, 'four concurrent GETs ms:', burstElapsed, 'resolver calls:', getResolveCalls());
     expect(getResolveCalls()).toBe(1);
   });
 });
