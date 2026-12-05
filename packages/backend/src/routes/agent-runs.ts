@@ -576,7 +576,7 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
           prompt: body.prompt,
           tools: body.tools,
           ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
-          ...(body.model ? { model: body.model } : {}),
+          ...(body.model !== undefined ? { model: body.model } : {}),
         },
         { runId, ownProcessGroup: true, ...(beforeStart ? { beforeStart } : {}) },
       );
@@ -1291,7 +1291,7 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
               tools: body.tools,
           ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
           ...(body.playbookVersion ? { playbookPin: body.playbookVersion } : {}),
-          ...(body.model ? { model: body.model } : {}),
+          ...(body.model !== undefined ? { model: body.model } : {}),
           trustedBinding: { deckId: caller.deckId },
               startedBySessionId: caller.sessionId,
               // NOT-750: stored privately with the run; scope stays the session's.

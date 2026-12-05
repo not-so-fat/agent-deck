@@ -19,9 +19,10 @@ export const AgentRunModelSchema = z
 export type AgentRunModel = z.infer<typeof AgentRunModelSchema>;
 
 /**
- * Request-side model field: length bound only. Syntax and per-client rules are
- * enforced in the agent-run service so failures stay client-specific (NOT-767).
+ * Request-side model field: passthrough string only. Syntax, length, and
+ * per-client rules are enforced in the agent-run service so HTTP/MCP return
+ * MODEL_UNSUPPORTED with actionable client-specific errors (NOT-767).
  */
-export const AgentRunModelRequestSchema = z.string().max(AGENT_RUN_MODEL_MAX_CHARS).optional();
+export const AgentRunModelRequestSchema = z.string().optional();
 
 export type AgentRunModelRequest = z.infer<typeof AgentRunModelRequestSchema>;

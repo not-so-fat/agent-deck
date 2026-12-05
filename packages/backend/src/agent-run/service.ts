@@ -711,7 +711,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
         ...(launchDeckId ? { launchDeckId } : {}),
         scratchDir,
-        ...(request.model ? { model: request.model } : {}),
+        ...(request.model !== undefined ? { model: request.model } : {}),
       };
       const startPlan = adapter.planStart(startArgs);
       if (!startPlan.ok) {
@@ -776,7 +776,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         ...(request.wakeTarget ? { wakeTarget: request.wakeTarget } : {}),
         runTokenHash: hashRunToken(runToken),
         scratchDir,
-        ...(request.model ? { model: request.model } : {}),
+        ...(request.model !== undefined ? { model: request.model } : {}),
       };
       writeRunMeta(metaPath, meta);
       // NOT-669: the token pointer makes this run resolvable from its worker

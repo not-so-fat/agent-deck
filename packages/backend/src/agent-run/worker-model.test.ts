@@ -9,9 +9,27 @@ describe('validateWorkerModelRequest (NOT-767)', () => {
     }
   });
 
-  it('rejects unsafe syntax before client rules', () => {
-    expect(validateWorkerModelRequest('claude', { model: 'bad id' })).toMatchObject({ ok: false });
-    expect(validateWorkerModelRequest('claude', { model: '../escape' })).toMatchObject({ ok: false });
+  it('rejects unsafe syntax before client rules with client-specific messaging', () => {
+    const unsafe = validateWorkerModelRequest('claude', { model: 'bad id' });
+    expect(unsafe).toMatchObject({ ok: false });
+    if (unsafe.ok) throw new Error('expected rejection');
+    expect(unsafe.message).toContain('claude');
+    expect(unsafe.message).toContain('safe identifier');
+
+    const escape = validateWorkerModelRequest('codex', { model: '../escape' });
+    expect(escape).toMatchObject({ ok: false });
+    if (escape.ok) throw new Error('expected rejection');
+    expect(escape.message).toContain('codex');
+
+    const empty = validateWorkerModelRequest('cursor', { model: '' });
+    expect(empty).toMatchObject({ ok: false });
+    if (empty.ok) throw new Error('expected rejection');
+    expect(empty.message).toContain('cursor');
+
+    const overlong = validateWorkerModelRequest('muse', { model: 'm'.repeat(201) });
+    expect(overlong).toMatchObject({ ok: false });
+    if (overlong.ok) throw new Error('expected rejection');
+    expect(overlong.message).toContain('muse');
   });
 
   it('rejects unsupported claude models with an actionable message', () => {

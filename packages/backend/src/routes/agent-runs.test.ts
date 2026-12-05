@@ -543,11 +543,27 @@ describe('worker model on HTTP routes (NOT-767)', () => {
     expect(response.statusCode).toBe(422);
     const body = response.json();
     expect(body).toMatchObject({ success: false, error_code: 'MODEL_UNSUPPORTED' });
+    expect(body.error).toContain('claude');
     expect(body.error).toContain('safe identifier');
     expect(app.adapter.starts).toHaveLength(0);
     expect(
       app.audit.list({ limit: 20 }).filter((row) => row.event === 'agent_run.denied' && row.reasonCode === 'model_unsupported'),
     ).toHaveLength(1);
+  });
+
+  it('rejects empty and overlong models with MODEL_UNSUPPORTED before spawn', async () => {
+    const app = await buildApp();
+    for (const [model, client] of [
+      ['', 'claude'],
+      ['x'.repeat(201), 'codex'],
+    ] as const) {
+      const response = await post(app, app.runGrant.token, startBody(app, { client, model }));
+      expect(response.statusCode).toBe(422);
+      const body = response.json();
+      expect(body).toMatchObject({ success: false, error_code: 'MODEL_UNSUPPORTED' });
+      expect(body.error).toContain(client);
+    }
+    expect(app.adapter.starts).toHaveLength(0);
   });
 });
 
@@ -750,12 +766,14 @@ describe('redaction and audit (NOT-480)', () => {
 
     const statusKeys = Object.keys(status.json().data).sort();
     expect(statusKeys).toEqual([
+      'actualModel',
       'client',
       'deckId',
       'denials',
       'effectiveProfile',
       'finalization',
       'lastEventAt',
+      'model',
       'runId',
       'sessionId',
       'startedAt',

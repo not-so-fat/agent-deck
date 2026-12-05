@@ -8,14 +8,24 @@ const MODEL_ID_RE =
   /^[a-zA-Z0-9](?:[a-zA-Z0-9._+-]*(?:\[[a-zA-Z0-9_=,.\-+]*\])?)?$/;
 const MODEL_ID_MAX = 200;
 
-function parseModelSyntax(value: string): { ok: true; model: string } | { ok: false; message: string } {
+function parseModelSyntax(
+  client: RunClient,
+  value: string,
+): { ok: true; model: string } | { ok: false; message: string } {
   if (value.length < 1 || value.length > MODEL_ID_MAX) {
-    return { ok: false, message: 'model must be 1-200 characters' };
+    return {
+      ok: false,
+      message:
+        `Model for ${client} runs must be 1-${MODEL_ID_MAX} characters. ` +
+        'Omit model to use the client default.',
+    };
   }
   if (!MODEL_ID_RE.test(value)) {
     return {
       ok: false,
-      message: 'model must be a safe identifier (letters, digits, . _ + -, optional [...] parameters)',
+      message:
+        `Model ${JSON.stringify(value)} is not a safe identifier for ${client} runs ` +
+        '(letters, digits, . _ + -, optional [...] parameters).',
     };
   }
   return { ok: true, model: value };
@@ -124,7 +134,7 @@ export function validateWorkerModelRequest(
   if (input.model === undefined) {
     return { ok: true };
   }
-  const parsed = parseModelSyntax(input.model);
+  const parsed = parseModelSyntax(client, input.model);
   if (!parsed.ok) {
     return parsed;
   }
