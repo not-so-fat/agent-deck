@@ -46,6 +46,7 @@ import {
   generateShortId,
 } from '@agent-deck/shared';
 import type { CollectionOAuthProbeRecord } from './collection-oauth-probe-record';
+import { computeCollectionOAuthDiscoveryIdentity } from '../services/collection-oauth-discovery-identity';
 
 export const STORE_CONTENT_HASH = 'store_content_hash';
 export const STORE_LAST_REINDEX = 'store_last_reindex';
@@ -231,6 +232,60 @@ export class DatabaseManager {
         .prepare(`UPDATE feedback_signals SET status = 'open' WHERE status = 'unreviewed'`)
         .run();
     }
+
+    this.migrateCollectionOAuthProbeCacheToIdentityKey();
+  }
+
+  /** NOT-763 repair: key probe cache by discovery identity, not service id. */
+  private migrateCollectionOAuthProbeCacheToIdentityKey(): void {
+    if (!this.tableExists('collection_oauth_probe_cache')) {
+      return;
+    }
+
+    const columns = this.db
+      .prepare('PRAGMA table_info(collection_oauth_probe_cache)')
+      .all() as Array<{ name: string; pk: number }>;
+    const pkColumn = columns.find((column) => column.pk === 1);
+    if (pkColumn?.name === 'discovery_identity') {
+      return;
+    }
+
+    this.db.exec(`
+      CREATE TABLE collection_oauth_probe_cache_identity (
+        discovery_identity TEXT PRIMARY KEY,
+        oauth_required INTEGER,
+        probed_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        next_retry_at TEXT,
+        failure_count INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+
+    this.db.exec(`
+      INSERT INTO collection_oauth_probe_cache_identity (
+        discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
+      )
+      SELECT
+        o1.discovery_identity,
+        o1.oauth_required,
+        o1.probed_at,
+        o1.expires_at,
+        o1.next_retry_at,
+        o1.failure_count
+      FROM collection_oauth_probe_cache o1
+      INNER JOIN (
+        SELECT discovery_identity, MAX(probed_at) AS probed_at
+        FROM collection_oauth_probe_cache
+        GROUP BY discovery_identity
+      ) latest
+        ON latest.discovery_identity = o1.discovery_identity
+       AND latest.probed_at = o1.probed_at
+    `);
+
+    this.db.exec('DROP TABLE collection_oauth_probe_cache');
+    this.db.exec(
+      'ALTER TABLE collection_oauth_probe_cache_identity RENAME TO collection_oauth_probe_cache',
+    );
   }
 
   private dropColumnIfExists(tableName: string, columnName: string): void {
@@ -492,14 +547,12 @@ export class DatabaseManager {
     // NOT-763: background MCP OAuth-required discovery cache for collection warnings.
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS collection_oauth_probe_cache (
-        service_id TEXT PRIMARY KEY,
-        discovery_identity TEXT NOT NULL,
+        discovery_identity TEXT PRIMARY KEY,
         oauth_required INTEGER,
         probed_at TEXT NOT NULL,
         expires_at TEXT NOT NULL,
         next_retry_at TEXT,
-        failure_count INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (service_id) REFERENCES services (id) ON DELETE CASCADE
+        failure_count INTEGER NOT NULL DEFAULT 0
       )
     `);
   }
@@ -524,15 +577,16 @@ export class DatabaseManager {
     `).run(key, value);
   }
 
-  getCollectionOAuthProbeCache(serviceId: string): CollectionOAuthProbeRecord | null {
+  getCollectionOAuthProbeCache(
+    discoveryIdentity: string,
+  ): CollectionOAuthProbeRecord | null {
     const row = this.db
       .prepare(
-        `SELECT service_id, discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
-         FROM collection_oauth_probe_cache WHERE service_id = ?`,
+        `SELECT discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
+         FROM collection_oauth_probe_cache WHERE discovery_identity = ?`,
       )
-      .get(serviceId) as
+      .get(discoveryIdentity) as
       | {
-          service_id: string;
           discovery_identity: string;
           oauth_required: number | null;
           probed_at: string;
@@ -547,7 +601,6 @@ export class DatabaseManager {
     }
 
     return {
-      serviceId: row.service_id,
       discoveryIdentity: row.discovery_identity,
       oauthRequired:
         row.oauth_required === null
@@ -571,10 +624,9 @@ export class DatabaseManager {
     this.db
       .prepare(
         `INSERT INTO collection_oauth_probe_cache (
-          service_id, discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(service_id) DO UPDATE SET
-          discovery_identity = excluded.discovery_identity,
+          discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(discovery_identity) DO UPDATE SET
           oauth_required = excluded.oauth_required,
           probed_at = excluded.probed_at,
           expires_at = excluded.expires_at,
@@ -582,7 +634,6 @@ export class DatabaseManager {
           failure_count = excluded.failure_count`,
       )
       .run(
-        record.serviceId,
         record.discoveryIdentity,
         oauthRequiredSql,
         record.probedAt,
@@ -592,10 +643,24 @@ export class DatabaseManager {
       );
   }
 
-  deleteCollectionOAuthProbeCache(serviceId: string): void {
+  deleteCollectionOAuthProbeCacheByIdentity(discoveryIdentity: string): void {
     this.db
-      .prepare('DELETE FROM collection_oauth_probe_cache WHERE service_id = ?')
-      .run(serviceId);
+      .prepare(
+        'DELETE FROM collection_oauth_probe_cache WHERE discovery_identity = ?',
+      )
+      .run(discoveryIdentity);
+  }
+
+  deleteCollectionOAuthProbeCacheForService(serviceId: string): void {
+    const row = this.db
+      .prepare('SELECT * FROM services WHERE id = ?')
+      .get(serviceId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return;
+    }
+    const service = this.mapServiceRow(row);
+    const identity = computeCollectionOAuthDiscoveryIdentity(service);
+    this.deleteCollectionOAuthProbeCacheByIdentity(identity);
   }
 
   clearCollectionOAuthProbeCache(): void {

@@ -2,6 +2,9 @@ import type { Service } from '@agent-deck/shared';
 import { MCP_DISCOVERY_TIMEOUT_ERROR } from '../lib/mcp-discovery-budget';
 import type { DatabaseManager } from '../models/database';
 import type { CollectionOAuthProbeRecord } from '../models/collection-oauth-probe-record';
+import { computeCollectionOAuthDiscoveryIdentity } from './collection-oauth-discovery-identity';
+
+export { computeCollectionOAuthDiscoveryIdentity } from './collection-oauth-discovery-identity';
 
 /** Wall-clock freshness for a definitive OAuth-required probe (NOT-763). */
 export const COLLECTION_OAUTH_PROBE_TTL_MS = 5 * 60 * 1000;
@@ -11,14 +14,6 @@ export const COLLECTION_OAUTH_PROBE_MAX_CONCURRENT = 3;
 
 const BASE_RETRY_MS = 30_000;
 const MAX_RETRY_MS = 5 * 60_000;
-
-/** Discovery inputs that change what MCP OAuth discovery returns. */
-export function computeCollectionOAuthDiscoveryIdentity(service: Service): string {
-  return JSON.stringify({
-    type: service.type,
-    url: service.url,
-  });
-}
 
 function computeRetryDelayMs(failureCount: number): number {
   if (failureCount < 1) {
@@ -63,19 +58,16 @@ export class CollectionOAuthProbeCache {
 
   readOAuthRequired(service: Service): boolean | undefined {
     const identity = computeCollectionOAuthDiscoveryIdentity(service);
-    const row = this.db.getCollectionOAuthProbeCache(service.id);
-    if (!row || row.discoveryIdentity !== identity) {
-      return undefined;
-    }
-    if (row.oauthRequired === null) {
+    const row = this.db.getCollectionOAuthProbeCache(identity);
+    if (!row || row.oauthRequired === null) {
       return undefined;
     }
     return row.oauthRequired;
   }
 
   /**
-   * Schedule a refresh when the row is missing, identity-mismatched, expired,
-   * or past its retry deadline. Dedupes one in-flight probe per service id.
+   * Schedule a refresh when the row is missing, expired (unless retry backoff),
+   * or past its retry deadline. Dedupes one in-flight probe per discovery identity.
    */
   async maybeScheduleProbe(service: Service): Promise<void> {
     if (service.type !== 'mcp') {
@@ -83,33 +75,44 @@ export class CollectionOAuthProbeCache {
     }
 
     const identity = computeCollectionOAuthDiscoveryIdentity(service);
-    const row = this.db.getCollectionOAuthProbeCache(service.id);
+    const row = this.db.getCollectionOAuthProbeCache(identity);
     const now = Date.now();
 
-    const identityStale = Boolean(row && row.discoveryIdentity !== identity);
-    const expired =
-      !row ||
-      identityStale ||
-      Date.parse(row.expiresAt) <= now;
-    const retryDue =
-      Boolean(row?.nextRetryAt) && Date.parse(row!.nextRetryAt!) <= now;
+    const shouldRefresh = ((): boolean => {
+      if (!row) {
+        return true;
+      }
+      const retryDue =
+        row.nextRetryAt !== null && Date.parse(row.nextRetryAt) <= now;
+      if (retryDue) {
+        return true;
+      }
+      const expired = Date.parse(row.expiresAt) <= now;
+      if (!expired) {
+        return false;
+      }
+      if (row.nextRetryAt !== null && Date.parse(row.nextRetryAt) > now) {
+        return false;
+      }
+      return true;
+    })();
 
-    if (!expired && !retryDue && !identityStale) {
+    if (!shouldRefresh) {
       return;
     }
 
-    if (this.inFlight.has(service.id)) {
+    if (this.inFlight.has(identity)) {
       if (this.blockingProbes) {
-        await this.inFlight.get(service.id);
+        await this.inFlight.get(identity);
       }
       return;
     }
 
     const run = () => this.runProbe(service, identity, row);
     const promise = this.enqueue(run);
-    this.inFlight.set(service.id, promise);
+    this.inFlight.set(identity, promise);
     void promise.finally(() => {
-      this.inFlight.delete(service.id);
+      this.inFlight.delete(identity);
       this.options.onProbeSettled?.(service.id);
     });
 
@@ -120,7 +123,7 @@ export class CollectionOAuthProbeCache {
 
   invalidate(serviceId?: string): void {
     if (serviceId) {
-      this.db.deleteCollectionOAuthProbeCache(serviceId);
+      this.db.deleteCollectionOAuthProbeCacheForService(serviceId);
       return;
     }
     this.db.clearCollectionOAuthProbeCache();
@@ -180,7 +183,6 @@ export class CollectionOAuthProbeCache {
       ) {
         const failures = (previousValid.failureCount ?? 0) + 1;
         this.persist({
-          serviceId: service.id,
           discoveryIdentity: identity,
           oauthRequired: previousValid.oauthRequired,
           probedAt: previousValid.probedAt,
@@ -194,7 +196,6 @@ export class CollectionOAuthProbeCache {
       }
 
       this.persist({
-        serviceId: service.id,
         discoveryIdentity: identity,
         oauthRequired: timedOut ? (previousValid?.oauthRequired ?? null) : oauthRequired,
         probedAt: nowIso,
@@ -208,7 +209,6 @@ export class CollectionOAuthProbeCache {
       if (previousValid !== null && previousValid.oauthRequired !== null) {
         const failures = (previousValid.failureCount ?? 0) + 1;
         this.persist({
-          serviceId: service.id,
           discoveryIdentity: identity,
           oauthRequired: previousValid.oauthRequired,
           probedAt: previousValid.probedAt,
@@ -223,7 +223,6 @@ export class CollectionOAuthProbeCache {
 
       const failures = 1;
       this.persist({
-        serviceId: service.id,
         discoveryIdentity: identity,
         oauthRequired: null,
         probedAt: nowIso,

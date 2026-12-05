@@ -1,5 +1,4 @@
 export type CollectionOAuthProbeRecord = {
-  serviceId: string;
   discoveryIdentity: string;
   oauthRequired: boolean | null;
   probedAt: string;

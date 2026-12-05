@@ -30,9 +30,9 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
     );
   }
 
-  async function createBareGithub() {
+  async function createBareGithub(nameSuffix = Date.now()) {
     return db.createService({
-      name: `GitHub-${Date.now()}`,
+      name: `GitHub-${nameSuffix}`,
       type: 'mcp',
       url: 'https://api.githubcopilot.com/mcp/',
     });
@@ -43,7 +43,6 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
     const identity = computeCollectionOAuthDiscoveryIdentity(service);
     const now = Date.now();
     db.upsertCollectionOAuthProbeCache({
-      serviceId: service.id,
       discoveryIdentity: identity,
       oauthRequired: true,
       probedAt: new Date(now - 1_000).toISOString(),
@@ -59,7 +58,7 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
     expect(cache.readOAuthRequired(service)).toBe(true);
   });
 
-  it('dedupes concurrent schedules to one in-flight probe per service', async () => {
+  it('dedupes concurrent schedules to one in-flight probe per discovery identity', async () => {
     const service = await createBareGithub();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -82,11 +81,37 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
     expect(cache.readOAuthRequired(service)).toBe(true);
   });
 
+  it('dedupes probes across multiple cards that share discovery identity', async () => {
+    const serviceA = await createBareGithub('a');
+    const serviceB = await createBareGithub('b');
+    expect(computeCollectionOAuthDiscoveryIdentity(serviceA)).toBe(
+      computeCollectionOAuthDiscoveryIdentity(serviceB),
+    );
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cache = makeCache(async () => {
+      await gate;
+      return { oauth: { required: true } };
+    });
+
+    void cache.maybeScheduleProbe(serviceA);
+    void cache.maybeScheduleProbe(serviceB);
+    expect(discoverCalls).toBe(1);
+    expect(cache.inFlightCount).toBe(1);
+
+    release();
+    await cache.waitForIdle();
+    expect(cache.readOAuthRequired(serviceA)).toBe(true);
+    expect(cache.readOAuthRequired(serviceB)).toBe(true);
+  });
+
   it('invalidates cached values when the discovery identity changes', async () => {
     const service = await createBareGithub();
     const identity = computeCollectionOAuthDiscoveryIdentity(service);
     db.upsertCollectionOAuthProbeCache({
-      serviceId: service.id,
       discoveryIdentity: identity,
       oauthRequired: true,
       probedAt: new Date().toISOString(),
@@ -104,11 +129,34 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
     expect(cache.readOAuthRequired(moved)).toBe(false);
   });
 
+  it('invalidates cached values when request headers change', async () => {
+    const service = await createBareGithub();
+    const identity = computeCollectionOAuthDiscoveryIdentity(service);
+    db.upsertCollectionOAuthProbeCache({
+      discoveryIdentity: identity,
+      oauthRequired: true,
+      probedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + COLLECTION_OAUTH_PROBE_TTL_MS).toISOString(),
+      nextRetryAt: null,
+      failureCount: 0,
+    });
+
+    const withHeaders = {
+      ...service,
+      headers: { Authorization: 'Bearer token-a' },
+    };
+    const cache = makeCache(async () => ({ oauth: { required: false } }), {
+      blockingProbes: true,
+    });
+    expect(cache.readOAuthRequired(withHeaders)).toBeUndefined();
+    await cache.maybeScheduleProbe(withHeaders);
+    expect(cache.readOAuthRequired(withHeaders)).toBe(false);
+  });
+
   it('preserves the last definitive value on discovery timeout', async () => {
     const service = await createBareGithub();
     const identity = computeCollectionOAuthDiscoveryIdentity(service);
     db.upsertCollectionOAuthProbeCache({
-      serviceId: service.id,
       discoveryIdentity: identity,
       oauthRequired: true,
       probedAt: new Date(Date.now() - COLLECTION_OAUTH_PROBE_TTL_MS - 1).toISOString(),
@@ -124,7 +172,50 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
 
     expect(discoverCalls).toBe(1);
     expect(cache.readOAuthRequired(service)).toBe(true);
-    const row = db.getCollectionOAuthProbeCache(service.id);
+    const row = db.getCollectionOAuthProbeCache(identity);
     expect(row?.nextRetryAt).not.toBeNull();
+  });
+
+  it('honors persisted retry backoff after timeout instead of probing every request', async () => {
+    const service = await createBareGithub();
+    const identity = computeCollectionOAuthDiscoveryIdentity(service);
+    const futureRetry = new Date(Date.now() + 60_000).toISOString();
+    db.upsertCollectionOAuthProbeCache({
+      discoveryIdentity: identity,
+      oauthRequired: true,
+      probedAt: new Date(Date.now() - COLLECTION_OAUTH_PROBE_TTL_MS - 1).toISOString(),
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      nextRetryAt: futureRetry,
+      failureCount: 1,
+    });
+
+    const cache = makeCache(async () => ({ oauth: { required: false } }));
+    await cache.maybeScheduleProbe(service);
+    await cache.maybeScheduleProbe(service);
+    await cache.maybeScheduleProbe(service);
+
+    expect(discoverCalls).toBe(0);
+    expect(cache.readOAuthRequired(service)).toBe(true);
+  });
+
+  it('replaces stale oauth-required values after a successful refresh', async () => {
+    const service = await createBareGithub();
+    const identity = computeCollectionOAuthDiscoveryIdentity(service);
+    db.upsertCollectionOAuthProbeCache({
+      discoveryIdentity: identity,
+      oauthRequired: true,
+      probedAt: new Date(Date.now() - COLLECTION_OAUTH_PROBE_TTL_MS - 1).toISOString(),
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      nextRetryAt: null,
+      failureCount: 0,
+    });
+
+    const cache = makeCache(async () => ({ oauth: { required: false } }), {
+      blockingProbes: true,
+    });
+    await cache.maybeScheduleProbe(service);
+
+    expect(discoverCalls).toBe(1);
+    expect(cache.readOAuthRequired(service)).toBe(false);
   });
 });
