@@ -19,6 +19,7 @@ import { createAgentRunService } from './service';
 import {
   createRunWakeDispatcher,
   enqueueRunWake,
+  evaluateRunWakeClaimCleanup,
   listRunWakes,
   runWakeHookFile,
   runWakePendingDir,
@@ -461,6 +462,174 @@ describe('run wake dispatcher (NOT-750)', () => {
     expect(argv.map((args) => args[1]).sort()).toEqual([...ids].sort());
     expect(argv.every((args) => args.length === 2 && args[0] === TARGET)).toBe(true);
     expect(listRunWakes(ctx.home)).toEqual([]);
+  });
+});
+
+function rowOf(rows: ReturnType<typeof evaluateRunWakeClaimCleanup>, runId: string) {
+  const row = rows.find((entry) => entry.runId === runId);
+  if (!row) {
+    throw new Error(`missing eligibility row for ${runId}`);
+  }
+  return row;
+}
+
+describe('run wake claim cleanup eligibility (NOT-768)', () => {
+  it('safety matrix: static queued, legacy, uncertain, and inconsistent records stay ineligible', () => {
+    const ctx = setup();
+    const queued = fakeRunId();
+    const legacy = fakeRunId();
+    const uncertain = fakeRunId();
+    const inconsistent = fakeRunId();
+    const consumed = fakeRunId();
+
+    writeRecord(ctx.home, queued, { state: 'ended', wakeTarget: TARGET });
+    enqueueRunWake(ctx.home, queued, TARGET);
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [queued]), queued)).toMatchObject({
+      eligible: false,
+      reason: 'pending_wake_entry',
+    });
+
+    fs.mkdirSync(runWakePendingDir(ctx.home), { recursive: true });
+    fs.writeFileSync(
+      path.join(runWakePendingDir(ctx.home), `${legacy}.json`),
+      `${JSON.stringify({ runId: legacy, wakeTarget: TARGET })}\n`,
+    );
+    writeRecord(ctx.home, legacy, { state: 'ended', wakeTarget: TARGET });
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [legacy]), legacy)).toMatchObject({
+      eligible: false,
+      reason: 'pending_wake_entry',
+    });
+
+    writeRecord(ctx.home, uncertain, { state: 'ended', wakeTarget: TARGET });
+    fs.writeFileSync(runPaths(ctx.home, uncertain).metaPath, '{not json');
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [uncertain]), uncertain)).toMatchObject({
+      eligible: false,
+      reason: 'uncertain',
+    });
+
+    writeRecord(ctx.home, inconsistent, { state: 'running', wakeTarget: TARGET });
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [inconsistent]), inconsistent)).toMatchObject({
+      eligible: false,
+      reason: 'inconsistent_wake_state',
+    });
+
+    writeRecord(ctx.home, consumed, { state: 'ended', wakeTarget: TARGET });
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [consumed]), consumed)).toEqual({
+      runId: consumed,
+      eligible: true,
+      reason: null,
+    });
+  });
+
+  it('safety matrix: leader-offline retry keeps the pending entry ineligible', async () => {
+    const ctx = setup();
+    installHook(ctx.home);
+    const pending = fakeRunId();
+    writeRecord(ctx.home, pending, { state: 'ended', wakeTarget: TARGET });
+    enqueueRunWake(ctx.home, pending, TARGET);
+    setMode(ctx.home, 'pending');
+    const dispatcher = ctx.dispatcher();
+    await dispatcher.dispatchNow();
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [pending], dispatcher.snapshot()), pending).reason).toBe(
+      'pending_wake_entry',
+    );
+  });
+
+  it('safety matrix: hook retry backoff stays ineligible until the next attempt', async () => {
+    const ctx = setup();
+    installHook(ctx.home);
+    const retry = fakeRunId();
+    writeRecord(ctx.home, retry, { state: 'ended', wakeTarget: TARGET });
+    enqueueRunWake(ctx.home, retry, TARGET);
+    const clock = 1_000_000;
+    const dispatcher = ctx.dispatcher({ intervalMs: 1000, now: () => clock });
+    setMode(ctx.home, 'fail');
+    await dispatcher.dispatchNow();
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [retry], dispatcher.snapshot()), retry).reason).toBe(
+      'retry_backoff',
+    );
+  });
+
+  it('safety matrix: an in-flight hook cannot be mistaken for durably consumed', async () => {
+    const ctx = setup();
+    installHook(ctx.home);
+    const inflight = fakeRunId();
+    writeRecord(ctx.home, inflight, { state: 'ended', wakeTarget: TARGET });
+    enqueueRunWake(ctx.home, inflight, TARGET);
+    const hold = gate();
+    const dispatcher = ctx.dispatcher({
+      spawn: (command, args, options) => {
+        const child = new EventEmitter() as unknown as ChildProcess;
+        Object.assign(child, { pid: 4242, unref() {}, kill() {} });
+        void hold.promise.then(() => (child as unknown as EventEmitter).emit('exit', 0, null));
+        expect(args[1]).toBe(inflight);
+        return child;
+      },
+    });
+    const pass = dispatcher.dispatchNow();
+    await waitUntil(() => dispatcher.snapshot().inFlightRunIds.includes(inflight));
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [inflight], dispatcher.snapshot()), inflight).reason).toBe(
+      'in_flight_dispatch',
+    );
+    hold.release();
+    await pass;
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [inflight], dispatcher.snapshot()), inflight)).toEqual({
+      runId: inflight,
+      eligible: true,
+      reason: null,
+    });
+  });
+
+  it('treats a failed pending delete (hook consumed, entry retained) as ineligible', async () => {
+    const ctx = setup();
+    installHook(ctx.home);
+    const runId = fakeRunId();
+    writeRecord(ctx.home, runId, { state: 'ended', wakeTarget: TARGET });
+    enqueueRunWake(ctx.home, runId, TARGET);
+    const realRemove = fs.unlinkSync.bind(fs);
+    const restore = (): void => {
+      fs.unlinkSync = realRemove;
+    };
+    fs.unlinkSync = (target: fs.PathLike) => {
+      if (String(target).endsWith(`${runId}.json`)) {
+        throw new Error('simulated delete failure');
+      }
+      return realRemove(target);
+    };
+    const dispatcher = ctx.dispatcher();
+    try {
+      await dispatcher.dispatchNow();
+      expect(listRunWakes(ctx.home)).toEqual([runId]);
+      expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [runId], dispatcher.snapshot()), runId)).toEqual({
+        runId,
+        eligible: false,
+        reason: 'pending_wake_entry',
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it('after restart reconciliation keeps pending orphan wakes ineligible until consumed', async () => {
+    const ctx = setup();
+    installHook(ctx.home);
+    const orphan = fakeRunId();
+    writeRecord(ctx.home, orphan, { wakeTarget: TARGET_B, sessionId: 'ses_orphan' });
+    enqueueRunWake(ctx.home, orphan, TARGET_B);
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [orphan]), orphan)).toEqual({
+      runId: orphan,
+      eligible: false,
+      reason: 'pending_wake_entry',
+    });
+    const reconciled = setup({ home: ctx.home });
+    reconciled.service.reconcile();
+    const dispatcher = reconciled.dispatcher();
+    await dispatcher.dispatchNow();
+    expect(rowOf(evaluateRunWakeClaimCleanup(ctx.home, [orphan], dispatcher.snapshot()), orphan)).toEqual({
+      runId: orphan,
+      eligible: true,
+      reason: null,
+    });
   });
 });
 

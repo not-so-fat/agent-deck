@@ -417,6 +417,45 @@ export type AgentRunDrainRequest = z.infer<typeof AgentRunDrainRequestSchema>;
 export type AgentRunDrainOutcome = z.infer<typeof AgentRunDrainOutcomeSchema>;
 export type AgentRunDrainStatus = z.infer<typeof AgentRunDrainStatusSchema>;
 
+/**
+ * NOT-768: host-only maintenance check for agent-box wake-claim cleanup.
+ * Answers whether Deck still has pending or in-flight dispatch for each run id.
+ */
+export const AGENT_RUN_WAKE_CLEANUP_ELIGIBILITY_MAX_RUN_IDS = 100;
+
+export const RunWakeCleanupIneligibilityReasonSchema = z.enum([
+  'pending_wake_entry',
+  'in_flight_dispatch',
+  'retry_backoff',
+  'inconsistent_wake_state',
+  'uncertain',
+]);
+
+export const RunWakeCleanupEligibilityRowSchema = z
+  .object({
+    runId: AgentRunIdSchema,
+    eligible: z.boolean(),
+    reason: RunWakeCleanupIneligibilityReasonSchema.nullable(),
+  })
+  .strict();
+
+export const AgentRunWakeCleanupEligibilityRequestSchema = z
+  .object({
+    runIds: z.array(AgentRunIdSchema).min(1).max(AGENT_RUN_WAKE_CLEANUP_ELIGIBILITY_MAX_RUN_IDS),
+  })
+  .strict();
+
+export const AgentRunWakeCleanupEligibilityResponseSchema = z
+  .object({
+    results: z.array(RunWakeCleanupEligibilityRowSchema),
+  })
+  .strict();
+
+export type RunWakeCleanupIneligibilityReason = z.infer<typeof RunWakeCleanupIneligibilityReasonSchema>;
+export type RunWakeCleanupEligibilityRow = z.infer<typeof RunWakeCleanupEligibilityRowSchema>;
+export type AgentRunWakeCleanupEligibilityRequest = z.infer<typeof AgentRunWakeCleanupEligibilityRequestSchema>;
+export type AgentRunWakeCleanupEligibilityResponse = z.infer<typeof AgentRunWakeCleanupEligibilityResponseSchema>;
+
 export type AgentRunClient = z.infer<typeof AgentRunClientSchema>;
 export type AgentRunTools = z.infer<typeof AgentRunToolsSchema>;
 export type CreateAgentRunRequest = z.infer<typeof CreateAgentRunRequestSchema>;

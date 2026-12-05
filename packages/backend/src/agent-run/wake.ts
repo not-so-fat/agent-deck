@@ -102,6 +102,62 @@ export function enqueueRunWake(homeDir: string, runId: string, wakeTarget: strin
   fs.renameSync(tmp, target);
 }
 
+function hasPendingWakeEntryFile(homeDir: string, runId: string): boolean {
+  try {
+    fs.accessSync(entryPath(homeDir, runId));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * NOT-768: whether agent-box may delete wake delivery claims for these runs.
+ * Unknown or ambiguous states fail closed. When {@link snapshot} is omitted, only
+ * on-disk pending entries are considered (no in-flight or backoff signal).
+ */
+export function evaluateRunWakeClaimCleanup(
+  homeDir: string,
+  runIds: readonly string[],
+  snapshot: RunWakeDispatcherSnapshot = EMPTY_RUN_WAKE_DISPATCHER_SNAPSHOT,
+): RunWakeClaimCleanupRow[] {
+  const inFlight = new Set(snapshot.inFlightRunIds);
+  const backingOff = new Set(snapshot.backingOffRunIds);
+
+  return runIds.map((runId) => {
+    if (!RUN_ID_PATTERN.test(runId)) {
+      return { runId, eligible: false, reason: 'uncertain' as const };
+    }
+    if (inFlight.has(runId)) {
+      return { runId, eligible: false, reason: 'in_flight_dispatch' as const };
+    }
+    if (backingOff.has(runId)) {
+      return { runId, eligible: false, reason: 'retry_backoff' as const };
+    }
+    if (hasPendingWakeEntryFile(homeDir, runId)) {
+      return { runId, eligible: false, reason: 'pending_wake_entry' as const };
+    }
+
+    const read = readRunMeta(runPaths(homeDir, runId).metaPath);
+    if (!read.ok) {
+      if (read.reason === 'missing') {
+        return { runId, eligible: true, reason: null };
+      }
+      return { runId, eligible: false, reason: 'uncertain' as const };
+    }
+    const { meta } = read;
+    if (meta.wakeTarget !== undefined) {
+      if (!isRunWakeTarget(meta.wakeTarget)) {
+        return { runId, eligible: false, reason: 'uncertain' as const };
+      }
+      if (!TERMINAL_STATES.includes(meta.state)) {
+        return { runId, eligible: false, reason: 'inconsistent_wake_state' as const };
+      }
+    }
+    return { runId, eligible: true, reason: null };
+  });
+}
+
 /** Remove one pending entry (atomic unlink; absent is fine). */
 export function removeRunWake(homeDir: string, runId: string): void {
   try {
@@ -203,6 +259,29 @@ export type RunWakeDispatcherOptions = {
   log?: (message: string) => void;
 };
 
+/** NOT-768: live dispatcher state for wake-claim cleanup eligibility. */
+export type RunWakeDispatcherSnapshot = {
+  /** Run ids whose hook subprocess has not exited yet. */
+  inFlightRunIds: readonly string[];
+  /** Run ids waiting for exponential backoff before the next hook attempt. */
+  backingOffRunIds: readonly string[];
+  /** A dispatch pass is running (entries may still be selected for delivery). */
+  passActive: boolean;
+};
+
+export type RunWakeCleanupIneligibilityReason =
+  | 'pending_wake_entry'
+  | 'in_flight_dispatch'
+  | 'retry_backoff'
+  | 'inconsistent_wake_state'
+  | 'uncertain';
+
+export type RunWakeClaimCleanupRow = {
+  runId: string;
+  eligible: boolean;
+  reason: RunWakeCleanupIneligibilityReason | null;
+};
+
 export type RunWakeDispatcher = {
   /** First pass now, then every interval. Idempotent. */
   start(): void;
@@ -210,6 +289,14 @@ export type RunWakeDispatcher = {
   stop(): void;
   /** One pass now (coalesced with a pass already running). Resolves when it finishes. */
   dispatchNow(): Promise<void>;
+  /** NOT-768: fail-closed cleanup eligibility uses this alongside on-disk state. */
+  snapshot(): RunWakeDispatcherSnapshot;
+};
+
+export const EMPTY_RUN_WAKE_DISPATCHER_SNAPSHOT: RunWakeDispatcherSnapshot = {
+  inFlightRunIds: [],
+  backingOffRunIds: [],
+  passActive: false,
 };
 
 type Backoff = { attempts: number; notBefore: number };
@@ -289,6 +376,8 @@ export function createRunWakeDispatcher(options: RunWakeDispatcherOptions): RunW
   const log = options.log ?? ((message: string): void => console.warn(message));
 
   const backoff = new Map<string, Backoff>();
+  const inFlight = new Set<string>();
+  let passActive = false;
   let timer: NodeJS.Timeout | null = null;
   let running: Promise<void> | null = null;
   let rerun = false;
@@ -364,37 +453,64 @@ export function createRunWakeDispatcher(options: RunWakeDispatcherOptions): RunW
   };
 
   const deliver = async (hookPath: string, entry: RunWakeEntry): Promise<void> => {
-    const result = await runHook(
-      spawnFn,
-      hookPath,
-      entry.wakeTarget,
-      entry.runId,
-      runWakeHookEnv(homeDir),
-      runWakeRoot(homeDir),
-      hookTimeoutMs,
-    );
-    if (result.kind === 'consumed') {
-      try {
-        removeRunWake(homeDir, entry.runId);
-      } catch (error) {
-        // Left pending: the next pass re-delivers and the hook dedupes by run id.
-        log(`agent-deck run-wake ${entry.runId}: consumed but not cleared: ${String(error)}`);
+    inFlight.add(entry.runId);
+    try {
+      const result = await runHook(
+        spawnFn,
+        hookPath,
+        entry.wakeTarget,
+        entry.runId,
+        runWakeHookEnv(homeDir),
+        runWakeRoot(homeDir),
+        hookTimeoutMs,
+      );
+      if (result.kind === 'consumed') {
+        try {
+          removeRunWake(homeDir, entry.runId);
+        } catch (error) {
+          // Left pending: the next pass re-delivers and the hook dedupes by run id.
+          log(`agent-deck run-wake ${entry.runId}: consumed but not cleared: ${String(error)}`);
+        }
+        backoff.delete(entry.runId);
+        return;
       }
-      backoff.delete(entry.runId);
-      return;
+      if (result.kind === 'pending') {
+        // Leader offline: retry at the normal cadence, no growing backoff.
+        backoff.delete(entry.runId);
+        return;
+      }
+      const attempts = (backoff.get(entry.runId)?.attempts ?? 0) + 1;
+      const delay = Math.min(maxBackoffMs, intervalMs * 2 ** Math.min(attempts - 1, 16));
+      backoff.set(entry.runId, { attempts, notBefore: now() + delay });
+      log(`agent-deck run-wake ${entry.runId}: hook failed (${result.detail}); retry ${attempts} in ${delay} ms`);
+    } finally {
+      inFlight.delete(entry.runId);
     }
-    if (result.kind === 'pending') {
-      // Leader offline: retry at the normal cadence, no growing backoff.
-      backoff.delete(entry.runId);
-      return;
-    }
-    const attempts = (backoff.get(entry.runId)?.attempts ?? 0) + 1;
-    const delay = Math.min(maxBackoffMs, intervalMs * 2 ** Math.min(attempts - 1, 16));
-    backoff.set(entry.runId, { attempts, notBefore: now() + delay });
-    log(`agent-deck run-wake ${entry.runId}: hook failed (${result.detail}); retry ${attempts} in ${delay} ms`);
+  };
+
+  const snapshot = (): RunWakeDispatcherSnapshot => {
+    const at = now();
+    const backingOffRunIds = [...backoff.entries()]
+      .filter(([, wait]) => wait.notBefore > at)
+      .map(([runId]) => runId)
+      .sort();
+    return {
+      inFlightRunIds: [...inFlight].sort(),
+      backingOffRunIds,
+      passActive,
+    };
   };
 
   const pass = async (): Promise<void> => {
+    passActive = true;
+    try {
+      await passBody();
+    } finally {
+      passActive = false;
+    }
+  };
+
+  const passBody = async (): Promise<void> => {
     const runIds = listRunWakes(homeDir);
     if (runIds.length === 0) {
       return;
@@ -474,5 +590,6 @@ export function createRunWakeDispatcher(options: RunWakeDispatcherOptions): RunW
       }
     },
     dispatchNow,
+    snapshot,
   };
 }

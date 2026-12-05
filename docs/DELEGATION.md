@@ -349,6 +349,27 @@ agent-deck drain-runs --release       # only if the install failed and the old d
 - `agent-deck stop` (explicit stop) never waits for a drain. Runs it
   abandons, and crashes, are covered by the durable `died` wake above.
 
+### Wake-claim cleanup eligibility (NOT-768)
+
+Agent-box may delete local wake-delivery claims only when Deck will not
+dispatch again for that run id. The host-only maintenance channel answers
+that question per run:
+
+- `POST /api/agent-run-wake-cleanup-eligibility` with
+  `{ runIds: [<run id>, …] }`, admin-secret bearer from a loopback peer (same
+  boundary as `agent-run-drain`). Dashboard cookies, run grants, MCP sessions,
+  and remote peers are refused.
+- CLI: `agent-deck wake-cleanup-eligibility --runs <runId,runId,…>` (JSON on
+  stdout; same loopback target as `drain-runs`).
+
+Each result row is `{ runId, eligible, reason }`. `eligible: true` means no
+pending wake entry on disk, the dispatcher is not running a hook for that
+run, and it is not in retry backoff — so a normal restart or reconciliation
+will not re-enqueue delivery. Unknown or ambiguous states fail closed
+(`eligible: false`, `reason: uncertain` or `inconsistent_wake_state`). A
+pending file (including legacy shapes without `v`) or an in-flight hook means
+`pending_wake_entry` or `in_flight_dispatch`.
+
 ## Fail-closed modes and remedies
 
 Every gate below exits non-zero before or without a usable session, printing
