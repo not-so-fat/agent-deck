@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as iconResolver from './icon-resolver';
 import { ServiceManager } from './service-manager';
 import { DatabaseManager } from '../models/database';
 import { MCPClientManager } from './mcp-client-manager';
@@ -11,6 +12,14 @@ import { DestinationGuardError } from '../lib/destination-guard';
 vi.mock('../models/database');
 vi.mock('./mcp-client-manager');
 vi.mock('./oauth-manager');
+vi.mock('./icon-resolver', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./icon-resolver')>();
+  return {
+    ...actual,
+    cacheIconForService: vi.fn().mockResolvedValue({ iconPath: null, source: null, domain: null }),
+    serviceIconFileExists: vi.fn().mockResolvedValue(false),
+  };
+});
 
 describe('ServiceManager', () => {
   let serviceManager: ServiceManager;
@@ -163,27 +172,44 @@ describe('ServiceManager', () => {
       expect(result).toEqual(expectedServices);
     });
 
-    it('backfills icons for remote services missing iconUrl', async () => {
+    it('returns stored rows without awaiting icon backfill (NOT-761)', async () => {
       const service = {
         id: '123e4567-e89b-12d3-a456-426614174001',
         name: 'Linear',
         type: 'mcp',
         url: 'https://mcp.linear.app/mcp',
       };
-      const withIcon = {
-        ...service,
+
+      mockDbManager.getAllServices.mockResolvedValue([service]);
+      vi.mocked(iconResolver.cacheIconForService).mockImplementation(
+        () => new Promise(() => {}),
+      );
+
+      const started = Date.now();
+      const result = await serviceManager.getAllServices();
+      const elapsed = Date.now() - started;
+
+      expect(elapsed).toBeLessThan(1_000);
+      expect(result).toEqual([service]);
+      expect(serviceManager.iconBackfillInFlightCount()).toBe(1);
+    });
+
+    it('does not schedule backfill when icon file already exists (NOT-761)', async () => {
+      const service = {
+        id: '123e4567-e89b-12d3-a456-426614174001',
+        name: 'Linear',
+        type: 'mcp',
+        url: 'https://mcp.linear.app/mcp',
         iconUrl: '/api/services/123e4567-e89b-12d3-a456-426614174001/icon',
       };
 
       mockDbManager.getAllServices.mockResolvedValue([service]);
-      const refreshSpy = vi
-        .spyOn(serviceManager, 'refreshServiceIcon')
-        .mockResolvedValue(withIcon);
+      vi.mocked(iconResolver.serviceIconFileExists).mockResolvedValue(true);
 
-      const result = await serviceManager.getAllServices();
+      await serviceManager.getAllServices();
+      await new Promise((resolve) => setImmediate(resolve));
 
-      expect(refreshSpy).toHaveBeenCalledWith(service.id);
-      expect(result).toEqual([withIcon]);
+      expect(iconResolver.cacheIconForService).not.toHaveBeenCalled();
     });
 
     it('should update a service', async () => {

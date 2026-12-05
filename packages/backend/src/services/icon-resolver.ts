@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { getAgentDeckHome } from '../vault/yaml-sync';
 import { guardedFetch } from '../lib/destination-guard';
@@ -48,6 +49,21 @@ export async function removeCachedIcon(entityId: string): Promise<void> {
   }
 }
 
+function bareHostname(hostname: string): string {
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    return hostname.slice(1, -1).toLowerCase();
+  }
+  return hostname.toLowerCase();
+}
+
+function isNonBrandingHost(hostname: string): boolean {
+  const bare = bareHostname(hostname);
+  if (bare === 'localhost' || bare.endsWith('.localhost')) {
+    return true;
+  }
+  return isIP(bare) !== 0;
+}
+
 /** Derive likely product domains from an MCP server URL. */
 export function brandingDomainsFromUrl(urlString: string): string[] {
   if (urlString.startsWith('local://')) {
@@ -56,10 +72,16 @@ export function brandingDomainsFromUrl(urlString: string): string[] {
 
   let hostname: string;
   try {
-    hostname = new URL(urlString).hostname.toLowerCase();
+    hostname = new URL(urlString).hostname;
   } catch {
     return [];
   }
+
+  if (isNonBrandingHost(hostname)) {
+    return [];
+  }
+
+  hostname = hostname.toLowerCase();
 
   const domains = new Set<string>();
   domains.add(hostname);
