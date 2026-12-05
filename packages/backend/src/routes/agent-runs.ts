@@ -257,6 +257,7 @@ function requestHash(request: CreateAgentRunRequest): string {
     resumeSessionId: request.resumeSessionId ?? null,
     tools: request.tools,
     prepareFinalization: request.prepareFinalization,
+    model: request.model ?? null,
   };
   return createHash('sha256').update(JSON.stringify(normalized), 'utf8').digest('hex');
 }

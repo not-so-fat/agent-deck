@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { AgentRunModelSchema } from './worker-model';
+import { AgentRunModelRequestSchema } from './worker-model';
 
 /**
  * Agent run HTTP contract (NOT-480): one coding-agent attempt on the Agent
@@ -61,7 +61,7 @@ export const CreateAgentRunRequestSchema = z
      */
     prepareFinalization: z.boolean().default(false),
     /** NOT-767: worker model override (client-specific allowlist; resume rules apply). */
-    model: AgentRunModelSchema.optional(),
+    model: AgentRunModelRequestSchema,
   })
   .strict();
 
@@ -99,7 +99,7 @@ export const StartSessionAgentRunRequestSchema = z
      */
     wakeTarget: RunWakeTargetSchema.optional(),
     /** NOT-767: worker model override (client-specific allowlist; resume rules apply). */
-    model: AgentRunModelSchema.optional(),
+    model: AgentRunModelRequestSchema,
   })
   .strict();
 

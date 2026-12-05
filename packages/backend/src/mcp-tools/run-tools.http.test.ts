@@ -438,6 +438,12 @@ describe('MCP agent run tools (NOT-539)', () => {
     const readonlyFinalize = await call(ctx, session, 'start_run', { client: 'claude', prompt: 'p', prepareFinalization: true });
     expect(readonlyFinalize.data).toMatchObject({ error_code: 'FINALIZATION_INVALID' });
     expect(ctx.starts).toHaveLength(4);
+
+    const unsafeModel = await call(ctx, session, 'start_run', { client: 'claude', prompt: 'p', model: 'bad id' });
+    expect(unsafeModel.isError).toBe(true);
+    expect(unsafeModel.data).toMatchObject({ error_code: 'MODEL_UNSUPPORTED' });
+    expect(String(unsafeModel.data.message)).toContain('safe identifier');
+    expect(ctx.starts).toHaveLength(4);
   });
 
   it('pages ordered events by cursor to the terminal event and survives an MCP reconnect', async () => {
