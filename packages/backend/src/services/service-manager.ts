@@ -21,8 +21,11 @@ import { isGoogleMcpServiceUrl } from './google-oauth-config';
 import { OAuthClientSecretVault } from '../vault/oauth-client-secret-vault';
 import { CredentialManager } from '../vault/credential-manager';
 import { ConfigManager } from './config-manager';
+import { IconBackfillCoordinator } from './icon-backfill';
 import {
   cacheIconForService,
+  withStagedServiceIcon,
+  resolveIconForUrl,
   serviceIconApiPath,
   serviceIconFileExists,
 } from './icon-resolver';
@@ -61,6 +64,7 @@ interface A2AEndpoint {
 export class ServiceManager {
   private configManager: ConfigManager;
   private statusBroadcaster?: (update: ServiceStatusUpdate) => void;
+  private readonly iconBackfill: IconBackfillCoordinator;
 
   constructor(
     private db: DatabaseManager,
@@ -72,6 +76,37 @@ export class ServiceManager {
     private headerVault?: ServiceHeaderVault,
   ) {
     this.configManager = new ConfigManager();
+    this.iconBackfill = new IconBackfillCoordinator({
+      getService: (id) => this.db.getService(id),
+      iconFileExists: serviceIconFileExists,
+      resolveBranding: (url) => resolveIconForUrl(url),
+      applyIcon: async (id, expectedUrl, resolved) => {
+        const applied = await withStagedServiceIcon(id, resolved.buffer, (publish) =>
+          this.db.applyGeneratedServiceIcon(id, expectedUrl, serviceIconApiPath(id), publish),
+        );
+        if (applied) {
+          const current = await this.db.getService(id);
+          if (current) {
+            this.statusBroadcaster?.({
+              serviceId: id,
+              health: current.health,
+              isConnected: current.isConnected,
+              lastPing: current.lastPing,
+            });
+          }
+        }
+        return applied;
+      },
+      shouldResolveIcon: (service) => this.shouldResolveIcon(service),
+      onError: (error, serviceId) => {
+        console.warn(`Failed to resolve icon for service ${serviceId}:`, error);
+      },
+    });
+  }
+
+  /** NOT-761: tests observe in-flight branding work without awaiting list routes. */
+  iconBackfillInFlightCount(): number {
+    return this.iconBackfill.pendingResolverCount();
   }
 
   /**
@@ -242,9 +277,7 @@ export class ServiceManager {
       }
     }
     
-    void this.refreshServiceIcon(service.id).catch((error) => {
-      console.warn(`Failed to resolve icon for service ${service.name}:`, error);
-    });
+    void this.iconBackfill.schedule(service);
 
     void this.probeInitialHealth(service.id);
 
@@ -373,27 +406,7 @@ export class ServiceManager {
 
   async backfillMissingIcons(): Promise<void> {
     const services = await this.db.getAllServices();
-    const needsRefresh: Service[] = [];
-    for (const service of services) {
-      if (!this.shouldResolveIcon(service)) {
-        continue;
-      }
-      if (!service.iconUrl) {
-        needsRefresh.push(service);
-        continue;
-      }
-      if (!(await serviceIconFileExists(service.id))) {
-        needsRefresh.push(service);
-      }
-    }
-
-    await Promise.all(
-      needsRefresh.map((service) =>
-        this.refreshServiceIcon(service.id).catch((error) => {
-          console.warn(`Failed to resolve icon for service ${service.name}:`, error);
-        }),
-      ),
-    );
+    await this.iconBackfill.enqueueAll(services);
   }
 
   async getService(id: string): Promise<Service | null> {
@@ -403,30 +416,23 @@ export class ServiceManager {
 
   async getAllServices(): Promise<Service[]> {
     const services = await this.db.getAllServices();
-    return Promise.all(
-      services.map(async (service) => {
-        if (!this.shouldResolveIcon(service)) {
-          return this.withVaultHeaders(service);
-        }
-
-        const missingIconUrl = !service.iconUrl;
-        const missingCacheFile = service.iconUrl && !(await serviceIconFileExists(service.id));
-        if (missingIconUrl || missingCacheFile) {
-          const updated = await this.refreshServiceIcon(service.id);
-          return this.withVaultHeaders(updated ?? service);
-        }
-        return this.withVaultHeaders(service);
-      }),
-    );
+    this.iconBackfill.enqueue(services);
+    return Promise.all(services.map((service) => this.withVaultHeaders(service)));
   }
 
   async updateService(id: string, input: UpdateServiceInput): Promise<Service | null> {
     // Validate input
     const validatedInput = UpdateServiceSchema.parse(input);
+    let urlChanged = false;
     if (validatedInput.url) {
       const existing = await this.db.getService(id);
       if ((validatedInput.type ?? existing?.type) !== 'local-mcp') {
         await destinationGuard.assertUrlAllowed(validatedInput.url);
+      }
+      if (existing && validatedInput.url !== existing.url) {
+        urlChanged = true;
+        this.iconBackfill.clearLookupBackoff(existing.url);
+        this.iconBackfill.clearLookupBackoff(validatedInput.url);
       }
     }
 
@@ -437,9 +443,12 @@ export class ServiceManager {
     const service = await this.db.updateService(id, validatedInput);
     if (service) {
       await this.writeToStore(service);
-      // Header auth changes must drop the cached transport (old Authorization).
-      if (headersUpdated && service.type === 'mcp') {
+      // A cached transport retains the previous endpoint and Authorization.
+      if ((headersUpdated || urlChanged) && service.type === 'mcp') {
         this.mcpClient.invalidateClient(id);
+      }
+      if (urlChanged) {
+        void this.iconBackfill.schedule(service);
       }
       return this.withVaultHeaders(service);
     }
