@@ -40,6 +40,8 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/agent-run-drain$/, policy: 'requireTrustedWriter' },
   { methods: ['POST'], pattern: /^\/api\/agent-run-drain$/, policy: 'requireTrustedWriter' },
   { methods: ['POST'], pattern: /^\/api\/agent-run-drain\/release$/, policy: 'requireTrustedWriter' },
+  // NOT-768: wake-claim cleanup eligibility (host-only: the route also refuses non-loopback peers).
+  { methods: ['POST'], pattern: /^\/api\/agent-run-wake-cleanup-eligibility$/, policy: 'requireTrustedWriter' },
 
   // Agent resource (runtime session)
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/runtime-session$/, policy: 'requireAgentResource' },
