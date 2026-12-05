@@ -18,7 +18,7 @@ vi.mock('./icon-resolver', async (importOriginal) => {
     ...actual,
     cacheIconForService: vi.fn().mockResolvedValue({ iconPath: null, source: null, domain: null }),
     resolveIconForUrl: vi.fn().mockResolvedValue(null),
-    persistResolvedIcon: vi.fn().mockResolvedValue('/tmp/icon.ico'),
+    withStagedServiceIcon: vi.fn().mockResolvedValue('/tmp/icon.ico'),
     serviceIconFileExists: vi.fn().mockResolvedValue(false),
   };
 });
@@ -232,7 +232,7 @@ describe('ServiceManager', () => {
       await new Promise((resolve) => setImmediate(resolve));
 
       expect(iconResolver.resolveIconForUrl).not.toHaveBeenCalled();
-      expect(iconResolver.persistResolvedIcon).not.toHaveBeenCalled();
+      expect(iconResolver.withStagedServiceIcon).not.toHaveBeenCalled();
     });
 
     it('should update a service', async () => {

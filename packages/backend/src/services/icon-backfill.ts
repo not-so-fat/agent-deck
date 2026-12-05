@@ -2,9 +2,7 @@ import type { Service } from '@agent-deck/shared';
 
 import {
   brandingDomainsFromUrl,
-  removeCachedIcon,
   serviceIconApiPath,
-  type IconResolveResult,
 } from './icon-resolver';
 
 /** First retry delay after a failed branding lookup. */
@@ -67,15 +65,7 @@ export interface IconBackfillDeps {
   getService: (serviceId: string) => Promise<Service | null>;
   iconFileExists: (serviceId: string) => Promise<boolean>;
   resolveBranding: (url: string) => Promise<BrandingIconPayload | null>;
-  persistIcon: (serviceId: string, resolved: BrandingIconPayload) => Promise<IconResolveResult>;
-  /**
-   * Atomically set the generated icon URL only when the row still matches
-   * `expected` (same URL, no explicit icon). Returns whether the update ran.
-   */
-  updateIconUrl: (
-    serviceId: string,
-    expected: { url: string },
-  ) => Promise<boolean>;
+  applyIcon: (serviceId: string, expectedUrl: string, icon: BrandingIconPayload) => Promise<boolean>;
   shouldResolveIcon: (service: Service) => boolean;
   onError?: (error: unknown, serviceId: string) => void;
 }
@@ -142,7 +132,7 @@ export class IconBackfillCoordinator {
       return;
     }
 
-    if (!options?.force && hasExplicitServiceIcon(service)) {
+    if (hasExplicitServiceIcon(service)) {
       return;
     }
 
@@ -237,7 +227,7 @@ export class IconBackfillCoordinator {
         return;
       }
 
-      if (!force && hasExplicitServiceIcon(after)) {
+      if (hasExplicitServiceIcon(after)) {
         return;
       }
 
@@ -245,19 +235,9 @@ export class IconBackfillCoordinator {
         return;
       }
 
-      const result = await this.deps.persistIcon(serviceId, branding);
-      if (!result.iconPath) {
-        this.recordFailure(lookupKey);
-        return;
+      if (await this.deps.applyIcon(serviceId, urlAtStart, branding)) {
+        this.lookupFailures.delete(lookupKey);
       }
-
-      const applied = await this.deps.updateIconUrl(serviceId, { url: urlAtStart });
-      if (!applied) {
-        await removeCachedIcon(serviceId);
-        return;
-      }
-
-      this.lookupFailures.delete(lookupKey);
     } catch (error) {
       this.deps.onError?.(error, serviceId);
     }

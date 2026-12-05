@@ -30,12 +30,7 @@ function deps(overrides: Partial<IconBackfillDeps> = {}): IconBackfillDeps {
     getService: async () => service(),
     iconFileExists: async () => false,
     resolveBranding: async () => null,
-    persistIcon: async () => ({
-      iconPath: '/tmp/icon.ico',
-      source: 'x',
-      domain: 'example.com',
-    }),
-    updateIconUrl: async () => true,
+    applyIcon: async () => true,
     shouldResolveIcon: () => true,
     ...overrides,
   };
@@ -154,11 +149,6 @@ describe('icon backfill coordinator (NOT-761)', () => {
             domain: 'example.com',
           };
         },
-        persistIcon: async () => ({
-          iconPath: '/tmp/icon.ico',
-          source: 'x',
-          domain: 'example.com',
-        }),
       }),
     );
     await Promise.all([
@@ -199,11 +189,6 @@ describe('icon backfill coordinator (NOT-761)', () => {
             domain: 'fresh.example',
           };
         },
-        persistIcon: async () => ({
-          iconPath: '/tmp/icon.ico',
-          source: 'x',
-          domain: 'fresh.example',
-        }),
       }),
     );
 
@@ -257,7 +242,7 @@ describe('icon backfill coordinator (NOT-761)', () => {
   it('does not apply icon updates when the URL changed during resolution', async () => {
     const rows = new Map<string, Service>();
     rows.set('svc', service({ id: 'svc', url: 'https://old.example/mcp' }));
-    const updateIconUrl = vi.fn();
+    const applyIcon = vi.fn();
 
     const coordinator = new IconBackfillCoordinator({
       ...deps({
@@ -270,23 +255,18 @@ describe('icon backfill coordinator (NOT-761)', () => {
             domain: 'old.example',
           };
         },
-        persistIcon: async () => ({
-          iconPath: '/tmp/icon.ico',
-          source: 'x',
-          domain: 'old.example',
-        }),
       }),
-      updateIconUrl,
+      applyIcon,
     });
 
     await coordinator.schedule(rows.get('svc')!);
-    expect(updateIconUrl).not.toHaveBeenCalled();
+    expect(applyIcon).not.toHaveBeenCalled();
   });
 
-  it('drops cached files when compare-and-update rejects a stale row', async () => {
+  it('leaves stale-row publication to compare-and-update', async () => {
     const rows = new Map<string, Service>();
     rows.set('svc', service({ id: 'svc', url: 'https://race.example/mcp' }));
-    const updateIconUrl = vi.fn().mockResolvedValue(false);
+    const applyIcon = vi.fn().mockResolvedValue(false);
 
     const coordinator = new IconBackfillCoordinator(
       deps({
@@ -296,30 +276,20 @@ describe('icon backfill coordinator (NOT-761)', () => {
           source: 'x',
           domain: 'race.example',
         }),
-        persistIcon: async () => ({
-          iconPath: '/tmp/icon.ico',
-          source: 'x',
-          domain: 'race.example',
-        }),
-        updateIconUrl,
+        applyIcon,
       }),
     );
 
     await coordinator.schedule(rows.get('svc')!);
-    expect(updateIconUrl).toHaveBeenCalledWith('svc', {
-      url: 'https://race.example/mcp',
-    });
+    expect(applyIcon).toHaveBeenCalledWith(
+      'svc', 'https://race.example/mcp', expect.objectContaining({ domain: 'race.example' }),
+    );
   });
 
   it('does not overwrite an explicit icon installed before backfill finishes', async () => {
     const rows = new Map<string, Service>();
     rows.set('svc', service({ id: 'svc', url: 'https://slow.example/mcp' }));
-    const updateIconUrl = vi.fn();
-    const persistIcon = vi.fn().mockResolvedValue({
-      iconPath: '/tmp/icon.ico',
-      source: 'x',
-      domain: 'slow.example',
-    });
+    const applyIcon = vi.fn();
 
     const coordinator = new IconBackfillCoordinator(
       deps({
@@ -335,14 +305,12 @@ describe('icon backfill coordinator (NOT-761)', () => {
             domain: 'slow.example',
           };
         },
-        persistIcon,
-        updateIconUrl,
+        applyIcon,
       }),
     );
 
     await coordinator.schedule(rows.get('svc')!);
-    expect(persistIcon).not.toHaveBeenCalled();
-    expect(updateIconUrl).not.toHaveBeenCalled();
+    expect(applyIcon).not.toHaveBeenCalled();
   });
 
   it('does not backfill when an explicit iconUrl is set without a cached file', async () => {

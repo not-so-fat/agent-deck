@@ -914,9 +914,28 @@ export class DatabaseManager {
     return rows.map((row) => this.mapServiceRow(row));
   }
 
+  applyGeneratedServiceIcon(
+    id: string,
+    expectedUrl: string,
+    iconUrl: string,
+    publishIcon: () => void,
+  ): boolean {
+    return this.db.transaction(() => {
+      const result = this.db.prepare(`
+        UPDATE services SET icon_url = @iconUrl, updated_at = @updatedAt
+        WHERE id = @id AND url = @expectedUrl
+          AND (icon_url IS NULL OR icon_url = '' OR icon_url = @iconUrl)
+      `).run({ id, expectedUrl, iconUrl, updatedAt: new Date().toISOString() });
+      if (!result.changes) return false;
+      publishIcon();
+      return true;
+    }).immediate();
+  }
+
   async updateService(id: string, input: UpdateServiceInput): Promise<Service | null> {
-    const existing = await this.getService(id);
-    if (!existing) return null;
+    const row = this.db.prepare('SELECT * FROM services WHERE id = ?').get(id);
+    if (!row) return null;
+    const existing = this.mapServiceRow(row);
 
     const updated: Service = {
       ...existing,
@@ -924,9 +943,17 @@ export class DatabaseManager {
       updatedAt: new Date().toISOString(),
     };
 
+    if (
+      updated.url !== existing.url &&
+      input.iconUrl === undefined &&
+      existing.iconUrl === `/api/services/${id}/icon`
+    ) {
+      updated.iconUrl = undefined;
+    }
+
     const stmt = this.db.prepare(`
       UPDATE services SET
-        name = @name, description = @description, card_color = @card_color,
+        name = @name, url = @url, description = @description, card_color = @card_color,
         updated_at = @updated_at, headers = @headers, credential_id = @credential_id,
         icon_url = @icon_url,
         oauth_client_id = @oauth_client_id, oauth_client_secret = @oauth_client_secret,
@@ -940,6 +967,7 @@ export class DatabaseManager {
     stmt.run({
       id: updated.id,
       name: updated.name,
+      url: updated.url,
       description: updated.description,
       card_color: updated.cardColor,
       updated_at: updated.updatedAt,

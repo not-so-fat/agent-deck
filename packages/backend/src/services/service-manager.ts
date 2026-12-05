@@ -21,10 +21,10 @@ import { isGoogleMcpServiceUrl } from './google-oauth-config';
 import { OAuthClientSecretVault } from '../vault/oauth-client-secret-vault';
 import { CredentialManager } from '../vault/credential-manager';
 import { ConfigManager } from './config-manager';
-import { hasExplicitServiceIcon, IconBackfillCoordinator } from './icon-backfill';
+import { IconBackfillCoordinator } from './icon-backfill';
 import {
   cacheIconForService,
-  persistResolvedIcon,
+  withStagedServiceIcon,
   resolveIconForUrl,
   serviceIconApiPath,
   serviceIconFileExists,
@@ -80,22 +80,22 @@ export class ServiceManager {
       getService: (id) => this.db.getService(id),
       iconFileExists: serviceIconFileExists,
       resolveBranding: (url) => resolveIconForUrl(url),
-      persistIcon: async (serviceId, resolved) => {
-        const iconPath = await persistResolvedIcon(serviceId, resolved.buffer);
-        return { iconPath, source: resolved.source, domain: resolved.domain };
-      },
-      updateIconUrl: async (serviceId, expected) => {
-        const current = await this.db.getService(serviceId);
-        if (!current || current.url !== expected.url) {
-          return false;
+      applyIcon: async (id, expectedUrl, resolved) => {
+        const applied = await withStagedServiceIcon(id, resolved.buffer, (publish) =>
+          this.db.applyGeneratedServiceIcon(id, expectedUrl, serviceIconApiPath(id), publish),
+        );
+        if (applied) {
+          const current = await this.db.getService(id);
+          if (current) {
+            this.statusBroadcaster?.({
+              serviceId: id,
+              health: current.health,
+              isConnected: current.isConnected,
+              lastPing: current.lastPing,
+            });
+          }
         }
-        if (hasExplicitServiceIcon(current)) {
-          return false;
-        }
-        await this.db.updateService(serviceId, {
-          iconUrl: serviceIconApiPath(serviceId),
-        });
-        return true;
+        return applied;
       },
       shouldResolveIcon: (service) => this.shouldResolveIcon(service),
       onError: (error, serviceId) => {

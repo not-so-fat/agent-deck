@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { renameSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { isIP } from 'node:net';
 import path from 'node:path';
@@ -261,6 +263,22 @@ export async function cacheIconForCredential(
   urlString: string,
 ): Promise<IconResolveResult> {
   return cacheIconForEntity(credentialId, urlString);
+}
+
+export async function withStagedServiceIcon<T>(
+  serviceId: string,
+  buffer: Buffer,
+  apply: (publish: () => void) => T,
+): Promise<T> {
+  const iconPath = getServiceIconPath(serviceId);
+  const stagedPath = `${iconPath}.${randomUUID()}.tmp`;
+  await fs.mkdir(getServiceIconsDir(), { recursive: true });
+  try {
+    await fs.writeFile(stagedPath, buffer);
+    return apply(() => renameSync(stagedPath, iconPath));
+  } finally {
+    await fs.rm(stagedPath, { force: true });
+  }
 }
 
 export async function persistResolvedIcon(entityId: string, buffer: Buffer): Promise<string> {

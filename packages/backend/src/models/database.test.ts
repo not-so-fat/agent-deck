@@ -170,6 +170,30 @@ describe('DatabaseManager', () => {
       expect(updated?.url).toBe(serviceInput.url); // unchanged
     });
 
+    it('guards generated icon publication across URL and manual icon edits', async () => {
+      const service = await dbManager.createService({
+        name: 'Service with an icon',
+        type: 'mcp',
+        url: 'https://old.example.com/mcp',
+      });
+      const generated = `/api/services/${service.id}/icon`;
+      let publications = 0;
+      const publish = () => { publications += 1; };
+      expect(dbManager.applyGeneratedServiceIcon(service.id, service.url, generated, publish)).toBe(true);
+
+      const newUrl = 'https://new.example.com/mcp';
+      await dbManager.updateService(service.id, { url: newUrl });
+      expect(await dbManager.getService(service.id)).toMatchObject({ url: newUrl });
+      expect((await dbManager.getService(service.id))?.iconUrl).toBeFalsy();
+      expect(dbManager.applyGeneratedServiceIcon(service.id, service.url, generated, publish)).toBe(false);
+
+      const manualIcon = 'https://new.example.com/manual.ico';
+      await dbManager.updateService(service.id, { iconUrl: manualIcon });
+      expect(dbManager.applyGeneratedServiceIcon(service.id, newUrl, generated, publish)).toBe(false);
+      expect((await dbManager.getService(service.id))?.iconUrl).toBe(manualIcon);
+      expect(publications).toBe(1);
+    });
+
     it('should delete a service', async () => {
       const serviceInput: CreateServiceInput = {
         name: 'Test Service',
