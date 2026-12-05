@@ -336,7 +336,7 @@ describe('MCP agent run tools (NOT-539)', () => {
     );
     expect(shapes).toEqual({
       start_run: {
-        properties: ['client', 'playbookVersion', 'prepareFinalization', 'prompt', 'resumeSessionId', 'tools', 'wakeTarget'],
+        properties: ['client', 'model', 'playbookVersion', 'prepareFinalization', 'prompt', 'resumeSessionId', 'tools', 'wakeTarget'],
         required: ['client', 'prompt'],
         additionalProperties: false,
       },

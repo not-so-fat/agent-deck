@@ -105,6 +105,8 @@ export type CodexArgvArgs = {
   launchDeckId?: string;
   /** Worker token header for the run's MCP session (NOT-669; see `AdapterStartArgs.runToken`). */
   runToken?: string;
+  /** NOT-767: model config override (`-c model=…`), start only. */
+  model?: string;
 };
 
 /** Escape one TOML basic-string value (the pin is `id=uuid`; belt and suspenders). */
@@ -335,6 +337,9 @@ export function buildCodexArgv(args: CodexArgvArgs): string[] {
     '-c',
     buildCodexApprovalPolicyOverride(),
   );
+  if (!resuming && args.model !== undefined) {
+    argv.push('-c', `model=${JSON.stringify(args.model)}`);
+  }
   if (args.tools === 'edit') {
     if (!args.homeDir) {
       throw new Error(
@@ -1159,6 +1164,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): ClientAdapter {
         ...(args.playbookPin ? { playbookPin: args.playbookPin } : {}),
         ...(args.launchDeckId ? { launchDeckId: args.launchDeckId } : {}),
         ...(args.runToken ? { runToken: args.runToken } : {}),
+        ...(args.model ? { model: args.model } : {}),
       });
       // planStart rejects a resume without a matching resumedFrom.
       if (args.resumeId !== undefined && args.resumedFrom) {

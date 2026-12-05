@@ -77,6 +77,7 @@ import {
   sweepRunScratchOrphans,
   KEEP_RUN_SCRATCH_ENV_VAR,
 } from './scratch';
+import { RUN_MODEL_RESUME_REJECTS_OVERRIDE, validateWorkerModelRequest } from './worker-model';
 
 /** Grace between SIGTERM and SIGKILL for a canceled run's process group. */
 export const RUN_CANCEL_KILL_GRACE_MS = 5000;
@@ -211,6 +212,8 @@ export type AgentRunRequest = {
    * the trusted-session start route sets it.
    */
   wakeTarget?: string;
+  /** NOT-767: optional worker model (validated in {@link validate}). */
+  model?: string;
 };
 
 export type PreparedRun = {
@@ -240,7 +243,10 @@ export type AgentRunRejectionCode =
   | 'finalization_invalid'
   | 'index_dirty'
   // NOT-537: the `--playbook-version` pin is unknown, mismatched, or off-deck.
-  | 'playbook_pin_invalid';
+  | 'playbook_pin_invalid'
+  // NOT-767: worker model allowlist / resume override.
+  | 'model_unsupported'
+  | 'model_resume_rejected';
 
 export type AgentRunValidation =
   | {
@@ -543,6 +549,20 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     // The pinned version must exist, belong to the pinned playbook, and sit
     // on the run's deck (NOT-537). Every failure lands before any model work
     // with a one-line error naming the problem.
+    const modelCheck = validateWorkerModelRequest(request.client, {
+      model: request.model,
+      resumeId: request.resumeId,
+    });
+    if (!modelCheck.ok) {
+      const code =
+        request.resumeId !== undefined &&
+        request.model !== undefined &&
+        RUN_MODEL_RESUME_REJECTS_OVERRIDE[request.client]
+          ? ('model_resume_rejected' as const)
+          : ('model_unsupported' as const);
+      return { ok: false, code, error: modelCheck.message };
+    }
+
     if (request.playbookPin) {
       if (!deps.resolvePlaybookPin) {
         return {
@@ -691,6 +711,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
         ...(launchDeckId ? { launchDeckId } : {}),
         scratchDir,
+        ...(request.model ? { model: request.model } : {}),
       };
       const startPlan = adapter.planStart(startArgs);
       if (!startPlan.ok) {
@@ -755,6 +776,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         ...(request.wakeTarget ? { wakeTarget: request.wakeTarget } : {}),
         runTokenHash: hashRunToken(runToken),
         scratchDir,
+        ...(request.model ? { model: request.model } : {}),
       };
       writeRunMeta(metaPath, meta);
       // NOT-669: the token pointer makes this run resolvable from its worker
@@ -855,8 +877,15 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
             appendLine({ t: 'text', ts: new Date().toISOString(), text: event.text });
           } else if (event.kind === 'tool') {
             appendLine({ t: 'tool', ts: new Date().toISOString(), name: event.name });
+          } else if (event.kind === 'reported_model') {
+            meta.actualModel = event.model;
+            writeRunMeta(metaPath, meta);
           } else if (event.kind === 'result') {
             lastResultSubtype = event.subtype;
+            if (event.reportedModel !== undefined) {
+              meta.actualModel = event.reportedModel;
+              writeRunMeta(metaPath, meta);
+            }
             appendLine({
               t: 'result',
               ts: new Date().toISOString(),
