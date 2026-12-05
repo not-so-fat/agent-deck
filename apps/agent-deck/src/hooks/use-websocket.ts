@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   invalidateDashboardServiceQueries,
   isOAuthCompleteMessage,
+  scheduleCoalescedDashboardServiceInvalidation,
 } from "@/lib/invalidate-dashboard-queries";
 import { withDashboardMountPrefix } from "@/lib/dashboard-mount";
 
@@ -43,7 +44,7 @@ export function useWebSocket() {
               queryClient.invalidateQueries({ queryKey: ['/api/decks'] });
             } else if (message.type === 'service_update') {
               console.log('Received service update:', message);
-              invalidateDashboardServiceQueries(
+              scheduleCoalescedDashboardServiceInvalidation(
                 queryClient,
                 typeof message.data?.serviceId === 'string' ? message.data.serviceId : undefined,
               );
