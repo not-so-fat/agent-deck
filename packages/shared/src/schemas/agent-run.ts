@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { AgentRunModelSchema } from './worker-model';
+
 /**
  * Agent run HTTP contract (NOT-480): one coding-agent attempt on the Agent
  * Deck host, started or continued by an authenticated remote coordinator.
@@ -58,6 +60,8 @@ export const CreateAgentRunRequestSchema = z
      * worktree `cwd`, and a clean Git index.
      */
     prepareFinalization: z.boolean().default(false),
+    /** NOT-767: worker model override (client-specific allowlist; resume rules apply). */
+    model: AgentRunModelSchema.optional(),
   })
   .strict();
 
@@ -94,6 +98,8 @@ export const StartSessionAgentRunRequestSchema = z
      * deck, or workspace scope.
      */
     wakeTarget: RunWakeTargetSchema.optional(),
+    /** NOT-767: worker model override (client-specific allowlist; resume rules apply). */
+    model: AgentRunModelSchema.optional(),
   })
   .strict();
 
@@ -180,6 +186,10 @@ export const AgentRunStatusSchema = z
     effectiveProfile: AgentRunToolsSchema,
     /** NOT-669: profile denials recorded on this run, oldest first. */
     denials: z.array(AgentRunDenialSchema),
+    /** NOT-767: requested worker model when start_run passed `model`; absent on older runs. */
+    model: z.string().nullable().optional(),
+    /** NOT-767: client-reported effective model when the adapter observed one; never inferred. */
+    actualModel: z.string().nullable().optional(),
   })
   .strict();
 
@@ -360,6 +370,9 @@ export const AgentRunErrorCodeSchema = z.enum([
   'FINALIZATION_FAILED',
   // NOT-750: an operator drain closed run admission before a planned restart.
   'RUNS_DRAINING',
+  // NOT-767: worker model allowlist / resume override.
+  'MODEL_UNSUPPORTED',
+  'MODEL_RESUME_REJECTED',
 ]);
 
 /**
