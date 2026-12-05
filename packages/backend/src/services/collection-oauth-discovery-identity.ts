@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Service } from '@agent-deck/shared';
 
 function stableHeaders(
@@ -13,11 +14,20 @@ function stableHeaders(
   return sorted;
 }
 
-/** Discovery inputs that change what MCP OAuth discovery returns. */
-export function computeCollectionOAuthDiscoveryIdentity(service: Service): string {
+/** Canonical discovery inputs (values never persisted — hashed for the cache key). */
+export function collectionOAuthDiscoveryIdentityMaterial(
+  service: Service,
+): string {
   return JSON.stringify({
     type: service.type,
     url: service.url,
     headers: stableHeaders(service.headers),
   });
+}
+
+/** Discovery inputs that change what MCP OAuth discovery returns. */
+export function computeCollectionOAuthDiscoveryIdentity(service: Service): string {
+  return createHash('sha256')
+    .update(collectionOAuthDiscoveryIdentityMaterial(service), 'utf8')
+    .digest('hex');
 }

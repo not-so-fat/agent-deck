@@ -1,5 +1,4 @@
 import type { Service } from '@agent-deck/shared';
-import { MCP_DISCOVERY_TIMEOUT_ERROR } from '../lib/mcp-discovery-budget';
 import type { DatabaseManager } from '../models/database';
 import type { CollectionOAuthProbeRecord } from '../models/collection-oauth-probe-record';
 import { computeCollectionOAuthDiscoveryIdentity } from './collection-oauth-discovery-identity';
@@ -20,6 +19,51 @@ function computeRetryDelayMs(failureCount: number): number {
     return BASE_RETRY_MS;
   }
   return Math.min(BASE_RETRY_MS * 2 ** (failureCount - 1), MAX_RETRY_MS);
+}
+
+/** Definitive when required is true, or false with no discovery error. */
+function isTransientOAuthDiscovery(oauth: {
+  required: boolean;
+  error?: string;
+}): boolean {
+  if (oauth.required) {
+    return false;
+  }
+  return Boolean(oauth.error);
+}
+
+function recordWithRetryBackoff(
+  identity: string,
+  previous: CollectionOAuthProbeRecord,
+): CollectionOAuthProbeRecord {
+  const failures = (previous.failureCount ?? 0) + 1;
+  return {
+    discoveryIdentity: identity,
+    oauthRequired: previous.oauthRequired,
+    probedAt: previous.probedAt,
+    expiresAt: previous.expiresAt,
+    nextRetryAt: new Date(
+      Date.now() + computeRetryDelayMs(failures),
+    ).toISOString(),
+    failureCount: failures,
+  };
+}
+
+function recordColdTransientFailure(
+  identity: string,
+  nowIso: string,
+): CollectionOAuthProbeRecord {
+  const failures = 1;
+  return {
+    discoveryIdentity: identity,
+    oauthRequired: null,
+    probedAt: nowIso,
+    expiresAt: new Date(Date.now() + COLLECTION_OAUTH_PROBE_TTL_MS).toISOString(),
+    nextRetryAt: new Date(
+      Date.now() + computeRetryDelayMs(failures),
+    ).toISOString(),
+    failureCount: failures,
+  };
 }
 
 export type CollectionOAuthProbeDiscovery = (
@@ -121,11 +165,7 @@ export class CollectionOAuthProbeCache {
     }
   }
 
-  invalidate(serviceId?: string): void {
-    if (serviceId) {
-      this.db.deleteCollectionOAuthProbeCacheForService(serviceId);
-      return;
-    }
+  invalidate(): void {
     this.db.clearCollectionOAuthProbeCache();
   }
 
@@ -173,31 +213,20 @@ export class CollectionOAuthProbeCache {
 
     try {
       const discovery = await this.discover(service.url);
-      const timedOut = discovery.oauth?.error === MCP_DISCOVERY_TIMEOUT_ERROR;
-      const oauthRequired = Boolean(discovery.oauth?.required);
+      const oauth = discovery.oauth ?? { required: false };
 
-      if (
-        timedOut &&
-        previousValid !== null &&
-        previousValid.oauthRequired !== null
-      ) {
-        const failures = (previousValid.failureCount ?? 0) + 1;
-        this.persist({
-          discoveryIdentity: identity,
-          oauthRequired: previousValid.oauthRequired,
-          probedAt: previousValid.probedAt,
-          expiresAt: previousValid.expiresAt,
-          nextRetryAt: new Date(
-            Date.now() + computeRetryDelayMs(failures),
-          ).toISOString(),
-          failureCount: failures,
-        });
+      if (isTransientOAuthDiscovery(oauth)) {
+        if (previousValid !== null && previousValid.oauthRequired !== null) {
+          this.persist(recordWithRetryBackoff(identity, previousValid));
+          return;
+        }
+        this.persist(recordColdTransientFailure(identity, nowIso));
         return;
       }
 
       this.persist({
         discoveryIdentity: identity,
-        oauthRequired: timedOut ? (previousValid?.oauthRequired ?? null) : oauthRequired,
+        oauthRequired: oauth.required,
         probedAt: nowIso,
         expiresAt: new Date(
           Date.now() + COLLECTION_OAUTH_PROBE_TTL_MS,
@@ -207,31 +236,10 @@ export class CollectionOAuthProbeCache {
       });
     } catch {
       if (previousValid !== null && previousValid.oauthRequired !== null) {
-        const failures = (previousValid.failureCount ?? 0) + 1;
-        this.persist({
-          discoveryIdentity: identity,
-          oauthRequired: previousValid.oauthRequired,
-          probedAt: previousValid.probedAt,
-          expiresAt: previousValid.expiresAt,
-          nextRetryAt: new Date(
-            Date.now() + computeRetryDelayMs(failures),
-          ).toISOString(),
-          failureCount: failures,
-        });
+        this.persist(recordWithRetryBackoff(identity, previousValid));
         return;
       }
-
-      const failures = 1;
-      this.persist({
-        discoveryIdentity: identity,
-        oauthRequired: null,
-        probedAt: nowIso,
-        expiresAt: new Date(Date.now() + COLLECTION_OAUTH_PROBE_TTL_MS).toISOString(),
-        nextRetryAt: new Date(
-          Date.now() + computeRetryDelayMs(failures),
-        ).toISOString(),
-        failureCount: failures,
-      });
+      this.persist(recordColdTransientFailure(identity, nowIso));
     }
   }
 

@@ -46,7 +46,6 @@ import {
   generateShortId,
 } from '@agent-deck/shared';
 import type { CollectionOAuthProbeRecord } from './collection-oauth-probe-record';
-import { computeCollectionOAuthDiscoveryIdentity } from '../services/collection-oauth-discovery-identity';
 
 export const STORE_CONTENT_HASH = 'store_content_hash';
 export const STORE_LAST_REINDEX = 'store_last_reindex';
@@ -250,42 +249,61 @@ export class DatabaseManager {
       return;
     }
 
-    this.db.exec(`
-      CREATE TABLE collection_oauth_probe_cache_identity (
-        discovery_identity TEXT PRIMARY KEY,
-        oauth_required INTEGER,
-        probed_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        next_retry_at TEXT,
-        failure_count INTEGER NOT NULL DEFAULT 0
-      )
-    `);
+    this.db.exec('DROP TABLE IF EXISTS collection_oauth_probe_cache_identity');
 
-    this.db.exec(`
-      INSERT INTO collection_oauth_probe_cache_identity (
-        discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
-      )
-      SELECT
-        o1.discovery_identity,
-        o1.oauth_required,
-        o1.probed_at,
-        o1.expires_at,
-        o1.next_retry_at,
-        o1.failure_count
-      FROM collection_oauth_probe_cache o1
-      INNER JOIN (
-        SELECT discovery_identity, MAX(probed_at) AS probed_at
-        FROM collection_oauth_probe_cache
-        GROUP BY discovery_identity
-      ) latest
-        ON latest.discovery_identity = o1.discovery_identity
-       AND latest.probed_at = o1.probed_at
-    `);
+    const migrate = this.db.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE collection_oauth_probe_cache_identity (
+          discovery_identity TEXT PRIMARY KEY,
+          oauth_required INTEGER,
+          probed_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          next_retry_at TEXT,
+          failure_count INTEGER NOT NULL DEFAULT 0
+        )
+      `);
 
-    this.db.exec('DROP TABLE collection_oauth_probe_cache');
-    this.db.exec(
-      'ALTER TABLE collection_oauth_probe_cache_identity RENAME TO collection_oauth_probe_cache',
-    );
+      this.db.exec(`
+        INSERT INTO collection_oauth_probe_cache_identity (
+          discovery_identity, oauth_required, probed_at, expires_at, next_retry_at, failure_count
+        )
+        SELECT
+          o1.discovery_identity,
+          o1.oauth_required,
+          o1.probed_at,
+          o1.expires_at,
+          o1.next_retry_at,
+          o1.failure_count
+        FROM collection_oauth_probe_cache o1
+        INNER JOIN (
+          SELECT discovery_identity, MAX(probed_at) AS probed_at
+          FROM collection_oauth_probe_cache
+          GROUP BY discovery_identity
+        ) latest
+          ON latest.discovery_identity = o1.discovery_identity
+         AND latest.probed_at = o1.probed_at
+        WHERE o1.service_id = (
+          SELECT o2.service_id
+          FROM collection_oauth_probe_cache o2
+          WHERE o2.discovery_identity = o1.discovery_identity
+            AND o2.probed_at = o1.probed_at
+          ORDER BY o2.service_id ASC
+          LIMIT 1
+        )
+      `);
+
+      this.db.exec('DROP TABLE collection_oauth_probe_cache');
+      this.db.exec(
+        'ALTER TABLE collection_oauth_probe_cache_identity RENAME TO collection_oauth_probe_cache',
+      );
+    });
+
+    try {
+      migrate();
+    } catch (error) {
+      this.db.exec('DROP TABLE IF EXISTS collection_oauth_probe_cache_identity');
+      throw error;
+    }
   }
 
   private dropColumnIfExists(tableName: string, columnName: string): void {
@@ -649,18 +667,6 @@ export class DatabaseManager {
         'DELETE FROM collection_oauth_probe_cache WHERE discovery_identity = ?',
       )
       .run(discoveryIdentity);
-  }
-
-  deleteCollectionOAuthProbeCacheForService(serviceId: string): void {
-    const row = this.db
-      .prepare('SELECT * FROM services WHERE id = ?')
-      .get(serviceId) as Record<string, unknown> | undefined;
-    if (!row) {
-      return;
-    }
-    const service = this.mapServiceRow(row);
-    const identity = computeCollectionOAuthDiscoveryIdentity(service);
-    this.deleteCollectionOAuthProbeCacheByIdentity(identity);
   }
 
   clearCollectionOAuthProbeCache(): void {

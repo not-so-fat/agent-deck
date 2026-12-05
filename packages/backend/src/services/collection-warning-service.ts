@@ -202,8 +202,9 @@ export class CollectionWarningService {
     };
   }
 
-  clearCache(serviceId?: string): void {
-    this.oauthProbeCache.invalidate(serviceId);
+  /** Clears all persisted OAuth discovery probes (tests / admin). OAuth connect does not call this. */
+  clearCache(): void {
+    this.oauthProbeCache.invalidate();
   }
 
   /** Test and diagnostics hook for background probes (NOT-763). */

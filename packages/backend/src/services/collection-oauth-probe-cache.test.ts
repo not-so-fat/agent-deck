@@ -6,6 +6,7 @@ import {
   CollectionOAuthProbeCache,
   computeCollectionOAuthDiscoveryIdentity,
 } from './collection-oauth-probe-cache';
+import { collectionOAuthDiscoveryIdentityMaterial } from './collection-oauth-discovery-identity';
 
 describe('CollectionOAuthProbeCache (NOT-763)', () => {
   let db: DatabaseManager;
@@ -141,9 +142,10 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
       failureCount: 0,
     });
 
+    const secret = 'Bearer token-a';
     const withHeaders = {
       ...service,
-      headers: { Authorization: 'Bearer token-a' },
+      headers: { Authorization: secret },
     };
     const cache = makeCache(async () => ({ oauth: { required: false } }), {
       blockingProbes: true,
@@ -151,6 +153,31 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
     expect(cache.readOAuthRequired(withHeaders)).toBeUndefined();
     await cache.maybeScheduleProbe(withHeaders);
     expect(cache.readOAuthRequired(withHeaders)).toBe(false);
+  });
+
+  it('never persists raw header secrets as the discovery identity key', () => {
+    const secret = 'Bearer token-a';
+    const withHeaders = {
+      id: 'svc',
+      name: 'GitHub',
+      type: 'mcp' as const,
+      url: 'https://api.githubcopilot.com/mcp/',
+      headers: { Authorization: secret },
+    };
+    expect(collectionOAuthDiscoveryIdentityMaterial(withHeaders)).toContain(secret);
+    const identity = computeCollectionOAuthDiscoveryIdentity(withHeaders);
+    expect(identity).toMatch(/^[a-f0-9]{64}$/);
+    expect(identity).not.toContain('token-a');
+    db.upsertCollectionOAuthProbeCache({
+      discoveryIdentity: identity,
+      oauthRequired: true,
+      probedAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + COLLECTION_OAUTH_PROBE_TTL_MS).toISOString(),
+      nextRetryAt: null,
+      failureCount: 0,
+    });
+    expect(db.getCollectionOAuthProbeCache(identity)?.oauthRequired).toBe(true);
+    expect(db.getCollectionOAuthProbeCache(secret)).toBeNull();
   });
 
   it('preserves the last definitive value on discovery timeout', async () => {
@@ -196,6 +223,48 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
 
     expect(discoverCalls).toBe(0);
     expect(cache.readOAuthRequired(service)).toBe(true);
+  });
+
+  it('preserves stale definitive values on non-timeout discovery errors', async () => {
+    const service = await createBareGithub();
+    const identity = computeCollectionOAuthDiscoveryIdentity(service);
+    db.upsertCollectionOAuthProbeCache({
+      discoveryIdentity: identity,
+      oauthRequired: true,
+      probedAt: new Date(Date.now() - COLLECTION_OAUTH_PROBE_TTL_MS - 1).toISOString(),
+      expiresAt: new Date(Date.now() - 1).toISOString(),
+      nextRetryAt: null,
+      failureCount: 0,
+    });
+
+    const cache = makeCache(
+      async () => ({
+        oauth: { required: false, error: 'Connection failed' },
+      }),
+      { blockingProbes: true },
+    );
+    await cache.maybeScheduleProbe(service);
+
+    expect(cache.readOAuthRequired(service)).toBe(true);
+    const row = db.getCollectionOAuthProbeCache(identity);
+    expect(row?.nextRetryAt).not.toBeNull();
+  });
+
+  it('leaves cold cards unknown on non-timeout discovery errors', async () => {
+    const service = await createBareGithub();
+    const cache = makeCache(
+      async () => ({
+        oauth: { required: false, error: 'ECONNREFUSED' },
+      }),
+      { blockingProbes: true },
+    );
+    await cache.maybeScheduleProbe(service);
+
+    expect(cache.readOAuthRequired(service)).toBeUndefined();
+    const identity = computeCollectionOAuthDiscoveryIdentity(service);
+    const row = db.getCollectionOAuthProbeCache(identity);
+    expect(row?.oauthRequired).toBeNull();
+    expect(row?.nextRetryAt).not.toBeNull();
   });
 
   it('replaces stale oauth-required values after a successful refresh', async () => {
