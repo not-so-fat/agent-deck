@@ -43,7 +43,7 @@ import { Search, Layers, Bolt, Server, KeyRound, BookOpen, Plus, Filter, ArrowUp
 import { Link } from "wouter";
 import { listPlaybookPatches } from "@/lib/playbook-patches";
 import { getFeedbackSignalCount } from "@/lib/feedback-signals";
-import { isDashboardAuthError } from "@/lib/queryClient";
+import { DASHBOARD_COLLECTION_STALE_MS, isDashboardAuthError } from "@/lib/queryClient";
 import { copyMcpEndpointToClipboard } from "@/lib/mcp-endpoint";
 import AgentDeckLogo from "@/assets/AgentDeckLogo3.png";
 import { useToast } from "@/hooks/use-toast";
@@ -153,20 +153,23 @@ export default function Home() {
   // Fetch services
   const { data: servicesResponse, isLoading: servicesLoading, error: servicesError } = useQuery<{success: boolean, data: Service[]}>({
     queryKey: ['/api/services'],
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   // Fetch credentials (API keys)
   const { data: credentialsResponse, isLoading: credentialsLoading } = useQuery<{ success: boolean; data: Credential[] }>({
     queryKey: ["/api/credentials/vault"],
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   const { data: playbooksResponse, isLoading: playbooksLoading } = useQuery<{ success: boolean; data: Playbook[] }>({
     queryKey: ["/api/playbooks/vault"],
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   const { data: collectionWarningsResponse } = useQuery<{ success: boolean; data: CollectionWarningsPayload }>({
     queryKey: ["/api/collection/warnings"],
-    staleTime: 60_000,
+    staleTime: DASHBOARD_COLLECTION_STALE_MS,
   });
 
   // One shared trailing-30-day usage classification for the whole grid —
@@ -304,7 +307,7 @@ export default function Home() {
     setHoveredCardId(cardId);
   };
 
-  const hasFatalError = servicesError || decksError;
+  const hasFatalError = decksError;
   
   if (hasFatalError) {
     if (isDashboardAuthError(decksError) || isDashboardAuthError(servicesError)) {
@@ -336,7 +339,7 @@ export default function Home() {
   }
 
   // Add loading state
-  if (servicesLoading || decksLoading || credentialsLoading || playbooksLoading) {
+  if (decksLoading || credentialsLoading || playbooksLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-900">
         <div className="text-center">

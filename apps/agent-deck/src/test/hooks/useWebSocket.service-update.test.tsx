@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { useQuery } from "@tanstack/react-query";
 import type { Service } from "@agent-deck/shared";
@@ -8,6 +8,7 @@ import ServiceDetailsModal from "../../components/service-details-modal";
 import { useWebSocket } from "../../hooks/use-websocket";
 import type { CollectionCardWarning } from "../../lib/collection-warnings";
 import { OAUTH_EXPIRED_MESSAGE } from "../../lib/collection-warnings";
+import { DASHBOARD_SERVICE_INVALIDATION_COALESCE_MS } from "../../lib/invalidate-dashboard-queries";
 import { createTestWrapper } from "../setup";
 
 const GOOGLE_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
@@ -80,6 +81,7 @@ function Harness() {
 
 describe("websocket service update clears OAuth warnings (NOT-655)", () => {
   beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.clearAllMocks();
     global.WebSocket = vi.fn().mockImplementation(function () {
       return {
@@ -94,6 +96,10 @@ describe("websocket service update clears OAuth warnings (NOT-655)", () => {
         CLOSED: 3,
       };
     }) as unknown as typeof WebSocket;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it("a healthy service update after the OAuth callback clears the face badge and the details warning without a reload", async () => {
@@ -185,6 +191,9 @@ describe("websocket service update clears OAuth warnings (NOT-655)", () => {
           },
         }),
       });
+    });
+    act(() => {
+      vi.advanceTimersByTime(DASHBOARD_SERVICE_INVALIDATION_COALESCE_MS);
     });
 
     // … and both the face badge and the details warning refetch and clear.
