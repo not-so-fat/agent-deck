@@ -6,6 +6,8 @@ import {
   type StartSessionAgentRunRequest,
 } from '@agent-deck/shared';
 
+import { allowedWorkerModels } from '../agent-run/worker-model';
+
 import { BackendApiError } from '../lib/backend-api-error';
 import { mcpContractError } from './policy';
 import type { McpToolHost } from './register';
@@ -51,10 +53,18 @@ export function registerRunTools(host: McpToolHost): void {
 
   const runPath = (runId: string) => `/api/trusted-session/agent-runs/${encodeURIComponent(runId)}`;
 
+  const modelDoc = [
+    'Optional model picks the worker CLI/SDK model (syntax-safe id; per-client allowlist on the host).',
+    `claude/muse examples: ${allowedWorkerModels('claude').slice(0, 2).join(', ')}, ${allowedWorkerModels('muse')[0]}; resume may pass model again.`,
+    'codex and cursor accept model only on a fresh start — resumeSessionId with model is rejected because the session keeps its original model.',
+  ].join(' ');
+
   r('start_run', {
     title: 'Start Agent Run',
     description:
-      'Start (or resume with resumeSessionId) one coding-agent run on the Agent Deck host, in the workspace this session was launched for and on this session\'s current deck. Takes no deck or cwd. tools defaults to "readonly"; prepareFinalization needs tools "edit"; playbookVersion pins one playbook version for the run; wakeTarget (64 lowercase hex, host-provisioned) opts into a host wake when the run reaches a terminal state. The worker gets a private TMPDIR that is deleted when the run ends, so deliverables belong in the workspace, not $TMPDIR. Returns { runId, state } — follow with get_run.',
+      'Start (or resume with resumeSessionId) one coding-agent run on the Agent Deck host, in the workspace this session was launched for and on this session\'s current deck. Takes no deck or cwd. tools defaults to "readonly"; prepareFinalization needs tools "edit"; playbookVersion pins one playbook version for the run; wakeTarget (64 lowercase hex, host-provisioned) opts into a host wake when the run reaches a terminal state. ' +
+      modelDoc +
+      ' The worker gets a private TMPDIR that is deleted when the run ends, so deliverables belong in the workspace, not $TMPDIR. Returns { runId, state } — follow with get_run.',
     inputSchema: StartSessionAgentRunRequestSchema,
   }, async (input: StartSessionAgentRunRequest) => {
     if (!executionWorkspace()) {
@@ -75,7 +85,7 @@ export function registerRunTools(host: McpToolHost): void {
   r('get_run', {
     title: 'Get Agent Run',
     description:
-      'Status of one run started from this session\'s deck and workspace, plus the next page of ordered events after the optional cursor. Pass the returned nextCursor as after to continue; the run is finished once state is ended, error, died, or canceled.',
+      'Status of one run started from this session\'s deck and workspace, plus the next page of ordered events after the optional cursor. Status includes model (requested at start, null when omitted) and actualModel (client-reported effective model when the worker emitted one, null otherwise — never inferred). Pass the returned nextCursor as after to continue; the run is finished once state is ended, error, died, or canceled.',
     inputSchema: GetRunInputSchema,
   }, async ({ runId, after, limit }: z.infer<typeof GetRunInputSchema>) => {
     if (!executionWorkspace()) {

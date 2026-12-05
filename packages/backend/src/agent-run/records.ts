@@ -139,6 +139,10 @@ export type RunMeta = {
    * host-owned wake hook, never surfaced by status or events.
    */
   wakeTarget?: string;
+  /** NOT-767: leader-requested worker model when the start passed `model`. */
+  model?: string;
+  /** NOT-767: client-reported effective model when observed; never inferred. */
+  actualModel?: string;
 };
 
 export type RunInspectState = RunMetaState;
@@ -158,6 +162,10 @@ export type RunStatusInfo = {
   effectiveProfile: RunToolsProfile;
   /** NOT-669: profile denials recorded on this run, oldest first. */
   denials: RunDenial[];
+  /** NOT-767: requested worker model; absent on older runs. */
+  model?: string | null;
+  /** NOT-767: client-reported effective model; absent until observed. */
+  actualModel?: string | null;
 };
 
 export function newRunId(): string {
@@ -795,6 +803,8 @@ export function collectRunStatus(runId: string, homeDir: string): CollectedStatu
         ...(meta.resumedFrom ? { resumedFrom: meta.resumedFrom } : {}),
         effectiveProfile: meta.tools,
         denials: meta.denials ?? [],
+        ...(meta.model !== undefined ? { model: meta.model } : {}),
+        ...(meta.actualModel !== undefined ? { actualModel: meta.actualModel } : {}),
       },
     };
   }

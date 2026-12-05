@@ -14,6 +14,7 @@ export * from './schemas/session-bootstrap';
 export * from './schemas/trusted-session';
 export * from './schemas/card-usage';
 export * from './schemas/agent-run';
+export * from './schemas/worker-model';
 export * from './schemas/playbook-pin';
 export * from './schemas/credential-run';
 

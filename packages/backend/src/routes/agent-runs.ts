@@ -198,6 +198,20 @@ function rejectionReply(
     // mapping stays exhaustive over every rejection the service can return.
     case 'playbook_pin_invalid':
       return { status: 400, code: 'INVALID_REQUEST', message: 'playbook pin is invalid', reason: 'invalid_request' };
+    case 'model_unsupported':
+      return {
+        status: 422,
+        code: 'MODEL_UNSUPPORTED',
+        message: `${request.client} does not support the requested model`,
+        reason: 'model_unsupported',
+      };
+    case 'model_resume_rejected':
+      return {
+        status: 422,
+        code: 'MODEL_RESUME_REJECTED',
+        message: `${request.client} cannot change model on resume`,
+        reason: 'model_resume_rejected',
+      };
   }
 }
 
@@ -246,6 +260,7 @@ function requestHash(request: CreateAgentRunRequest): string {
     resumeSessionId: request.resumeSessionId ?? null,
     tools: request.tools,
     prepareFinalization: request.prepareFinalization,
+    model: request.model ?? null,
   };
   return createHash('sha256').update(JSON.stringify(normalized), 'utf8').digest('hex');
 }
@@ -418,6 +433,8 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
       finalization: finalizationStatus(entry.runId),
       effectiveProfile: record?.tools ?? entry.tools,
       denials: record?.denials ?? [],
+      model: record?.model ?? null,
+      actualModel: record?.actualModel ?? null,
     });
   };
 
@@ -562,6 +579,7 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
           prompt: body.prompt,
           tools: body.tools,
           ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
+          ...(body.model !== undefined ? { model: body.model } : {}),
         },
         { runId, ownProcessGroup: true, ...(beforeStart ? { beforeStart } : {}) },
       );
@@ -570,7 +588,14 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         finalizations.deleteBaseline(runId);
         index.release(runId);
         admission.settle(runId);
-        return { ok: false, error: rejectionReply(outcome.code, body) };
+        const base = rejectionReply(outcome.code, body);
+        return {
+          ok: false,
+          error:
+            outcome.code === 'model_unsupported' || outcome.code === 'model_resume_rejected'
+              ? { ...base, message: outcome.message }
+              : base,
+        };
       }
       audit(grant.grantId as AuditActor, 'agent_run.created', runId, 'succeeded', null);
       auditPrepared(grant.grantId as AuditActor, runId, gate);
@@ -1283,9 +1308,10 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
               cwd: caller.workspace,
               prompt: body.prompt,
               tools: body.tools,
-              ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
-              ...(body.playbookVersion ? { playbookPin: body.playbookVersion } : {}),
-              trustedBinding: { deckId: caller.deckId },
+          ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
+          ...(body.playbookVersion ? { playbookPin: body.playbookVersion } : {}),
+          ...(body.model !== undefined ? { model: body.model } : {}),
+          trustedBinding: { deckId: caller.deckId },
               startedBySessionId: caller.sessionId,
               // NOT-750: stored privately with the run; scope stays the session's.
               ...(body.wakeTarget ? { wakeTarget: body.wakeTarget } : {}),
@@ -1300,8 +1326,14 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
           admission.settle(runId);
           finalizations.deleteBaseline(runId);
           const error = rejectionReply(outcome.code, body);
-          // The service's pin message names the exact problem and nothing host-private.
-          return deny(outcome.code === 'playbook_pin_invalid' ? { ...error, message: outcome.message } : error);
+          // Service-owned messages name the exact problem and nothing host-private.
+          return deny(
+            outcome.code === 'playbook_pin_invalid' ||
+              outcome.code === 'model_unsupported' ||
+              outcome.code === 'model_resume_rejected'
+              ? { ...error, message: outcome.message }
+              : error,
+          );
         }
         audit('local-launch', 'agent_run.created', runId, 'succeeded', null);
         auditPrepared('local-launch', runId, gate);

@@ -161,6 +161,8 @@ describe('MCP agent run tools (NOT-539)', () => {
       /** NOT-750: seed the Agent Deck home before the routes reconcile it. */
       seed?: (input: { home: string; deckA: { id: string; name: string } }) => void;
       wake?: { intervalMs?: number; hookTimeoutMs?: number };
+      /** NOT-767: per-client adapters that surface reported_model when model is set. */
+      workerModelTransport?: boolean;
     } = {},
   ) {
     const db = new DatabaseManager(':memory:');
@@ -172,8 +174,8 @@ describe('MCP agent run tools (NOT-539)', () => {
 
     const starts: AdapterStartArgs[] = [];
     const steps = options.steps ?? successSteps;
-    const adapter: ClientAdapter = {
-      id: 'claude',
+    const adapterFor = (client: RunClient): ClientAdapter => ({
+      id: client,
       async preflight() {
         return { ok: true };
       },
@@ -185,6 +187,9 @@ describe('MCP agent run tools (NOT-539)', () => {
       },
       async *start(args) {
         starts.push(args);
+        if (options.workerModelTransport && args.model !== undefined) {
+          yield { kind: 'reported_model', model: `${args.model}-observed`, sessionId: 'ses_1' };
+        }
         for (const step of steps()) {
           if (step.gate) {
             await step.gate;
@@ -192,8 +197,11 @@ describe('MCP agent run tools (NOT-539)', () => {
           yield step.event;
         }
       },
-    };
-    const createAdapter = vi.fn((_client: RunClient): ClientAdapter => adapter);
+    });
+    const adapter = adapterFor('claude');
+    const createAdapter = vi.fn((client: RunClient): ClientAdapter =>
+      options.workerModelTransport ? adapterFor(client) : adapter,
+    );
     const service = createBackendAgentRunService(db, home, {
       createAdapter,
       claudeProbe: async () => ({ ok: true }),
@@ -317,6 +325,7 @@ describe('MCP agent run tools (NOT-539)', () => {
     rpcId += 1;
     const tools = (await listTools(ctx.port, session.id, rpcId, session.headers)) as Array<{
       name: string;
+      description?: string;
       inputSchema?: { properties?: Record<string, unknown>; required?: string[]; additionalProperties?: unknown };
     }>;
     const runTools = tools.filter((tool) => tool.name.endsWith('_run')).map((tool) => tool.name).sort();
@@ -336,7 +345,7 @@ describe('MCP agent run tools (NOT-539)', () => {
     );
     expect(shapes).toEqual({
       start_run: {
-        properties: ['client', 'playbookVersion', 'prepareFinalization', 'prompt', 'resumeSessionId', 'tools', 'wakeTarget'],
+        properties: ['client', 'model', 'playbookVersion', 'prepareFinalization', 'prompt', 'resumeSessionId', 'tools', 'wakeTarget'],
         required: ['client', 'prompt'],
         additionalProperties: false,
       },
@@ -349,8 +358,88 @@ describe('MCP agent run tools (NOT-539)', () => {
       expect(rejected.isError).toBe(true);
       expect(rejected.text).toContain(Object.keys(extra)[0]);
     }
+    const startRunTool = tools.find((tool) => tool.name === 'start_run');
+    const getRunTool = tools.find((tool) => tool.name === 'get_run');
+    expect(String(startRunTool?.description)).toContain('Optional model');
+    expect(String(startRunTool?.description)).toContain('resumeSessionId with model is rejected');
+    expect(String(getRunTool?.description)).toContain('actualModel');
+    expect(String(getRunTool?.description)).toContain('never inferred');
+
     expect(ctx.launch).not.toHaveBeenCalled();
     expect(ctx.createAdapter).not.toHaveBeenCalled();
+  });
+
+  it('NOT-767: MCP model validation, per-client transport, get_run reporting, reconnect, and restart persistence', async () => {
+    const ctx = await setup({ workerModelTransport: true });
+    const wt = worktree();
+    const session = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+
+    const empty = await call(ctx, session, 'start_run', { client: 'claude', prompt: 'p', model: '' });
+    expect(empty.isError).toBe(true);
+    expect(empty.data).toMatchObject({ error_code: 'MODEL_UNSUPPORTED' });
+    expect(String(empty.data.message)).toContain('claude');
+
+    const overlong = await call(ctx, session, 'start_run', { client: 'codex', prompt: 'p', model: 'x'.repeat(201) });
+    expect(overlong.isError).toBe(true);
+    expect(overlong.data).toMatchObject({ error_code: 'MODEL_UNSUPPORTED' });
+    expect(String(overlong.data.message)).toContain('codex');
+
+    const unsafeModel = await call(ctx, session, 'start_run', { client: 'claude', prompt: 'p', model: 'bad id' });
+    expect(unsafeModel.data).toMatchObject({ error_code: 'MODEL_UNSUPPORTED' });
+    expect(String(unsafeModel.data.message)).toContain('claude');
+
+    const claudeRun = await call(ctx, session, 'start_run', {
+      client: 'claude',
+      prompt: 'p',
+      model: 'claude-fable-5-2',
+    });
+    expect(claudeRun.isError).toBe(false);
+    const claudeId = claudeRun.data.runId as string;
+    await untilTerminal(ctx, session, claudeId);
+    expect(ctx.launch.mock.calls.at(-1)?.[0]).toMatchObject({ client: 'claude', model: 'claude-fable-5-2' });
+    const claudeStatus = await call(ctx, session, 'get_run', { runId: claudeId });
+    expect(claudeStatus.data).toMatchObject({
+      model: 'claude-fable-5-2',
+      actualModel: 'claude-fable-5-2-observed',
+    });
+
+    for (const { client, model } of [
+      { client: 'codex' as const, model: 'gpt-6.2-sol-high' },
+      { client: 'cursor' as const, model: 'composer-2.5' },
+      { client: 'muse' as const, model: 'muse-wonder-1.0-high' },
+    ]) {
+      const started = await call(ctx, session, 'start_run', { client, prompt: 'p', model });
+      expect(started.isError, JSON.stringify(started.data)).toBe(false);
+      const runId = started.data.runId as string;
+      await untilTerminal(ctx, session, runId);
+      expect(ctx.starts.some((args) => args.model === model)).toBe(true);
+    }
+
+    const resumeOverride = await call(ctx, session, 'start_run', {
+      client: 'codex',
+      prompt: 'p',
+      model: 'gpt-6.2-astra-max',
+      resumeSessionId: 'ses_1',
+    });
+    expect(resumeOverride.isError).toBe(true);
+    expect(resumeOverride.data).toMatchObject({ error_code: 'MODEL_RESUME_REJECTED' });
+
+    const reconnected = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+    const afterReconnect = await call(ctx, reconnected, 'get_run', { runId: claudeId });
+    expect(afterReconnect.data).toMatchObject({
+      model: 'claude-fable-5-2',
+      actualModel: 'claude-fable-5-2-observed',
+    });
+
+    const restarted = createBackendAgentRunService(ctx.db, ctx.home, {
+      createAdapter: ctx.createAdapter,
+      claudeProbe: async () => ({ ok: true }),
+    });
+    const persisted = restarted.status(claudeId);
+    expect(persisted.found && persisted.info).toMatchObject({
+      model: 'claude-fable-5-2',
+      actualModel: 'claude-fable-5-2-observed',
+    });
   });
 
   it('runs on the session-only switched deck in the launch worktree without reading or writing .agent-deck/use.json', async () => {
@@ -437,6 +526,12 @@ describe('MCP agent run tools (NOT-539)', () => {
     expect(unknownPin.data).toMatchObject({ error_code: 'INVALID_REQUEST', message: 'Unknown playbook version: no-such-version' });
     const readonlyFinalize = await call(ctx, session, 'start_run', { client: 'claude', prompt: 'p', prepareFinalization: true });
     expect(readonlyFinalize.data).toMatchObject({ error_code: 'FINALIZATION_INVALID' });
+    expect(ctx.starts).toHaveLength(4);
+
+    const unsafeModel = await call(ctx, session, 'start_run', { client: 'claude', prompt: 'p', model: 'bad id' });
+    expect(unsafeModel.isError).toBe(true);
+    expect(unsafeModel.data).toMatchObject({ error_code: 'MODEL_UNSUPPORTED' });
+    expect(String(unsafeModel.data.message)).toContain('claude');
     expect(ctx.starts).toHaveLength(4);
   });
 

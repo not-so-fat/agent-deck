@@ -67,8 +67,21 @@ export function runClientMessage(client: string): string {
 export type NormalizedEvent =
   | { kind: 'text'; text: string; sessionId?: string }
   | { kind: 'tool'; name: string; sessionId?: string }
-  | { kind: 'result'; subtype: string; result: unknown; usage?: unknown; sessionId?: string }
+  | {
+      kind: 'result';
+      subtype: string;
+      result: unknown;
+      usage?: unknown;
+      sessionId?: string;
+      /** NOT-767: authoritative client-reported effective model for this result. */
+      reportedModel?: string;
+    }
   | { kind: 'notice'; message: string; sessionId?: string }
+  /**
+   * NOT-767: authoritative client-reported effective model (e.g. Claude
+   * `system/init`), distinct from the leader's requested `model`.
+   */
+  | { kind: 'reported_model'; model: string; sessionId?: string }
   /**
    * NOT-669: a client-reported profile denial (the client refused an action
    * its own profile mapping forbids). The run service records it on the run
@@ -155,6 +168,8 @@ export type AdapterStartArgs = {
    * terminal state. Absent only on direct adapter use outside the service.
    */
   scratchDir?: string;
+  /** NOT-767: worker model override; omitted uses each client's default. */
+  model?: string;
 };
 
 export type AdapterPreflight = { ok: true } | { ok: false; remedy: string };

@@ -185,6 +185,8 @@ export type MuseArgvArgs = {
   prompt: string;
   tools: RunToolsProfile;
   resumeId?: string;
+  /** NOT-767: `--model` when set on the start request. */
+  model?: string;
 };
 
 /**
@@ -215,6 +217,9 @@ export function buildMuseArgv(args: MuseArgvArgs): string[] {
   if (args.resumeId !== undefined) {
     assertSafeMuseResumeId(args.resumeId);
     argv.push('--session-id', args.resumeId);
+  }
+  if (args.model !== undefined) {
+    argv.push('--model', args.model);
   }
   argv.push('--', args.prompt);
   return argv;
@@ -942,6 +947,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
         prompt: args.prompt,
         tools: args.tools,
         ...(args.resumeId !== undefined ? { resumeId: args.resumeId } : {}),
+        ...(args.model ? { model: args.model } : {}),
       });
       // Authenticated worker MCP only: without the run token the worker
       // session could not bind its profile server-side.
