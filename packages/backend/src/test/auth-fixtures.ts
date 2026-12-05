@@ -13,6 +13,10 @@ export function dashboardAuthHeaders(store: TrustedSessionStore): Record<string,
   };
 }
 
+export function dashboardBearerHeaders(adminSecret: string): Record<string, string> {
+  return { authorization: `Bearer ${adminSecret}` };
+}
+
 export function agentSessionHeaders(
   db: DatabaseManager,
   deckId: string,

@@ -18,11 +18,20 @@ function headerValue(request: FastifyRequest, name: string): string | undefined 
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
-/** Resolve bound deck from authenticated runtime session. */
+/** Resolve bound deck from policy-hook agent principal or runtime session header. */
 export async function resolveAgentDeckId(
   request: FastifyRequest,
   db: DatabaseManager,
 ): Promise<string> {
+  const principal = request.requestPrincipal;
+  if (principal?.kind === 'agent') {
+    const deck = await db.getDeck(principal.deckId);
+    if (!deck) {
+      throw new TrustedAuthError('GRANT_REQUIRED', 'No deck selected for this connection');
+    }
+    return principal.deckId;
+  }
+
   const sessionId = headerValue(request, AGENT_DECK_SESSION_HEADER);
   if (!sessionId) {
     throw new AgentDeckContextError(
@@ -71,6 +80,11 @@ export async function resolveAgentDeckId(
 export async function resolveAgentMode(
   request: FastifyRequest,
 ): Promise<'normal' | 'agent-admin'> {
+  const principal = request.requestPrincipal;
+  if (principal?.kind === 'agent') {
+    return principal.mode;
+  }
+
   const sessionId = headerValue(request, AGENT_DECK_SESSION_HEADER);
   if (!sessionId) {
     return 'normal';

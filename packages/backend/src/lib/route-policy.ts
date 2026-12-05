@@ -38,6 +38,14 @@ export async function requireAgentBoundDeck(
 }
 
 export function requireAgentAdmin(request: FastifyRequest): void {
+  const principal = request.requestPrincipal;
+  if (principal?.kind === 'agent') {
+    if (principal.mode === 'agent-admin') {
+      return;
+    }
+    throw new RoutePolicyError('ADMIN_REQUIRED', 'Deck-admin elevation is required');
+  }
+
   const sessionId = request.headers['x-agent-deck-session-id'];
   if (typeof sessionId !== 'string' || !sessionId.trim()) {
     throw new RoutePolicyError('GRANT_REQUIRED', 'No deck selected for this connection');

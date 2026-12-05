@@ -1,21 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { ApiResponse } from '@agent-deck/shared';
-import { requireDashboardClient, DashboardOnlyError } from '../lib/client-scope';
+import { clientScopeFailureResponse, requireDashboardClient } from '../lib/client-scope';
 import { CollectionWarningsPayload } from '../services/collection-warning-service';
-
-function dashboardOnlyResponse(error: unknown): { status: number; body: ApiResponse } {
-  const message =
-    error instanceof DashboardOnlyError
-      ? error.message
-      : error instanceof Error
-        ? error.message
-        : 'Unknown error';
-
-  return {
-    status: error instanceof DashboardOnlyError ? 403 : 400,
-    body: { success: false, error: message },
-  };
-}
 
 export async function registerCollectionRoutes(fastify: FastifyInstance) {
   fastify.get('/warnings', async (request, reply) => {
@@ -36,7 +22,7 @@ export async function registerCollectionRoutes(fastify: FastifyInstance) {
 
       return reply.send({ success: true, data: warnings } satisfies ApiResponse<CollectionWarningsPayload>);
     } catch (error) {
-      const { status, body } = dashboardOnlyResponse(error);
+      const { status, body } = clientScopeFailureResponse(error);
       return reply.status(status).send(body);
     }
   });

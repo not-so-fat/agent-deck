@@ -7,14 +7,17 @@ import {
   DeckListEntry,
   PlaybookSummary,
   countDeckCards,
+  httpStatusForTrustedError,
   OperatingInstructionsSchema,
   trustedSessionError,
 } from '@agent-deck/shared';
 import {
   applyDeckScope,
+  ClientScopeError,
   getClientScope,
   isDashboardClient,
 } from '../lib/client-scope';
+import { AgentDeckContextError } from '../lib/agent-deck-context';
 import {
   boundDeckScopeResponse,
   requireBoundDeckScope,
@@ -240,11 +243,30 @@ export async function registerDeckRoutes(
       
       return reply.send(response);
     } catch (error) {
+      const scoped = boundDeckScopeResponse(error);
+      if (scoped.error_code) {
+        return reply.status(scoped.status).send(trustedSessionError(scoped.error_code, scoped.message));
+      }
+      if (error instanceof ClientScopeError) {
+        return reply
+          .status(httpStatusForTrustedError(error.code))
+          .send(trustedSessionError(error.code, error.message));
+      }
+      if (error instanceof RoutePolicyError) {
+        return sendRoutePolicyError(reply, error);
+      }
+      if (error instanceof AgentDeckContextError && error.errorCode) {
+        const code = error.errorCode as Parameters<typeof trustedSessionError>[0];
+        return reply
+          .status(httpStatusForTrustedError(code))
+          .send(trustedSessionError(code, error.message));
+      }
+
       const response: ApiResponse = {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
       };
-      
+
       return reply.status(500).send(response);
     }
   });

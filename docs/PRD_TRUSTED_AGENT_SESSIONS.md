@@ -291,7 +291,7 @@ NOT-44 verification remains separate and mandatory: direct HTTP and MCP calls fo
 | C9 launch-selected deck | Shipped — `x-agent-deck-deck-id` launch sessions; `DECK_FIXED`; public `/api/launch/*` |
 | Credential precedence | Shipped — deck header → `GRANT_REQUIRED` (“No deck selected for this connection”) |
 | Central policy registry + route enumeration | Shipped — `HTTP_ROUTE_POLICIES` + `onRequest` hook; enumeration test on boot |
-| §8 verification matrix (partial automated) | Partial — `auth-matrix.test.ts`, route-policy enumeration, containment tests, and related unit tests cover forged headers, elevation e2e, and NOT-44 scope; full host-transport lifecycle and canonical-path alias rows remain manual / follow-up |
+| §8 verification matrix (partial automated) | Partial — `auth-matrix.test.ts`, `docs/TRUSTED_SESSION_HTTP_AUTH_MATRIX.md`, route-policy enumeration, containment tests, and related unit tests cover forged headers, elevation e2e, NOT-44 scope, and NOT-773 cookie/bearer principal parity; full host-transport lifecycle and canonical-path alias rows remain manual / follow-up |
 
 ## 9. Threats and non-goals
 

@@ -6,7 +6,7 @@ import { parseBearerToken } from '../lib/http-auth';
 import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from '../trusted-session/admin-secret';
 
 export function parseDashboardCookie(request: FastifyRequest): string | null {
-  const cookieHeader = request.headers.cookie;
+  const cookieHeader = request.headers?.cookie;
   if (!cookieHeader || typeof cookieHeader !== 'string') {
     return null;
   }
@@ -21,6 +21,9 @@ export function parseDashboardCookie(request: FastifyRequest): string | null {
 }
 
 export function isDashboardAuthenticated(request: FastifyRequest): boolean {
+  if (request.requestPrincipal?.kind === 'dashboard') {
+    return true;
+  }
   const token = parseDashboardCookie(request);
   return token !== null && request.server.trustedSessionStore.validateAndTouchDashboardSession(token);
 }
