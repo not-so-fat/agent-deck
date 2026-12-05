@@ -443,8 +443,8 @@ export class ServiceManager {
     const service = await this.db.updateService(id, validatedInput);
     if (service) {
       await this.writeToStore(service);
-      // Header auth changes must drop the cached transport (old Authorization).
-      if (headersUpdated && service.type === 'mcp') {
+      // A cached transport retains the previous endpoint and Authorization.
+      if ((headersUpdated || urlChanged) && service.type === 'mcp') {
         this.mcpClient.invalidateClient(id);
       }
       if (urlChanged) {
