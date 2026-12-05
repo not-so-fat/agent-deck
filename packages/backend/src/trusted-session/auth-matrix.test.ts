@@ -606,6 +606,40 @@ describe('trusted session auth matrix (§8)', () => {
       expect(cookie.statusCode).toBe(200);
     });
 
+    it('cookie and bearer dashboard agree on GET /api/collection/warnings', async () => {
+      enableAdminSecret();
+      const { fastify, store } = await buildApp();
+
+      const cookie = await fastify.inject({
+        method: 'GET',
+        url: '/api/collection/warnings',
+        headers: dashboardAuthHeaders(store),
+      });
+      const bearer = await fastify.inject({
+        method: 'GET',
+        url: '/api/collection/warnings',
+        headers: dashboardBearerHeaders(NOT773_ADMIN_SECRET),
+      });
+      expect(cookie.statusCode).toBe(200);
+      expect(bearer.statusCode).toBe(200);
+    });
+
+    it('keeps genuine handler failures as 5xx on GET /api/collection/warnings', async () => {
+      const { fastify, store } = await buildApp();
+      const original = fastify.collectionWarningService.summarize.bind(fastify.collectionWarningService);
+      fastify.collectionWarningService.summarize = async () => {
+        throw new Error('simulated summarizer failure');
+      };
+
+      const response = await fastify.inject({
+        method: 'GET',
+        url: '/api/collection/warnings',
+        headers: dashboardAuthHeaders(store),
+      });
+      expect(response.statusCode).toBe(500);
+      fastify.collectionWarningService.summarize = original;
+    });
+
     it('keeps genuine handler failures as 5xx on GET /api/decks', async () => {
       const { fastify, store } = await buildApp();
       const original = fastify.db.getAllDecks.bind(fastify.db);

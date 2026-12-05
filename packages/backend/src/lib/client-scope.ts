@@ -108,8 +108,8 @@ export function clientScopeFailureResponse(error: unknown): {
     };
   }
 
-  const message = error instanceof Error ? error.message : 'Unknown error';
-  return { status: 400, body: { success: false, error: message } };
+  const message = error instanceof Error ? error.message : 'Internal server error';
+  return { status: 500, body: { success: false, error: message } };
 }
 
 /** Agent clients only see deck-scoped cards for decks other than the bound deck. */

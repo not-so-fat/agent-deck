@@ -7,9 +7,13 @@ import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { registerDashboardAuthRoutes } from '../routes/trusted-session';
+import { ClientGrantStore } from './client-grants';
+import { registerAgentGrantRoutes } from '../routes/agent-grants';
 import { createServer } from '../server';
+import { DatabaseManager } from '../models/database';
 import { registeredHttpRoutes, registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
+import { dashboardBearerHeaders } from '../test/auth-fixtures';
 import { SqliteOwnerAuthProvider } from './owner-auth';
 import { AuditStore } from '../audit/store';
 import {
@@ -113,6 +117,42 @@ describe('hosted owner authentication', () => {
 
     expect(response.statusCode).toBe(401);
     expect(response.json()).toEqual({ success: false, error: 'Sign-in required' });
+  });
+
+  it('allows admin-secret bearer on policy-protected API routes without a cookie (NOT-773)', async () => {
+    const ADMIN_SECRET = 'hosted-not773-bearer-secret-0123456789abcdef';
+    const previous = process.env.AGENT_DECK_ADMIN_SECRET;
+    process.env.AGENT_DECK_ADMIN_SECRET = ADMIN_SECRET;
+
+    try {
+    const db = new DatabaseManager(':memory:');
+    const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const grantStore = new ClientGrantStore(db.getSqliteDatabase());
+    const app = Fastify();
+    app.decorate('db', db);
+    app.decorate('trustedSessionStore', store);
+    app.decorate('grantStore', grantStore);
+    registerHostedModeGuard(app, { enabled: true, publicOrigin: PUBLIC_ORIGIN });
+    registerHttpPolicyHook(app);
+    await app.register(registerAgentGrantRoutes, { prefix: '/api' });
+    await app.ready();
+    servers.push(app);
+
+    const bearer = await app.inject({
+      method: 'GET',
+      url: '/api/agent-grants',
+      headers: dashboardBearerHeaders(ADMIN_SECRET),
+    });
+    expect(bearer.statusCode).toBe(200);
+
+    const withoutCookie = await app.inject({ method: 'GET', url: '/api/agent-grants' });
+    expect(withoutCookie.statusCode).toBe(401);
+
+    await db.close();
+    } finally {
+      if (previous === undefined) delete process.env.AGENT_DECK_ADMIN_SECRET;
+      else process.env.AGENT_DECK_ADMIN_SECRET = previous;
+    }
   });
 
   it('uses one byte-identical response for wrong credentials and unknown owners', async () => {

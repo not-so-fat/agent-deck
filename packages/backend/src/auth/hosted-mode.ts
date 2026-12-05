@@ -2,6 +2,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { AGENT_DECK_SESSION_HEADER } from '@agent-deck/shared';
 
 import { parseDashboardCookie } from '../lib/dashboard-auth';
+import { parseBearerToken } from '../lib/http-auth';
+import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from '../trusted-session/admin-secret';
 import { RequestLimiter } from './request-limiter';
 
 export const HOSTED_DASHBOARD_IDLE_MS = 12 * 60 * 60 * 1000;
@@ -100,6 +102,15 @@ function rateLimitClientKey(
   return socketClientKey(request);
 }
 
+async function isTrustedAdminBearer(request: FastifyRequest): Promise<boolean> {
+  const bearer = parseBearerToken(request);
+  if (!bearer) {
+    return false;
+  }
+  const expected = await readAdminSecretFromEnvOrFile();
+  return Boolean(expected && verifyAdminSecret(bearer, expected));
+}
+
 function sendRateLimited(reply: FastifyReply, retryAfterSeconds: number): void {
   reply
     .header('Retry-After', String(retryAfterSeconds))
@@ -154,6 +165,22 @@ export function registerHostedModeGuard(
       }
       if (isStateChanging(request.method)) {
         const result = limiter.consume(`mutation:${socketClientKey(request)}`, HOSTED_PUBLIC_MUTATION_LIMIT);
+        if (!result.allowed) {
+          return sendRateLimited(reply, result.retryAfterSeconds);
+        }
+      }
+      return;
+    }
+
+    // NOT-773: admin-secret bearer is a non-ambient operator credential. The
+    // policy hook resolves it to a dashboard principal; skip the ambient
+    // cookie gate while retaining mutation rate limits (no same-origin check).
+    if (await isTrustedAdminBearer(request)) {
+      if (isStateChanging(request.method)) {
+        const result = limiter.consume(
+          `mutation:bearer:${socketClientKey(request)}`,
+          HOSTED_PUBLIC_MUTATION_LIMIT,
+        );
         if (!result.allowed) {
           return sendRateLimited(reply, result.retryAfterSeconds);
         }

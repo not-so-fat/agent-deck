@@ -5,6 +5,7 @@ import {
   isDashboardClient,
   requireDashboardClient,
   ClientScopeError,
+  clientScopeFailureResponse,
   sanitizeServiceForAgent,
 } from './client-scope';
 import { Deck, Service } from '@agent-deck/shared';
@@ -62,6 +63,11 @@ describe('requestPrincipal-backed dashboard detection (NOT-773)', () => {
       caught = error as ClientScopeError;
     }
     expect(caught?.code).toBe('DASHBOARD_REQUIRED');
+  });
+
+  it('maps unexpected scope handler errors to 5xx', () => {
+    const { status } = clientScopeFailureResponse(new Error('simulated datastore failure'));
+    expect(status).toBe(500);
   });
 
   it('falls back to dashboard cookie when the policy hook did not run', async () => {
