@@ -117,4 +117,21 @@ describe('DestinationGuard', () => {
     await expect(guard.assertUrlAllowed('http://127.0.0.1')).resolves.toBeUndefined();
     expect(resolver).not.toHaveBeenCalled();
   });
+
+  it('rejects a hanging DNS resolver when the discovery signal aborts', async () => {
+    const controller = new AbortController();
+    const resolver = vi.fn<DestinationResolver>(
+      () =>
+        new Promise(() => {
+          /* hang until test aborts */
+        }),
+    );
+    const guard = new DestinationGuard(resolver, hosted);
+
+    const pending = guard.assertUrlAllowed('https://example.test/mcp', controller.signal);
+    controller.abort(new Error('discovery budget exhausted'));
+
+    await expect(pending).rejects.toThrow('discovery budget exhausted');
+    expect(resolver).toHaveBeenCalledTimes(1);
+  });
 });
