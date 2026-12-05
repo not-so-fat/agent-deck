@@ -77,28 +77,74 @@ function protectedResourceCandidates(serviceUrl: string): string[] {
   return [...candidates];
 }
 
+function cancelResponseBody(body: ReadableStream<Uint8Array> | null): void {
+  if (!body) return;
+  void body.cancel().catch(() => {
+    // Body may already be locked to an active reader; ignore invalid-state rejects.
+  });
+}
+
 async function readJsonWithSignal(response: Response, signal?: AbortSignal): Promise<unknown> {
   if (!signal) return response.json();
   if (signal.aborted) {
-    await response.body?.cancel();
+    cancelResponseBody(response.body);
     throw signal.reason ?? new Error('Aborted');
   }
+
+  const body = response.body;
+  if (!body) {
+    return response.json();
+  }
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (outcome: 'resolve' | 'reject', value: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      if (outcome === 'resolve') resolve(value);
+      else reject(value);
+    };
+
     const onAbort = () => {
-      void response.body?.cancel();
-      reject(signal.reason ?? new Error('Aborted'));
+      const reason = signal.reason ?? new Error('Aborted');
+      void reader.cancel(reason).catch(() => {
+        // Reader may already be closed after a failed read.
+      });
+      settle('reject', reason);
     };
     signal.addEventListener('abort', onAbort, { once: true });
-    void response.json().then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
+
+    const pump = (): void => {
+      if (settled) return;
+      void reader.read().then(
+        ({ done, value }) => {
+          if (settled) return;
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          if (done) {
+            try {
+              settle('resolve', text.length > 0 ? JSON.parse(text) : null);
+            } catch (error) {
+              settle('reject', error);
+            }
+            return;
+          }
+          text += decoder.decode(value, { stream: true });
+          pump();
+        },
+        (error) => {
+          settle('reject', error);
+        },
+      );
+    };
+    pump();
   });
 }
 

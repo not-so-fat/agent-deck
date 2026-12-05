@@ -84,34 +84,45 @@ describe('discoverMcpOAuthRequirements budget (NOT-762)', () => {
   });
 
   it('aborts a hanging JSON body read within the shared budget', async () => {
-    mockedFetch.mockImplementation(async (url, init) => {
-      const target = String(url);
-      if (target.includes('oauth-protected-resource')) {
-        const stream = new ReadableStream({
-          start(controller) {
-            init?.signal?.addEventListener(
-              'abort',
-              () => {
-                controller.error(init.signal?.reason ?? new Error('aborted'));
-              },
-              { once: true },
-            );
-          },
-        });
-        return new Response(stream, {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }
-      return new Response(null, { status: 404 });
-    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      mockedFetch.mockImplementation(async (url, init) => {
+        const target = String(url);
+        if (target.includes('oauth-protected-resource')) {
+          const stream = new ReadableStream({
+            start(controller) {
+              init?.signal?.addEventListener(
+                'abort',
+                () => {
+                  controller.error(init.signal?.reason ?? new Error('aborted'));
+                },
+                { once: true },
+              );
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(null, { status: 404 });
+      });
 
-    const started = Date.now();
-    const oauth = await discoverMcpOAuthRequirements(SERVICE_URL);
-    const elapsed = Date.now() - started;
+      const started = Date.now();
+      const oauth = await discoverMcpOAuthRequirements(SERVICE_URL);
+      const elapsed = Date.now() - started;
 
-    expect(elapsed).toBeLessThan(MCP_DISCOVERY_BUDGET_MS + HARNESS_ALLOWANCE_MS);
-    expect(oauth.error).toBe(MCP_DISCOVERY_TIMEOUT_ERROR);
+      expect(elapsed).toBeLessThan(MCP_DISCOVERY_BUDGET_MS + HARNESS_ALLOWANCE_MS);
+      expect(oauth.error).toBe(MCP_DISCOVERY_TIMEOUT_ERROR);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it('distinguishes timeout from definitive no-OAuth', async () => {
