@@ -15,6 +15,11 @@ import {
 import { MCPDiscoveryService } from './mcp-discovery-service';
 import { isGoogleMcpServiceUrl } from './google-oauth-config';
 import type { OAuthManager } from './oauth-manager';
+import type { DatabaseManager } from '../models/database';
+import {
+  CollectionOAuthProbeCache,
+  type CollectionOAuthProbeCacheOptions,
+} from './collection-oauth-probe-cache';
 
 export type CollectionWarningsPayload = {
   total: number;
@@ -24,13 +29,26 @@ export type CollectionWarningsPayload = {
   playbooks: Record<string, CollectionCardWarning[]>;
 };
 
-const OAUTH_PROBE_TTL_MS = 5 * 60 * 1000;
+export type CollectionWarningServiceOptions = CollectionOAuthProbeCacheOptions;
 
 export class CollectionWarningService {
   private discoveryService = new MCPDiscoveryService();
-  private oauthRequiredCache = new Map<string, { required: boolean; expiresAt: number }>();
+  private oauthProbeCache: CollectionOAuthProbeCache;
 
-  constructor(private oauthManager?: OAuthManager) {}
+  constructor(
+    private oauthManager?: OAuthManager,
+    db?: DatabaseManager,
+    options: CollectionWarningServiceOptions = {},
+  ) {
+    if (!db) {
+      throw new Error('CollectionWarningService requires a DatabaseManager');
+    }
+    this.oauthProbeCache = new CollectionOAuthProbeCache(
+      db,
+      (url) => this.discoveryService.discoverService(url),
+      options,
+    );
+  }
 
   private emptyByKind(): Record<CollectionWarningKind, number> {
     return {
@@ -40,41 +58,6 @@ export class CollectionWarningService {
       credential_missing_secret: 0,
       playbook_missing_deps: 0,
     };
-  }
-
-  private async probeOAuthRequired(service: Service): Promise<boolean> {
-    if (service.type !== 'mcp') {
-      return false;
-    }
-
-    if (
-      service.oauthClientId ||
-      service.oauthAuthorizationUrl ||
-      service.oauthTokenUrl
-    ) {
-      return true;
-    }
-
-    const cached = this.oauthRequiredCache.get(service.id);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.required;
-    }
-
-    try {
-      const discovery = await this.discoveryService.discoverService(service.url);
-      const required = discovery.oauth.required;
-      this.oauthRequiredCache.set(service.id, {
-        required,
-        expiresAt: Date.now() + OAUTH_PROBE_TTL_MS,
-      });
-      return required;
-    } catch {
-      this.oauthRequiredCache.set(service.id, {
-        required: false,
-        expiresAt: Date.now() + OAUTH_PROBE_TTL_MS,
-      });
-      return false;
-    }
   }
 
   private shouldProbeOAuth(service: Service): boolean {
@@ -110,8 +93,9 @@ export class CollectionWarningService {
         if (!this.shouldProbeOAuth(service)) {
           return;
         }
-        const oauthRequired = await this.probeOAuthRequired(service);
-        if (oauthRequired) {
+        await this.oauthProbeCache.maybeScheduleProbe(service);
+        const oauthRequired = this.oauthProbeCache.readOAuthRequired(service);
+        if (oauthRequired === true) {
           serviceWarningContext[service.id] = { oauthRequired: true };
         }
       }),
@@ -218,11 +202,17 @@ export class CollectionWarningService {
     };
   }
 
-  clearCache(serviceId?: string): void {
-    if (serviceId) {
-      this.oauthRequiredCache.delete(serviceId);
-      return;
-    }
-    this.oauthRequiredCache.clear();
+  /** Clears all persisted OAuth discovery probes (tests / admin). OAuth connect does not call this. */
+  clearCache(): void {
+    this.oauthProbeCache.invalidate();
+  }
+
+  /** Test and diagnostics hook for background probes (NOT-763). */
+  waitForPendingOAuthProbes(): Promise<void> {
+    return this.oauthProbeCache.waitForIdle();
+  }
+
+  get pendingOAuthProbeCount(): number {
+    return this.oauthProbeCache.inFlightCount;
   }
 }

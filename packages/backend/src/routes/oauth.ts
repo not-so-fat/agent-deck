@@ -227,13 +227,11 @@ export async function registerOAuthRoutes(fastify: FastifyInstance) {
         return reply.status(400).send(response);
       }
 
-      const token = await fastify.oauthManager.handleOAuthCallback({
+      await fastify.oauthManager.handleOAuthCallback({
         serviceId,
         code,
         state,
       });
-
-      fastify.collectionWarningService.clearCache(serviceId);
 
       try {
         await fastify.serviceManager.discoverServiceTools(serviceId);

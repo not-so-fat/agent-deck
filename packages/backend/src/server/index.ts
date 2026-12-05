@@ -132,7 +132,7 @@ export async function createServer() {
   }
   const playbookManager = new PlaybookManager(db, storeWriter);
   const patchManager = new PatchManager(db, playbookManager);
-  const collectionWarningService = new CollectionWarningService(oauthManager);
+  const collectionWarningService = new CollectionWarningService(oauthManager, db);
   const liveDisplayRegistry = new LiveDisplayRegistry();
 
   fastify.decorate('db', db);
