@@ -1,9 +1,8 @@
 import Fastify from 'fastify';
 import websocket from '@fastify/websocket';
 import { registerCors } from './cors-origins';
-import fastifyStatic from '@fastify/static';
+import { registerDashboardStatic } from './dashboard-static';
 import fs from 'node:fs';
-import path from 'node:path';
 import { DatabaseManager } from '../models/database';
 import { ServiceManager } from '../services/service-manager';
 import { MCPClientManager } from '../services/mcp-client-manager';
@@ -212,17 +211,7 @@ export async function createServer() {
 
   const uiDist = process.env.AGENT_DECK_UI_DIST?.trim();
   if (uiDist && fs.existsSync(uiDist)) {
-    await fastify.register(fastifyStatic, {
-      root: path.resolve(uiDist),
-      prefix: '/',
-    });
-
-    fastify.setNotFoundHandler(async (request, reply) => {
-      if (request.url.startsWith('/api/')) {
-        return reply.status(404).send({ success: false, error: 'Not found' });
-      }
-      return reply.sendFile('index.html', path.resolve(uiDist));
-    });
+    await registerDashboardStatic(fastify, uiDist);
   } else if (!uiDist) {
     // Root endpoint when UI is not bundled (API-only mode)
     fastify.get('/', async () => ({
