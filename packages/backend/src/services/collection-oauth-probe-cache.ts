@@ -21,17 +21,6 @@ function computeRetryDelayMs(failureCount: number): number {
   return Math.min(BASE_RETRY_MS * 2 ** (failureCount - 1), MAX_RETRY_MS);
 }
 
-/** Definitive when required is true, or false with no discovery error. */
-function isTransientOAuthDiscovery(oauth: {
-  required: boolean;
-  error?: string;
-}): boolean {
-  if (oauth.required) {
-    return false;
-  }
-  return Boolean(oauth.error);
-}
-
 function recordWithRetryBackoff(
   identity: string,
   previous: CollectionOAuthProbeRecord,
@@ -68,7 +57,7 @@ function recordColdTransientFailure(
 
 export type CollectionOAuthProbeDiscovery = (
   url: string,
-) => Promise<{ oauth: { required: boolean; error?: string } }>;
+) => Promise<{ error?: string | null; oauth: { required: boolean; error?: string } }>;
 
 export type CollectionOAuthProbeCacheOptions = {
   blockingProbes?: boolean;
@@ -215,7 +204,7 @@ export class CollectionOAuthProbeCache {
       const discovery = await this.discover(service.url);
       const oauth = discovery.oauth ?? { required: false };
 
-      if (isTransientOAuthDiscovery(oauth)) {
+      if (!oauth.required && (oauth.error || discovery.error)) {
         if (previousValid !== null && previousValid.oauthRequired !== null) {
           this.persist(recordWithRetryBackoff(identity, previousValid));
           return;

@@ -99,6 +99,7 @@ describe('GET /api/collection/warnings (NOT-763)', () => {
 
     expect(response.statusCode).toBe(200);
     expect(elapsedMs).toBeLessThan(1_000);
+    console.info('Cold warnings GET ms:', elapsedMs, 'probes:', discoverCalls.value);
     expect(discoverCalls.value).toBe(1);
   });
 
@@ -144,7 +145,9 @@ describe('GET /api/collection/warnings (NOT-763)', () => {
       };
 
       expect(response.statusCode).toBe(200);
-      expect(performance.now() - started).toBeLessThan(1_000);
+      const elapsedMs = performance.now() - started;
+      expect(elapsedMs).toBeLessThan(1_000);
+      console.info('Restart warnings GET ms:', elapsedMs, 'probes:', restartDiscover.value);
       expect(body.data.services[service.id]?.map((w) => w.kind)).toEqual([
         'oauth_required',
       ]);
@@ -157,7 +160,15 @@ describe('GET /api/collection/warnings (NOT-763)', () => {
 
   it('returns one in-flight probe for concurrent warning GETs', async () => {
     await seedHangingGithub();
-    const [a, b, c] = await Promise.all([getWarnings(), getWarnings(), getWarnings()]);
+    const timings = await Promise.all(Array.from({ length: 3 }, async () => {
+      const started = performance.now();
+      const response = await getWarnings();
+      return { response, elapsedMs: performance.now() - started };
+    }));
+    const [a, b, c] = timings.map(({ response }) => response);
+    const elapsed = timings.map(({ elapsedMs }) => elapsedMs);
+    expect(Math.max(...elapsed)).toBeLessThan(1_000);
+    console.info('Concurrent warnings GET ms:', elapsed, 'probes:', discoverCalls.value);
 
     expect(a.statusCode).toBe(200);
     expect(b.statusCode).toBe(200);
@@ -194,7 +205,9 @@ describe('GET /api/collection/warnings (NOT-763)', () => {
     };
 
     expect(response.statusCode).toBe(200);
-    expect(performance.now() - started).toBeLessThan(1_000);
+    const elapsedMs = performance.now() - started;
+    expect(elapsedMs).toBeLessThan(1_000);
+    console.info('Stale warnings GET ms:', elapsedMs, 'probes:', discoverCalls.value);
     expect(body.data.services[service.id]?.map((w) => w.kind)).toEqual([
       'oauth_required',
     ]);

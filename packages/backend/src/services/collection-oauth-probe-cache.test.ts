@@ -239,7 +239,8 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
 
     const cache = makeCache(
       async () => ({
-        oauth: { required: false, error: 'Connection failed' },
+        error: 'Connection failed',
+        oauth: { required: false },
       }),
       { blockingProbes: true },
     );
@@ -254,7 +255,8 @@ describe('CollectionOAuthProbeCache (NOT-763)', () => {
     const service = await createBareGithub();
     const cache = makeCache(
       async () => ({
-        oauth: { required: false, error: 'ECONNREFUSED' },
+        error: 'ECONNREFUSED',
+        oauth: { required: false },
       }),
       { blockingProbes: true },
     );
