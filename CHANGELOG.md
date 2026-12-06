@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.10.0 — 2026-12-05
+
+Add worker model selection, wake-claim cleanup, and faster dashboard and MCP discovery
+
+- NOT-773: Use the resolved Deck request principal and return 401 or 403 for auth failures (#302)
+- NOT-761: Serve the services list without waiting for icons (#296)
+- NOT-763: Serve collection OAuth warnings from a persistent background cache (#300)
+- NOT-766: Default backend request logging to warn (#301)
+- NOT-767: Let start_run select a worker model and report it in get_run (#298)
+- NOT-768: Expose a safe wake-claim cleanup check for agent-box (#299)
+- NOT-765: Compress dashboard assets and cache fingerprinted files for one year (#297)
+- NOT-762: Bound MCP discovery and OAuth fetches to one three-second deadline (#295)
+- NOT-764: Render decks while collection requests load and coalesce refreshes (#294)
+- Document deploy-time tags and batched releases (#293)
+
 ## 2.9.0 — 2026-12-03
 
 Deliver durable leader wakes, preserve Claude Bash access, and sync Codex marketplaces
