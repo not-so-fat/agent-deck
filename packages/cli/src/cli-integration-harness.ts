@@ -387,16 +387,17 @@ const CHILD_PORT_ENV_VARS = [
 
 const CHILD_HOST_ENV_VARS = ['AGENT_DECK_HOST', 'AGENT_DECK_MCP_HOST'] as const;
 
+/**
+ * Loopback or wildcard bind hosts only. An IPv4 literal must be a real
+ * dotted-quad in 127.0.0.0/8 (or 0.0.0.0): a prefix check would let a DNS
+ * name such as `127.attacker.example` through to a non-loopback address.
+ */
 function isLoopbackOrWildcardHost(value: string): boolean {
   const host = value.trim().toLowerCase();
-  return (
-    host.startsWith('127.') ||
-    host === 'localhost' ||
-    host === '::1' ||
-    host === '[::1]' ||
-    host === '0.0.0.0' ||
-    host === '::'
-  );
+  if (net.isIPv4(host)) {
+    return host.split('.')[0] === '127' || host === '0.0.0.0';
+  }
+  return host === 'localhost' || host === '::1' || host === '[::1]' || host === '::';
 }
 
 /**

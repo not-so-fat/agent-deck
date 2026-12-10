@@ -138,6 +138,26 @@ describe('D4 child env validation', () => {
     expect(buildCliChildEnv(deck, { AGENT_DECK_HOST: '127.0.0.1' }).AGENT_DECK_HOST).toBe(
       '127.0.0.1',
     );
+    // Deceptive names that only look like 127/8 are DNS hostnames, not loopback.
+    for (const host of [
+      '127.attacker.example',
+      '127.0.0.1.attacker.example',
+      '127.0.0.1.nip.io',
+      '127.',
+      '127.0.0',
+      '127.0.0.256',
+      '0127.0.0.1',
+    ]) {
+      expect(() => buildCliChildEnv(deck, { AGENT_DECK_HOST: host })).toThrow(
+        /not a loopback host/,
+      );
+      expect(() => buildCliChildEnv(deck, { AGENT_DECK_MCP_HOST: host })).toThrow(
+        /not a loopback host/,
+      );
+    }
+    for (const host of ['127.0.0.2', '127.255.255.254', 'localhost', '::1']) {
+      expect(buildCliChildEnv(deck, { AGENT_DECK_MCP_HOST: host }).AGENT_DECK_MCP_HOST).toBe(host);
+    }
     for (const extra of [
       { TMUX: '/tmp/tmux-1001/default,1234,0' },
       { TMUX_PANE: '%0' },
