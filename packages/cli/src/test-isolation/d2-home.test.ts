@@ -22,6 +22,8 @@ import path from 'node:path';
 
 import { resolveAgentDeckHome } from '@agent-deck/shared';
 import { createRunScratchDir } from '@agent-deck/backend/agent-run';
+
+import { sanitizeSpawnEnv } from '../cli-integration-harness';
 import {
   expectCanaryIntact,
   makeCanaryRoot,
@@ -232,7 +234,8 @@ function cliChildEnv(outer: OuterFixture, deckHome: string): NodeJS.ProcessEnv {
   if (process.env.TMPDIR) {
     env.TMPDIR = process.env.TMPDIR;
   }
-  return env;
+  // NOT-801 D4: even this minimal env goes through the fence.
+  return sanitizeSpawnEnv(env);
 }
 
 describe('D2 private HOME and config roots', () => {

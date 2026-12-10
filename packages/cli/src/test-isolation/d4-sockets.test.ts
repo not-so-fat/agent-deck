@@ -1,0 +1,400 @@
+/**
+ * NOT-801 D4 acceptance: test sockets, daemon access and process signals
+ * are contained.
+ *
+ * - Built-CLI children spawn only through validated env and args: operator
+ *   ports (1110/1111, including cross-port swaps), loopback and
+ *   alternate-host operator URLs, non-loopback hosts, inherited tmux state
+ *   and git discovery overrides are rejected before the spawn.
+ * - Deck ports are derived per run, never probed: no release/rebind window
+ *   for concurrent suites to collide in.
+ * - Signaling is scoped to owned fixture processes: a poisoned run.json
+ *   cannot aim `killLeftovers` at a synthetic operator process.
+ * - A future tmux user must pass an explicit suite-owned socket.
+ *
+ * The live operator-listener leg (synthetic 1110/1111 + tmux socket under
+ * concurrent successful/failed/interrupted runs) needs `listen()` and
+ * skips where the sandbox forbids it; every other leg runs everywhere.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  assertSafeCliChildArgs,
+  assertSuiteTmuxPath,
+  buildCliChildEnv,
+  createIsolatedDeck,
+  deriveDeckPorts,
+  isAlive,
+  killLeftovers,
+  pidBelongsToDeck,
+  removeIsolatedDeck,
+  reserveFreePort,
+  runCli,
+  spawnCli,
+  suiteTmuxSocketPath,
+  validateCliChildEnv,
+  type IsolatedDeck,
+} from '../cli-integration-harness';
+import { CLI_DEFAULT_BACKEND_PORT, CLI_DEFAULT_MCP_PORT } from '../defaults';
+
+const tmpRoots: string[] = [];
+const decks: (IsolatedDeck | undefined)[] = [];
+const savedEnv = new Map<string, string | undefined>();
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const [name, value] of savedEnv) {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  }
+  savedEnv.clear();
+  for (const deck of decks.splice(0)) {
+    try {
+      killLeftovers(deck);
+    } catch {
+      // Best effort cleanup.
+    }
+    removeIsolatedDeck(deck);
+  }
+  for (const root of tmpRoots.splice(0)) {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function saveEnv(name: string): void {
+  if (!savedEnv.has(name)) {
+    savedEnv.set(name, process.env[name]);
+  }
+}
+
+async function makeDeck(): Promise<IsolatedDeck> {
+  const deck = await createIsolatedDeck('agent-deck-d4-');
+  decks.push(deck);
+  return deck;
+}
+
+describe('D4 child env validation', () => {
+  it('rejects operator ports, including cross-port swaps', async () => {
+    const deck = await makeDeck();
+    for (const extra of [
+      { AGENT_DECK_BACKEND_PORT: '1111' },
+      { AGENT_DECK_MCP_PORT: '1110' },
+      // Swapped: each names the operator's *other* daemon.
+      { AGENT_DECK_BACKEND_PORT: String(CLI_DEFAULT_MCP_PORT) },
+      { AGENT_DECK_MCP_PORT: String(CLI_DEFAULT_BACKEND_PORT) },
+      { AGENT_DECK_PORT: '1111' },
+    ]) {
+      expect(() => buildCliChildEnv(deck, extra)).toThrow(/operator's own deck/);
+    }
+  });
+
+  it('rejects loopback and alternate-host operator URLs', async () => {
+    const deck = await makeDeck();
+    for (const extra of [
+      { AGENT_DECK_BACKEND_URL: 'http://127.0.0.1:1111/probe' },
+      { AGENT_DECK_BACKEND_URL: 'http://localhost:1110/mcp' },
+      { AGENT_DECK_PUBLIC_URL: 'http://operator.test:1110/x' },
+      { AGENT_DECK_DASHBOARD_URL: 'http://[::1]:1111/' },
+      { AGENT_DECK_OAUTH_REDIRECT_URI: 'http://127.0.0.1:1110/callback' },
+      { AGENT_DECK_DASHBOARD_ORIGIN: 'http://127.0.0.1:1111,http://127.0.0.1:9999' },
+    ]) {
+      expect(() => buildCliChildEnv(deck, extra)).toThrow(/operator's deck ports/);
+    }
+    // Non-operator endpoints stay usable.
+    const env = buildCliChildEnv(deck, { AGENT_DECK_BACKEND_URL: 'http://127.0.0.1:9999/x' });
+    expect(env.AGENT_DECK_BACKEND_URL).toBe('http://127.0.0.1:9999/x');
+  });
+
+  it('rejects non-loopback hosts and inherited tmux state', async () => {
+    const deck = await makeDeck();
+    expect(() => buildCliChildEnv(deck, { AGENT_DECK_HOST: 'operator.test' })).toThrow(
+      /not a loopback host/,
+    );
+    expect(() => buildCliChildEnv(deck, { AGENT_DECK_MCP_HOST: '192.0.2.1' })).toThrow(
+      /not a loopback host/,
+    );
+    expect(buildCliChildEnv(deck, { AGENT_DECK_HOST: '127.0.0.1' }).AGENT_DECK_HOST).toBe(
+      '127.0.0.1',
+    );
+    for (const extra of [
+      { TMUX: '/tmp/tmux-1001/default,1234,0' },
+      { TMUX_PANE: '%0' },
+      { TMUX_TMPDIR: '/tmp/tmux-1001' },
+    ]) {
+      expect(() => buildCliChildEnv(deck, extra)).toThrow(/TMUX|tmux/);
+    }
+  });
+
+  it('rejects git discovery overrides but passes an explicit ceiling through', async () => {
+    const deck = await makeDeck();
+    for (const extra of [
+      { GIT_DIR: '/repo/.git' },
+      { GIT_WORK_TREE: '/repo' },
+      { GIT_INDEX_FILE: '/repo/.git/index' },
+    ]) {
+      expect(() => buildCliChildEnv(deck, extra)).toThrow(/git lookup/);
+    }
+    const env = buildCliChildEnv(deck, { GIT_CEILING_DIRECTORIES: '/tmp/bound' });
+    expect(env.GIT_CEILING_DIRECTORIES).toBe('/tmp/bound');
+  });
+
+  it('requires test-owned homes and fences path overrides', async () => {
+    const deck = await makeDeck();
+    const outer = process.env.AGENT_DECK_TEST_OUTER_HOME as string;
+    expect(() => buildCliChildEnv(deck, { HOME: outer })).toThrow(/Refusing to use HOME/);
+    expect(() => buildCliChildEnv(deck, { HOME: undefined as never })).toThrow(/without HOME/);
+    expect(() =>
+      buildCliChildEnv(deck, { AGENT_DECK_HOME: path.join(outer, '.agent-deck') }),
+    ).toThrow(/outer operator/);
+    expect(() =>
+      buildCliChildEnv(deck, { AGENT_DECK_DB_PATH: path.join(outer, 'x.db') }),
+    ).toThrow(/outer operator HOME/);
+  });
+
+  it('scrubs worker pollution, pins the deck, and honors intentional overrides', async () => {
+    const deck = await makeDeck();
+    for (const name of ['AGENT_DECK_BACKEND_URL', 'AGENT_DECK_PUBLIC_URL', 'AGENT_DECK_HOST']) {
+      saveEnv(name);
+      process.env[name] = 'http://operator.test:1110/stale-worker-value';
+    }
+    saveEnv('AGENT_DECK_TEST_OUTER_HOME');
+    const env = buildCliChildEnv(deck, {
+      NODE_ENV: 'production',
+      AGENT_DECK_TEST_OUTER_HOME: '/rewritten-by-override',
+    });
+    // Stale worker values never reach the child; pins do.
+    expect(env.AGENT_DECK_BACKEND_URL).toBeUndefined();
+    expect(env.AGENT_DECK_PUBLIC_URL).toBeUndefined();
+    expect(env.AGENT_DECK_HOME).toBe(deck.home);
+    expect(env.AGENT_DECK_BACKEND_PORT).toBe(String(deck.backendPort));
+    expect(env.AGENT_DECK_MCP_PORT).toBe(String(deck.mcpPort));
+    // The intentional daemon-mode override survives …
+    expect(env.NODE_ENV).toBe('production');
+    // … while harness-owned recordings are not overridable.
+    expect(env.AGENT_DECK_TEST_OUTER_HOME).toBe(process.env.AGENT_DECK_TEST_OUTER_HOME);
+  });
+
+  it('validates inline-built spawn env the same way', () => {
+    const env = validateCliChildEnv({
+      ...process.env,
+      AGENT_DECK_HOME: process.env.AGENT_DECK_HOME,
+      HOME: process.env.HOME,
+    });
+    expect(env.HOME).toBe(process.env.HOME);
+    expect(() =>
+      validateCliChildEnv({ ...process.env, AGENT_DECK_BACKEND_PORT: '1111' }),
+    ).toThrow(/operator's own deck/);
+  });
+});
+
+describe('D4 child args validation', () => {
+  it('rejects operator ports and URLs in args', () => {
+    for (const args of [
+      ['start', '--port', '1111'],
+      ['start', '--mcp-port', '1110'],
+      ['start', '--port=1110'],
+      ['status', 'http://127.0.0.1:1110/mcp'],
+    ]) {
+      expect(() => assertSafeCliChildArgs(args)).toThrow(/operator/);
+    }
+    expect(() => assertSafeCliChildArgs(['start', '--port', '0', '--mcp-port', '24001'])).not.toThrow();
+    expect(() => assertSafeCliChildArgs(['status'])).not.toThrow();
+  });
+
+  it('requires an explicit suite-owned tmux socket', () => {
+    const suiteSock = suiteTmuxSocketPath();
+    expect(() => assertSafeCliChildArgs(['run', '-S', suiteSock])).not.toThrow();
+    expect(() => assertSafeCliChildArgs(['run', '-S', '/tmp/tmux-1001/default'])).toThrow(
+      /tmux/,
+    );
+    expect(() => assertSafeCliChildArgs(['run', '-S'])).toThrow(/bare tmux -S/);
+    expect(assertSuiteTmuxPath('TMUX_SOCKET', suiteSock)).toBe(suiteSock);
+  });
+});
+
+describe('D4 derived per-run ports', () => {
+  it('hands out distinct non-operator ports with no probing', async () => {
+    const first = deriveDeckPorts();
+    const second = deriveDeckPorts();
+    for (const ports of [first, second]) {
+      expect(ports.backendPort).not.toBe(CLI_DEFAULT_BACKEND_PORT);
+      expect(ports.backendPort).not.toBe(CLI_DEFAULT_MCP_PORT);
+      expect(ports.mcpPort).not.toBe(CLI_DEFAULT_BACKEND_PORT);
+      expect(ports.mcpPort).not.toBe(CLI_DEFAULT_MCP_PORT);
+      expect(ports.backendPort).toBeGreaterThanOrEqual(12000);
+      expect(ports.backendPort).toBeLessThan(24000);
+      expect(ports.mcpPort).toBeGreaterThanOrEqual(24000);
+      expect(ports.mcpPort).toBeLessThan(28000);
+    }
+    expect([first.backendPort, first.mcpPort, second.backendPort, second.mcpPort]).toHaveLength(
+      new Set([first.backendPort, first.mcpPort, second.backendPort, second.mcpPort]).size,
+    );
+    const deckA = await makeDeck();
+    const deckB = await makeDeck();
+    expect(new Set([deckA.backendPort, deckA.mcpPort, deckB.backendPort, deckB.mcpPort]).size).toBe(4);
+    const lone = await reserveFreePort();
+    expect(lone).not.toBe(CLI_DEFAULT_BACKEND_PORT);
+    expect(lone).not.toBe(CLI_DEFAULT_MCP_PORT);
+  });
+});
+
+describe('D4 spawned children observe no operator values', () => {
+  it('through successful and failed runs', async () => {
+    const deck = await makeDeck();
+    const ok = runCli(deck, ['status']);
+    expect(ok.status).not.toBeNull();
+    // The child probed the fixture's own derived ports …
+    expect(ok.stdout).toContain(`API :${deck.backendPort}`);
+    expect(ok.stdout).toContain(`MCP :${deck.mcpPort}`);
+    // … and never the operator's.
+    for (const output of [`${ok.stdout}\n${ok.stderr}`]) {
+      expect(output).not.toContain(':1110');
+      expect(output).not.toContain(':1111');
+    }
+    const failed = runCli(deck, ['--bad-flag-xyz']);
+    expect(failed.status).not.toBe(0);
+    expect(`${failed.stdout}\n${failed.stderr}`).not.toContain(':1110');
+    expect(`${failed.stdout}\n${failed.stderr}`).not.toContain(':1111');
+  });
+
+  it('through an interrupted run plus ownership-checked cleanup', async () => {
+    const deck = await makeDeck();
+    const child = spawnCli(deck, ['status']);
+    child.stdout?.resume();
+    child.stderr?.resume();
+    child.kill('SIGKILL');
+    await vi.waitFor(() => expect(child.signalCode ?? child.exitCode).not.toBeNull(), {
+      timeout: 15_000,
+    });
+    const result = killLeftovers(deck, [child]);
+    expect(result.skipped).toEqual([]);
+  });
+});
+
+describe('D4 signaling stays inside owned fixture processes', () => {
+  it('spares a synthetic operator process while reaping owned pids', async () => {
+    const deck = await makeDeck();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // Synthetic operator: no Deck env at all — unprovable, must be spared.
+    const operator = spawn('sleep', ['30'], {
+      stdio: 'ignore',
+      env: { PATH: process.env.PATH },
+    });
+    // Owned fixture child: pins this deck's home — provably ours.
+    const owned = spawn('sleep', ['30'], {
+      stdio: 'ignore',
+      env: { PATH: process.env.PATH, AGENT_DECK_HOME: deck.home },
+    });
+    try {
+      expect(operator.pid).toBeDefined();
+      expect(owned.pid).toBeDefined();
+      expect(pidBelongsToDeck(deck, operator.pid as number)).toBe(false);
+      expect(pidBelongsToDeck(deck, owned.pid as number)).toBe(true);
+      expect(pidBelongsToDeck(deck, process.pid)).toBe(false);
+      expect(pidBelongsToDeck(deck, 1)).toBe(false);
+
+      // A poisoned run.json aiming cleanup at the operator pid.
+      fs.writeFileSync(
+        path.join(deck.home, 'run.json'),
+        JSON.stringify({ backendPid: owned.pid, mcpPid: operator.pid, cliPid: 0 }),
+        'utf8',
+      );
+      const result = killLeftovers(deck);
+      expect(result.killed).toEqual([owned.pid]);
+      expect(result.skipped).toEqual([operator.pid]);
+      expect(warn.mock.calls.flat().join('\n')).toContain('skipped unowned pid');
+      await vi.waitFor(() => expect(isAlive(owned.pid as number)).toBe(false), { timeout: 15_000 });
+      expect(isAlive(operator.pid as number)).toBe(true);
+    } finally {
+      operator.kill('SIGKILL');
+      try {
+        owned.kill('SIGKILL');
+      } catch {
+        // Reaped above.
+      }
+    }
+  });
+});
+
+describe('D4 concurrent suites against synthetic operator listeners', () => {
+  it('sends zero operator traffic or signals', async () => {
+    const hits: string[] = [];
+    const servers: net.Server[] = [];
+    async function listen(
+      server: net.Server,
+      port: number,
+      host: string,
+    ): Promise<boolean> {
+      return new Promise((resolve) => {
+        server.once('error', () => resolve(false));
+        server.listen(port, host, () => resolve(true));
+      });
+    }
+    try {
+      const backend = net.createServer((socket) => {
+        hits.push('backend');
+        socket.destroy();
+      });
+      const mcp = net.createServer((socket) => {
+        hits.push('mcp');
+        socket.destroy();
+      });
+      const backendUp = await listen(backend, CLI_DEFAULT_BACKEND_PORT, '127.0.0.1');
+      const mcpUp = await listen(mcp, CLI_DEFAULT_MCP_PORT, '127.0.0.1');
+      if (!backendUp || !mcpUp) {
+        // No listen() here (sandbox EPERM) or something already holds the
+        // operator ports (never fight it): the fenced legs above still ran.
+        console.log(
+          '[d4] synthetic operator listeners unavailable — concurrency leg skipped; validation legs still apply.',
+        );
+        return;
+      }
+      servers.push(backend, mcp);
+
+      // Concurrent validated runs: three successful, one interrupted, plus
+      // hostile build attempts that must never reach a spawn.
+      const runs = await Promise.all(
+        [0, 1, 2].map(async () => {
+          const deck = await makeDeck();
+          return runCli(deck, ['status']);
+        }),
+      );
+      for (const run of runs) {
+        expect(run.status).not.toBeNull();
+      }
+      const victim = await makeDeck();
+      const child = spawnCli(victim, ['status']);
+      child.stdout?.resume();
+      child.stderr?.resume();
+      child.kill('SIGKILL');
+      killLeftovers(victim, [child]);
+      for (const extra of [
+        { AGENT_DECK_BACKEND_PORT: '1111' },
+        { AGENT_DECK_BACKEND_URL: 'http://127.0.0.1:1111/x' },
+        { TMUX: '/tmp/tmux-1001/default,1,0' },
+      ]) {
+        expect(() => buildCliChildEnv(victim, extra)).toThrow(/Refusing to spawn/);
+      }
+      // Let any stray connection land, then assert silence.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(hits).toEqual([]);
+    } finally {
+      await Promise.all(
+        servers.map(
+          (server) =>
+            new Promise<void>((resolve) => {
+              server.close(() => resolve());
+            }),
+        ),
+      );
+    }
+  });
+});

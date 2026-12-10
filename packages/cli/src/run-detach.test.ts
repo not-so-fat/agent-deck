@@ -11,6 +11,7 @@ import {
   CLI_PACKAGE,
   assertFreshBuild,
   isAlive,
+  sanitizeSpawnEnv,
   waitUntil,
 } from './cli-integration-harness';
 import { claudeAllowedToolsForProfile } from '@agent-deck/backend/agent-run';
@@ -468,13 +469,14 @@ describe('run --detach against the built CLI (NOT-401)', () => {
     return {
       home,
       cwd,
-      env: {
+      // NOT-801 D4: even inline-built spawn env goes through the fence.
+      env: sanitizeSpawnEnv({
         ...process.env,
         AGENT_DECK_HOME: home,
         AGENT_DECK_RUN_FAKE: behaviorPath,
         AGENT_DECK_SECRET_STORE: 'memory',
         AGENT_DECK_NO_UPDATE_CHECK: '1',
-      },
+      }),
       recordPath,
       behaviorPath,
     };
