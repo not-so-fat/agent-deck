@@ -2,7 +2,33 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isUnderStoreRoot, realAgentDeckHome, resolveAgentDeckHome } from './agent-deck-home';
+import {
+  assertTestOwnedPath,
+  isOuterHomeEscape,
+  isUnderStoreRoot,
+  realAgentDeckHome,
+  resolveAgentDeckHome,
+} from './agent-deck-home';
+
+/**
+ * Restore `saved` key-wise. Never reassign `process.env` wholesale: the
+ * replacement is a plain object, so later assignments (notably `TMPDIR`)
+ * no longer reach the real environ that `os.tmpdir()` reads.
+ */
+function restoreEnv(saved: Record<string, string | undefined>): void {
+  for (const name of Object.keys(process.env)) {
+    if (!(name in saved)) {
+      delete process.env[name];
+    }
+  }
+  for (const [name, value] of Object.entries(saved)) {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
+  }
+}
 
 describe('resolveAgentDeckHome under a test runner', () => {
   const originalEnv = { ...process.env };
@@ -14,7 +40,7 @@ describe('resolveAgentDeckHome under a test runner', () => {
   });
 
   afterEach(() => {
-    process.env = { ...originalEnv };
+    restoreEnv(originalEnv);
   });
 
   it('refuses to fall back to the real store', () => {
@@ -85,5 +111,117 @@ describe('isUnderStoreRoot', () => {
     const missing = path.join(dir, 'not-created');
     expect(isUnderStoreRoot(path.join(missing, 'decks'), missing)).toBe(true);
     expect(isUnderStoreRoot(path.join(dir, 'other'), missing)).toBe(false);
+  });
+
+  it('matches a missing leaf beneath a symlinked directory (NOT-801 repair round 3)', () => {
+    const missing = path.join(link, 'missing.db');
+    expect(fs.existsSync(missing)).toBe(false);
+    expect(isUnderStoreRoot(missing, root)).toBe(true);
+    expect(isUnderStoreRoot(missing, path.join(dir, 'elsewhere'))).toBe(false);
+  });
+});
+
+describe('outer operator HOME escapes (NOT-801 D1/D2)', () => {
+  const originalEnv = { ...process.env };
+  const tmpRoots: string[] = [];
+
+  afterEach(() => {
+    restoreEnv(originalEnv);
+    for (const root of tmpRoots.splice(0)) {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  function makeOuterHome(): string {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-outer-'));
+    tmpRoots.push(root);
+    process.env.AGENT_DECK_TEST_OUTER_HOME = root;
+    return root;
+  }
+
+  it('flags paths under a fake outer HOME, but not suite siblings', () => {
+    const outer = makeOuterHome();
+    const sibling = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-suite-'));
+    tmpRoots.push(sibling);
+    expect(isOuterHomeEscape(path.join(outer, '.agent-deck', 'run.json'))).toBe(true);
+    expect(isOuterHomeEscape(outer)).toBe(true);
+    expect(isOuterHomeEscape(sibling)).toBe(false);
+    expect(isOuterHomeEscape(path.join(sibling, 'agent_deck.db'))).toBe(false);
+  });
+
+  it('flags a symlink that resolves into the outer HOME', () => {
+    const outer = makeOuterHome();
+    const canary = path.join(outer, 'canary.db');
+    fs.writeFileSync(canary, 'canary\n', 'utf8');
+    const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-link-'));
+    tmpRoots.push(linkDir);
+    const link = path.join(linkDir, 'agent_deck.db');
+    fs.symlinkSync(canary, link);
+    expect(isOuterHomeEscape(link)).toBe(true);
+    expect(fs.readFileSync(canary, 'utf8')).toBe('canary\n');
+  });
+
+  it('flags a missing leaf beneath a directory symlink into the outer HOME', () => {
+    const outer = makeOuterHome();
+    const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-linkdir-'));
+    tmpRoots.push(linkDir);
+    const link = path.join(linkDir, 'store-link');
+    fs.symlinkSync(outer, link);
+    // Lexically a tmpdir path — but the parent resolves into the operator
+    // HOME, where a later writer would create the leaf.
+    const missing = path.join(link, 'missing.db');
+    expect(fs.existsSync(missing)).toBe(false);
+    expect(isOuterHomeEscape(missing)).toBe(true);
+    delete process.env.AGENT_DECK_ALLOW_REAL_HOME_IN_TESTS;
+    expect(() => assertTestOwnedPath('AGENT_DECK_DB_PATH', missing)).toThrow(/outer operator HOME/);
+    expect(fs.existsSync(missing)).toBe(false);
+  });
+
+  it('is inert without a recorded outer HOME', () => {
+    delete process.env.AGENT_DECK_TEST_OUTER_HOME;
+    expect(isOuterHomeEscape(path.join(os.tmpdir(), 'whatever'))).toBe(false);
+  });
+
+  it('carves tmpdir storage out when TMPDIR nests under a real HOME', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-realhome-'));
+    tmpRoots.push(home);
+    const tmp = path.join(home, 'tmp');
+    fs.mkdirSync(tmp, { recursive: true });
+    process.env.AGENT_DECK_TEST_OUTER_HOME = home;
+    const savedTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = tmp;
+    try {
+      // Suite storage under the nested tmpdir is test-owned …
+      expect(isOuterHomeEscape(path.join(tmp, 'agent-deck-test-x'))).toBe(false);
+      // … while the operator store next to it is not.
+      expect(isOuterHomeEscape(path.join(home, '.agent-deck'))).toBe(true);
+    } finally {
+      if (savedTmpdir === undefined) {
+        delete process.env.TMPDIR;
+      } else {
+        process.env.TMPDIR = savedTmpdir;
+      }
+    }
+  });
+
+  it('resolveAgentDeckHome rejects a store override under the outer HOME', () => {
+    const outer = makeOuterHome();
+    delete process.env.AGENT_DECK_ALLOW_REAL_HOME_IN_TESTS;
+    process.env.AGENT_DECK_HOME = path.join(outer, '.agent-deck');
+    expect(() => resolveAgentDeckHome()).toThrow(/outer operator/);
+  });
+
+  it('assertTestOwnedPath rejects outside-tmpdir paths and honors the bypass', () => {
+    makeOuterHome();
+    delete process.env.AGENT_DECK_ALLOW_REAL_HOME_IN_TESTS;
+    const outside = path.join(path.sep, 'agent-deck-canary-outside-tmpdir');
+    expect(() => assertTestOwnedPath('AGENT_DECK_DB_PATH', outside)).toThrow(
+      /outside test-owned storage/,
+    );
+    expect(fs.existsSync(outside)).toBe(false);
+    const owned = path.join(os.tmpdir(), 'agent-deck-owned.db');
+    expect(assertTestOwnedPath('AGENT_DECK_DB_PATH', owned)).toBe(owned);
+    process.env.AGENT_DECK_ALLOW_REAL_HOME_IN_TESTS = '1';
+    expect(assertTestOwnedPath('AGENT_DECK_DB_PATH', outside)).toBe(outside);
   });
 });

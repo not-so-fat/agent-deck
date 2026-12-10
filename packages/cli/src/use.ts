@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { ensureGitExcluded } from '@agent-deck/shared';
+import { ensureGitExcluded, gitLookupHitsCeiling } from '@agent-deck/shared';
 import { createCollectionAdmin } from './backend-runtime';
 import { parseCliMcpPort } from './defaults';
 import {
@@ -191,7 +191,11 @@ function writeProjectMcpConfigs(
   );
 }
 
-/** True when `folder` sits inside a git working tree (`.git` here or above). */
+/**
+ * True when `folder` sits inside a git working tree (`.git` here or above),
+ * stopping before a `GIT_CEILING_DIRECTORIES` entry like git itself does
+ * (NOT-801 D3: no-repo fixtures bound lookup to the scratch dir).
+ */
 function isInsideGitRepository(folder: string): boolean {
   let current = path.resolve(folder);
   for (;;) {
@@ -202,11 +206,10 @@ function isInsideGitRepository(folder: string): boolean {
     } catch {
       return false;
     }
-    const parent = path.dirname(current);
-    if (parent === current) {
+    if (gitLookupHitsCeiling(current)) {
       return false;
     }
-    current = parent;
+    current = path.dirname(current);
   }
 }
 

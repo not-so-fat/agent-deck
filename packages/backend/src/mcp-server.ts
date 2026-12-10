@@ -576,7 +576,7 @@ export class AgentDeckMCPServer {
       return this.grantStoreCache;
     }
     try {
-      const dbPath = process.env.AGENT_DECK_DB_PATH?.trim() || resolveDatabasePath();
+      const dbPath = resolveDatabasePath();
       this.sharedSecurityDb ??= new Database(dbPath);
       this.grantStoreCache = new ClientGrantStore(this.sharedSecurityDb);
       return this.grantStoreCache;
@@ -589,7 +589,7 @@ export class AgentDeckMCPServer {
     if (this.auditStoreOverride !== undefined) return this.auditStoreOverride;
     if (this.auditStoreCache) return this.auditStoreCache;
     try {
-      const dbPath = process.env.AGENT_DECK_DB_PATH?.trim() || resolveDatabasePath();
+      const dbPath = resolveDatabasePath();
       this.sharedSecurityDb ??= new Database(dbPath);
       this.auditStoreCache = new AuditStore(this.sharedSecurityDb);
       return this.auditStoreCache;

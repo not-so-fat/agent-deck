@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { gitLookupHitsCeiling } from '@agent-deck/shared';
 import {
   codexTomlHasAgentDeckEntry,
   isHttpAgentDeckEntry,
@@ -369,7 +370,11 @@ export function hasMuseStaleConflict(projectEntry: unknown, globalEntry: unknown
   return (projectHttp && globalStdio) || (projectStdio && globalHttp);
 }
 
-/** True when `folder` sits inside a git working tree (`.git` here or above). */
+/**
+ * True when `folder` sits inside a git working tree (`.git` here or above),
+ * stopping before a `GIT_CEILING_DIRECTORIES` entry like git itself does
+ * (NOT-801 D3: no-repo fixtures bound lookup to the scratch dir).
+ */
 export function isInsideGitRepository(folder: string): boolean {
   for (const candidate of folderAndAncestors(path.resolve(folder))) {
     try {
@@ -377,6 +382,9 @@ export function isInsideGitRepository(folder: string): boolean {
         return true;
       }
     } catch {
+      return false;
+    }
+    if (gitLookupHitsCeiling(candidate)) {
       return false;
     }
   }

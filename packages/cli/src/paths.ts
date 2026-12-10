@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { assertTestOwnedPath } from '@agent-deck/shared';
+
 /** npm package root for @agent-deck/cli (dist/ → package root). */
 export function getCliPackageRoot(): string {
   return path.join(__dirname, '..');
@@ -25,8 +27,10 @@ export function resolveBackendEntry(name: 'index' | 'mcp-index'): string {
 }
 
 export function resolveUiDist(): string | undefined {
-  if (process.env.AGENT_DECK_UI_DIST) {
-    const custom = path.resolve(process.env.AGENT_DECK_UI_DIST);
+  if (process.env.AGENT_DECK_UI_DIST?.trim()) {
+    // Guard before the existsSync: a hostile override must be rejected before
+    // any I/O touches it (NOT-801 D1).
+    const custom = assertTestOwnedPath('AGENT_DECK_UI_DIST', process.env.AGENT_DECK_UI_DIST);
     return fs.existsSync(custom) ? custom : undefined;
   }
 

@@ -2,6 +2,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { gitChildEnv } from './git-scope';
+
 /** Default patterns that Agent Deck writes under a project folder. */
 export const AGENT_DECK_GIT_EXCLUDE_PATTERNS = [
   '/.agent-deck/',
@@ -26,6 +28,10 @@ export function ensureGitExcluded(
     excludeRel = execFileSync('git', ['-C', root, 'rev-parse', '--git-path', 'info/exclude'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      // Discovery overrides cleared (an inherited GIT_DIR would win over
+      // -C and land the write in the wrong repo); a test ceiling passes
+      // through so no-repo fixtures stay bounded (NOT-801 D3).
+      env: gitChildEnv(),
     }).trim();
   } catch {
     return;

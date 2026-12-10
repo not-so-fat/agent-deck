@@ -35,6 +35,7 @@ describe('doctor host connections (NOT-574)', () => {
   let savedCodexBin: string | undefined;
   let savedXdg: string | undefined;
   let savedAgentDeckHome: string | undefined;
+  let savedCeiling: string | undefined;
 
   beforeEach(() => {
     output = [];
@@ -54,6 +55,7 @@ describe('doctor host connections (NOT-574)', () => {
     savedCodexBin = process.env.CODEX_BIN;
     savedXdg = process.env.XDG_CONFIG_HOME;
     savedAgentDeckHome = process.env.AGENT_DECK_HOME;
+    savedCeiling = process.env.GIT_CEILING_DIRECTORIES;
   });
 
   afterEach(() => {
@@ -81,6 +83,11 @@ describe('doctor host connections (NOT-574)', () => {
     } else {
       process.env.AGENT_DECK_HOME = savedAgentDeckHome;
     }
+    if (savedCeiling === undefined) {
+      delete process.env.GIT_CEILING_DIRECTORIES;
+    } else {
+      process.env.GIT_CEILING_DIRECTORIES = savedCeiling;
+    }
     for (const dir of tmpDirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -99,6 +106,9 @@ describe('doctor host connections (NOT-574)', () => {
     // No live Codex CLI in doctor tests: an absent binary reports the
     // plugin check as skipped without touching the real installation.
     process.env.CODEX_BIN = path.join(codexHome, 'no-such-codex');
+    // NOT-801 D3: bound lookup to the fixture, so an ancestor repo of the
+    // tmpdir can never flip a no-repo case.
+    process.env.GIT_CEILING_DIRECTORIES = path.dirname(workspace);
     return { home, workspace, codexHome, xdg };
   }
 

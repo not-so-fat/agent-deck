@@ -178,6 +178,14 @@ describe('dashboard access origin resolution', () => {
     ).toBe('http://localhost:3000');
   });
 
+  it('rejects a UI-dist override outside test-owned storage before any I/O', () => {
+    const outside = path.join(path.sep, 'agent-deck-canary-outside-tmpdir');
+    expect(() => resolveDashboardAccessBaseUrl({ AGENT_DECK_UI_DIST: outside })).toThrow(
+      /outside test-owned storage/,
+    );
+    expect(fs.existsSync(outside)).toBe(false);
+  });
+
   it('ignores everything but trusted server configuration', () => {
     // The resolver takes only an env mapping: there is no parameter for
     // caller input, Host headers, or forwarded headers to flow through.

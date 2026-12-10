@@ -1,10 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
+import { assertTestOwnedPath } from '@agent-deck/shared';
 import { CLI_DEFAULT_BACKEND_PORT, CLI_DEFAULT_MCP_PORT } from './defaults';
+import { readPidEnviron } from './stop';
 import type { DaemonLogName } from './daemon-logs';
 
 /**
@@ -84,12 +87,7 @@ export interface IsolatedDeck {
 }
 
 export async function createIsolatedDeck(prefix: string): Promise<IsolatedDeck> {
-  const backendPort = await reserveFreePort();
-  let mcpPort = await reserveFreePort();
-  // Both come from the ephemeral range; the second must not repeat the first.
-  while (mcpPort === backendPort) {
-    mcpPort = await reserveFreePort();
-  }
+  const { backendPort, mcpPort } = await deriveDeckPorts();
   return { home: fs.mkdtempSync(path.join(os.tmpdir(), prefix)), backendPort, mcpPort };
 }
 
@@ -103,16 +101,195 @@ export function removeIsolatedDeck(deck: IsolatedDeck | undefined): void {
   }
 }
 
-/** A port nothing is listening on — released before it is handed back. */
-export function reserveFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address() as net.AddressInfo;
-      server.close(() => resolve(port));
+/**
+ * Cross-process port claims (NOT-801 D4). Pure pid+counter derivation lets
+ * two suites — or a suite and a host service — own the same port, and two
+ * processes collide whenever pids alias modulo the span. Every allocated
+ * port is therefore claimed with an atomic file *and* probed for a live
+ * listener before it is handed out:
+ * - the claim serializes concurrent suites: a port one live suite holds is
+ *   never handed to another (a dead owner's claim is reclaimed);
+ * - the probe rejects ports a host service already holds.
+ *
+ * The probe connects; it never binds — so allocation has no
+ * release/rebind window for a host process to win (NOT-801 repair round
+ * 3). The fixture child's bind (or `start`'s pre-spawn conflict check) is
+ * the first and only bind of the port: a host process racing allocation
+ * loses loudly as the child's port-conflict failure (exit 1, `is held by
+ * another program`), never as silent cross-talk between decks. The D4
+ * host-race test pins this down.
+ */
+const PORT_CLAIM_DIRNAME = 'agent-deck-test-port-claims';
+
+function portClaimPath(port: number): string {
+  return path.join(os.tmpdir(), PORT_CLAIM_DIRNAME, `${port}.json`);
+}
+
+function isClaimOwnerAlive(pid: unknown): boolean {
+  if (!Number.isInteger(pid) || (pid as number) <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid as number, 0);
+    return true;
+  } catch (error) {
+    // EPERM means it exists but belongs to someone else — still alive.
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+const heldPortClaims = new Set<number>();
+let portClaimCleanupArmed = false;
+
+function trackPortClaim(port: number): void {
+  heldPortClaims.add(port);
+  if (portClaimCleanupArmed) {
+    return;
+  }
+  portClaimCleanupArmed = true;
+  // Best effort: a crash leaves the file behind and the next contender
+  // reclaims it once this pid is dead.
+  process.once('exit', () => {
+    for (const claimed of heldPortClaims) {
+      try {
+        fs.rmSync(portClaimPath(claimed));
+      } catch {
+        // Already reclaimed or removed.
+      }
+    }
+  });
+}
+
+function releasePortClaim(port: number): void {
+  heldPortClaims.delete(port);
+  try {
+    fs.rmSync(portClaimPath(port));
+  } catch {
+    // Someone else reclaimed it first, or it was never written.
+  }
+}
+
+/**
+ * Atomically claim `port` for this process. False when a live suite holds
+ * it; a dead owner's claim is reclaimed. Never fails open: an
+ * unreadable claim file is treated as held.
+ */
+function tryClaimPort(port: number): boolean {
+  fs.mkdirSync(path.join(os.tmpdir(), PORT_CLAIM_DIRNAME), { recursive: true });
+  const payload = JSON.stringify({ pid: process.pid, claimedAt: new Date().toISOString() });
+  const claimFile = portClaimPath(port);
+  try {
+    fs.writeFileSync(claimFile, payload, { flag: 'wx' });
+    trackPortClaim(port);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+      return false;
+    }
+  }
+  try {
+    const existing = JSON.parse(fs.readFileSync(claimFile, 'utf8')) as { pid?: unknown };
+    if (!isClaimOwnerAlive(existing?.pid)) {
+      fs.rmSync(claimFile);
+      fs.writeFileSync(claimFile, payload, { flag: 'wx' });
+      trackPortClaim(port);
+      return true;
+    }
+  } catch {
+    // Lost a reclaim race, or the file is unreadable — held either way.
+  }
+  return false;
+}
+
+/**
+ * Is anything listening on `port`? True = free, false = taken. `'unknown'`
+ * when connecting itself is forbidden (a sandboxed runner): the claim still
+ * serializes suites, so allocation proceeds on the claim alone.
+ *
+ * Connect-based, never bind-based: a bare TCP connect sends no bytes and
+ * takes no hold, so — unlike the bind-then-release probe this replaced —
+ * there is no window in which a host process can slip between our release
+ * and the fixture child's bind.
+ */
+function probePortFree(port: number): Promise<boolean | 'unknown'> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host: '127.0.0.1', port });
+    let settled = false;
+    const done = (value: boolean | 'unknown'): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(1000);
+    // Something answers here — taken.
+    socket.once('connect', () => done(false));
+    // A connect that never answers is not provably free — fail closed.
+    socket.once('timeout', () => done(false));
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+        done('unknown');
+      } else {
+        // ECONNREFUSED et al: nothing listens — free.
+        done(true);
+      }
     });
   });
+}
+
+/**
+ * Per-run deck ports (NOT-801 D4): claimed cross-process and probed free
+ * before use, in ranges outside the ephemeral span and far from the
+ * operator's 1110/1111. Concurrent suites cannot be handed the same port,
+ * and a port a host service holds is never handed out.
+ */
+let deckPortCounter = 0;
+
+async function allocatePort(kind: 'backend' | 'mcp'): Promise<number> {
+  // Clear of the ephemeral span on Linux (32768+) and macOS (49152+), of
+  // well-known ports, and of the operator's 1110/1111.
+  const [base, span] = kind === 'backend' ? [12000, 12000] : [24000, 4000];
+  const start = process.pid + deckPortCounter + crypto.randomInt(span);
+  deckPortCounter += 1;
+  for (let attempt = 0; attempt < span; attempt += 1) {
+    const port = base + ((start + attempt) % span);
+    if (port === CLI_DEFAULT_BACKEND_PORT || port === CLI_DEFAULT_MCP_PORT) {
+      continue;
+    }
+    if (!tryClaimPort(port)) {
+      continue;
+    }
+    const probe = await probePortFree(port);
+    if (probe === false) {
+      releasePortClaim(port);
+      continue;
+    }
+    return port;
+  }
+  throw new Error(`could not allocate a test ${kind} port: every slot is claimed or taken`);
+}
+
+export async function deriveDeckPorts(): Promise<{ backendPort: number; mcpPort: number }> {
+  const backendPort = await allocatePort('backend');
+  try {
+    const mcpPort = await allocatePort('mcp');
+    return { backendPort, mcpPort };
+  } catch (error) {
+    releasePortClaim(backendPort);
+    throw error;
+  }
+}
+
+/**
+ * A port for tests that need "a free port" without a deck. Claimed and
+ * probed like {@link deriveDeckPorts}; the claim stays held so no other
+ * suite takes it while the caller binds.
+ */
+export async function reserveFreePort(): Promise<number> {
+  return allocatePort('backend');
 }
 
 /**
@@ -168,10 +345,211 @@ function assertIsolatedPorts(deck: IsolatedDeck): void {
   }
 }
 
-function cliEnv(deck: IsolatedDeck, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+/** A tmux socket dir of the operator's shape (`tmux-<uid>`), wherever it sits. */
+const OPERATOR_TMUX_SEGMENT_RE = /(^|\/)tmux-\d+(\/|$)/;
+
+/**
+ * An operator port inside a URL or origin list (`:1110` not followed by
+ * another digit — covers `/`, `,`, `?`, `#` and end-of-string).
+ */
+const OPERATOR_URL_PORT_RE = /:(1110|1111)(?!\d)/;
+
+/** Git identity/config overrides: hygiene-scrubbed from child env (silent). */
+const GIT_CONFIG_SCRUB_ENV_VARS = [
+  'GIT_CONFIG',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_PARAMETERS',
+] as const;
+
+/** Git discovery overrides: rejected from child env (loud). A test ceiling passes through. */
+const GIT_DISCOVERY_REJECT_ENV_VARS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_COMMON_DIR',
+] as const;
+
+const CHILD_URL_ENV_VARS = [
+  'AGENT_DECK_BACKEND_URL',
+  'AGENT_DECK_DASHBOARD_URL',
+  'AGENT_DECK_PUBLIC_URL',
+  'AGENT_DECK_DASHBOARD_ORIGIN',
+  'AGENT_DECK_OAUTH_REDIRECT_URI',
+] as const;
+
+const CHILD_PORT_ENV_VARS = [
+  'AGENT_DECK_BACKEND_PORT',
+  'AGENT_DECK_MCP_PORT',
+  'AGENT_DECK_PORT',
+] as const;
+
+const CHILD_HOST_ENV_VARS = ['AGENT_DECK_HOST', 'AGENT_DECK_MCP_HOST'] as const;
+
+/**
+ * Loopback or wildcard bind hosts only. An IPv4 literal must be a real
+ * dotted-quad in 127.0.0.0/8 (or 0.0.0.0): a prefix check would let a DNS
+ * name such as `127.attacker.example` through to a non-loopback address.
+ */
+function isLoopbackOrWildcardHost(value: string): boolean {
+  const host = value.trim().toLowerCase();
+  if (net.isIPv4(host)) {
+    return host.split('.')[0] === '127' || host === '0.0.0.0';
+  }
+  return host === 'localhost' || host === '::1' || host === '[::1]' || host === '::';
+}
+
+/**
+ * A tmux socket or socket dir the suite owns: test-owned storage, and never
+ * the operator's `tmux-<uid>` namespace (NOT-801 D4). A future test that
+ * uses tmux must pass its socket through here.
+ */
+export function assertSuiteTmuxPath(kind: string, rawPath: string): string {
+  const resolved = assertTestOwnedPath(kind, rawPath);
+  if (OPERATOR_TMUX_SEGMENT_RE.test(resolved)) {
+    throw new Error(
+      `Refusing to use ${kind}=${resolved} from a test process: inside the operator tmux ` +
+        'socket namespace. Use suiteTmuxSocketPath() for an explicit suite-owned socket.',
+    );
+  }
+  return resolved;
+}
+
+/** An explicit suite-owned tmux socket for the (currently zero) tests that need tmux. */
+export function suiteTmuxSocketPath(name = 'test.sock'): string {
+  const suite = process.env.AGENT_DECK_HOME;
+  if (!suite) {
+    throw new Error('AGENT_DECK_HOME is unset — no suite root owns a tmux socket.');
+  }
+  const dir = path.join(suite, 'tmux');
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, name);
+}
+
+/**
+ * Validate a *final* child env after all overrides (NOT-801 D4). Anything
+ * that could reach the operator's deck, tmux session, HOME or git state
+ * throws here — before the spawn — instead of failing as a dead operator
+ * daemon afterwards. Returns the same env for chaining.
+ */
+export function validateCliChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  for (const name of CHILD_PORT_ENV_VARS) {
+    const value = env[name];
+    if (value === undefined || value === '') {
+      continue;
+    }
+    const port = Number(value);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`Refusing to spawn a test child with ${name}=${JSON.stringify(value)}: not a port.`);
+    }
+    if (port === CLI_DEFAULT_BACKEND_PORT || port === CLI_DEFAULT_MCP_PORT) {
+      throw new Error(
+        `Refusing to spawn a test child with ${name}=${value}: that is the operator's own deck.`,
+      );
+    }
+  }
+  for (const name of CHILD_URL_ENV_VARS) {
+    const value = env[name];
+    if (value && OPERATOR_URL_PORT_RE.test(value)) {
+      throw new Error(
+        `Refusing to spawn a test child with ${name}=${value}: aimed at the operator's deck ports.`,
+      );
+    }
+  }
+  for (const name of CHILD_HOST_ENV_VARS) {
+    const value = env[name];
+    if (value === undefined || value === '') {
+      continue;
+    }
+    if (!isLoopbackOrWildcardHost(value)) {
+      throw new Error(
+        `Refusing to spawn a test child with ${name}=${value}: not a loopback host.`,
+      );
+    }
+  }
+  if (env.TMUX !== undefined || env.TMUX_PANE !== undefined) {
+    throw new Error(
+      'Refusing to spawn a test child with TMUX/TMUX_PANE set: it would attach to the operator session. ' +
+        'Use suiteTmuxSocketPath() for an explicit suite-owned socket.',
+    );
+  }
+  if (env.TMUX_TMPDIR !== undefined) {
+    assertSuiteTmuxPath('TMUX_TMPDIR', env.TMUX_TMPDIR);
+  }
+  for (const name of GIT_DISCOVERY_REJECT_ENV_VARS) {
+    if (env[name] !== undefined) {
+      throw new Error(
+        `Refusing to spawn a test child with ${name} set: it would redirect the child's git lookup.`,
+      );
+    }
+  }
+  // Homes are required and test-owned: a child without HOME falls back to
+  // the passwd entry — the operator's real home.
+  if (!env.HOME) {
+    throw new Error('Refusing to spawn a test child without HOME: it would fall back to the real home.');
+  }
+  assertTestOwnedPath('HOME', env.HOME);
+  if (!env.AGENT_DECK_HOME) {
+    throw new Error('Refusing to spawn a test child without AGENT_DECK_HOME.');
+  }
+  assertTestOwnedPath('AGENT_DECK_HOME', env.AGENT_DECK_HOME);
+  if (env.AGENT_DECK_DB_PATH) {
+    assertTestOwnedPath('AGENT_DECK_DB_PATH', env.AGENT_DECK_DB_PATH);
+  }
+  for (const name of [
+    'AGENT_DECK_UI_DIST',
+    'AGENT_DECK_WORKSPACE',
+    'AGENT_DECK_LOCAL_BIN',
+    'AGENT_DECK_SWIFTBAR_DIR',
+  ] as const) {
+    if (env[name]) {
+      assertTestOwnedPath(name, env[name] as string);
+    }
+  }
+  return env;
+}
+
+/**
+ * For test spawners that build env inline instead of via
+ * {@link buildCliChildEnv}: scrub hygiene vars, then validate.
+ */
+export function sanitizeSpawnEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...env };
+  for (const name of GIT_CONFIG_SCRUB_ENV_VARS) {
+    delete next[name];
+  }
+  return validateCliChildEnv(next);
+}
+
+/**
+ * The env a built-CLI child spawns with: scrubbed worker pins plus the
+ * deck pins plus intentional overrides, validated final (NOT-801 D4).
+ * Exported for the D4 acceptance tests.
+ */
+export function buildCliChildEnv(deck: IsolatedDeck, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   assertIsolatedPorts(deck);
-  return {
-    ...process.env,
+  // Children start from pins, not from whatever this worker exported: scrub
+  // every AGENT_DECK_* first so a hostile or stale worker value cannot leak
+  // through, then restore only the suite's own recordings (the guards
+  // downstream need the outer roots).
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of Object.keys(env)) {
+    if (name.startsWith('AGENT_DECK_')) {
+      delete env[name];
+    }
+  }
+  for (const name of [
+    'AGENT_DECK_TEST_ROOT',
+    'AGENT_DECK_TEST_OUTER_HOME',
+    'AGENT_DECK_TEST_OUTER_XDG_CONFIG_HOME',
+    'AGENT_DECK_TEST_OUTER_AGENT_DECK_HOME',
+  ] as const) {
+    if (process.env[name] !== undefined) {
+      env[name] = process.env[name];
+    }
+  }
+  Object.assign(env, {
     AGENT_DECK_HOME: deck.home,
     AGENT_DECK_HOST: '127.0.0.1',
     // `stop` and `status` read the ports from here — pin them, or they act on
@@ -186,8 +564,66 @@ function cliEnv(deck: IsolatedDeck, extra: NodeJS.ProcessEnv = {}): NodeJS.Proce
     // so use the in-memory store the rest of the suite already uses. It also
     // keeps the run out of the developer's keychain on macOS.
     AGENT_DECK_SECRET_STORE: 'memory',
-    ...extra,
-  };
+  });
+  // A worker's per-test git ceiling stays in the worker: a child that
+  // needs one takes it as an explicit override below.
+  delete env.GIT_CEILING_DIRECTORIES;
+  // Intentional per-spawn overrides (including NODE_ENV for daemon-mode
+  // coverage) win over the pins — then the final env is validated.
+  Object.assign(env, extra);
+  // Harness-owned recordings are not overridable: no override may blind
+  // the guards downstream by rewriting the outer roots.
+  for (const name of [
+    'AGENT_DECK_TEST_ROOT',
+    'AGENT_DECK_TEST_OUTER_HOME',
+    'AGENT_DECK_TEST_OUTER_XDG_CONFIG_HOME',
+    'AGENT_DECK_TEST_OUTER_AGENT_DECK_HOME',
+  ] as const) {
+    if (process.env[name] !== undefined) {
+      env[name] = process.env[name];
+    } else {
+      delete env[name];
+    }
+  }
+  for (const name of GIT_CONFIG_SCRUB_ENV_VARS) {
+    delete env[name];
+  }
+  return validateCliChildEnv(env);
+}
+
+/**
+ * Validate CLI args after overrides (NOT-801 D4): port flags must not name
+ * the operator's ports, and a tmux `-S` socket must be suite-owned.
+ */
+export function assertSafeCliChildArgs(args: string[]): void {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--port' || arg === '--mcp-port') {
+      const port = Number(args[i + 1]);
+      if (port === CLI_DEFAULT_BACKEND_PORT || port === CLI_DEFAULT_MCP_PORT) {
+        throw new Error(
+          `Refusing to spawn a test child with ${arg} ${args[i + 1]}: that is the operator's own deck.`,
+        );
+      }
+    } else if (arg.startsWith('--port=') || arg.startsWith('--mcp-port=')) {
+      const port = Number(arg.split('=', 2)[1]);
+      if (port === CLI_DEFAULT_BACKEND_PORT || port === CLI_DEFAULT_MCP_PORT) {
+        throw new Error(
+          `Refusing to spawn a test child with ${arg}: that is the operator's own deck.`,
+        );
+      }
+    } else if (arg === '-S') {
+      const socket = args[i + 1];
+      if (socket === undefined) {
+        throw new Error('Refusing to spawn a test child with a bare tmux -S flag.');
+      }
+      assertSuiteTmuxPath('TMUX_SOCKET', socket);
+    } else if (OPERATOR_URL_PORT_RE.test(arg)) {
+      throw new Error(
+        `Refusing to spawn a test child with an operator-deck URL in args: ${arg}.`,
+      );
+    }
+  }
 }
 
 export interface CliResult {
@@ -197,10 +633,11 @@ export interface CliResult {
 }
 
 export function runCli(deck: IsolatedDeck, args: string[], env: NodeJS.ProcessEnv = {}): CliResult {
+  assertSafeCliChildArgs(args);
   const result = spawnSync(process.execPath, [CLI_ENTRY, ...args], {
     encoding: 'utf8',
     timeout: 90_000,
-    env: cliEnv(deck, env),
+    env: buildCliChildEnv(deck, env),
   });
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
@@ -211,9 +648,10 @@ export function spawnCli(
   args: string[],
   env: NodeJS.ProcessEnv = {},
 ): ChildProcess {
+  assertSafeCliChildArgs(args);
   return spawn(process.execPath, [CLI_ENTRY, ...args], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: cliEnv(deck, env),
+    env: buildCliChildEnv(deck, env),
   });
 }
 
@@ -327,23 +765,97 @@ export async function waitForHealthy(port: number, timeoutMs = 30_000): Promise<
   }, timeoutMs);
 }
 
+/** This pid's `AGENT_DECK_HOME`: value, `undefined` when the environ reads but lacks it, `null` when unreadable. */
+function pidDeckHome(pid: number): string | undefined | null {
+  try {
+    const env = readPidEnviron(pid);
+    if (!env) {
+      return null;
+    }
+    return env.AGENT_DECK_HOME;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only when `pid` is provably part of this fixture deck (NOT-801 D4):
+ * its environment pins this deck's home, exactly. The home carries a
+ * random mkdtemp suffix no foreign process can guess, so an exact environ
+ * match is unambiguous ownership proof — the same proof production `stop`
+ * uses before signaling a listener (NOT-605).
+ *
+ * A command line merely *mentioning* the home proves nothing — an editor,
+ * a tail, a diagnostic, or a deliberately poisoned argv can all contain
+ * the path — so the command line is never consulted (NOT-801 repair
+ * round 3). Anything else — a foreign home, a missing var, an unreadable
+ * environ, this process itself — is not owned. Fail-closed: an unprovable
+ * pid is never signaled.
+ */
+export function pidBelongsToDeck(deck: IsolatedDeck, pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+    return false;
+  }
+  const home = pidDeckHome(pid);
+  if (home === undefined || home === null) {
+    return false;
+  }
+  try {
+    return path.resolve(home) === path.resolve(deck.home);
+  } catch {
+    return false;
+  }
+}
+
+export interface KillLeftoversResult {
+  killed: number[];
+  skipped: number[];
+}
+
 /**
  * Last resort between tests: a supervisor that survived its scenario would hold
  * the ports (and keep writing to a home the next test is about to delete).
+ *
+ * Scoped to owned fixture processes (NOT-801 D4): run.json pids are only
+ * signaled with ownership proof, and anything skipped is reported loudly —
+ * both in the return value and on stderr — so a skipped live pid cannot
+ * silently hold the next test's ports. `extra` children are owned by
+ * construction (this process spawned them) and are always signaled.
  */
 export function killLeftovers(
   deck: IsolatedDeck | undefined,
   extra: (ChildProcess | null)[] = [],
-): void {
+): KillLeftoversResult {
+  const killed: number[] = [];
+  const skipped: number[] = [];
   const state = deck ? readRunStateFile(deck) : null;
-  const pids = [state?.mcpPid, state?.backendPid, state?.cliPid, ...extra.map((child) => child?.pid)];
-  for (const pid of pids) {
-    if (pid && isAlive(pid)) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        // Already gone.
-      }
+  for (const pid of [state?.mcpPid, state?.backendPid, state?.cliPid]) {
+    if (!pid || !isAlive(pid)) {
+      continue;
+    }
+    if (!deck || !pidBelongsToDeck(deck, pid)) {
+      skipped.push(pid);
+      continue;
+    }
+    try {
+      process.kill(pid, 'SIGKILL');
+      killed.push(pid);
+    } catch {
+      // Already gone.
     }
   }
+  for (const child of extra) {
+    try {
+      child?.kill('SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }
+  if (skipped.length > 0) {
+    console.warn(
+      `[agent-deck] killLeftovers: skipped unowned pid(s) ${skipped.join(', ')} ` +
+        '(not provably part of this fixture deck; refusing to signal)',
+    );
+  }
+  return { killed, skipped };
 }

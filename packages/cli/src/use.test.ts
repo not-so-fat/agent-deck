@@ -660,6 +660,10 @@ describe('agent-deck use', () => {
     vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
     const previousXdg = process.env.XDG_CONFIG_HOME;
     process.env.XDG_CONFIG_HOME = fakeXdg;
+    // NOT-801 D3: bound lookup to the scratch dir, so an ancestor repo of
+    // the tmpdir (or an inherited GIT_DIR) can never flip this fixture.
+    const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = path.dirname(workspace);
 
     const parsed = parseUseArgs(['dev', '--client', 'muse']);
     expect('error' in parsed).toBe(false);
@@ -684,6 +688,8 @@ describe('agent-deck use', () => {
     } finally {
       if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = previousXdg;
+      if (previousCeiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+      else process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
     }
   });
 

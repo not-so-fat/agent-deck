@@ -18,6 +18,7 @@ import {
   resolveApprovalBackendUrl,
   resolveBridgeKind,
   resolveMcpLaunchPlan,
+  resolveWorkspaceOverride,
 } from './mcp-launcher';
 import { writeAssignment } from './assignment';
 
@@ -46,6 +47,36 @@ function makeWorkspace(): string {
   tmpDirs.push(dir);
   return dir;
 }
+
+describe('resolveWorkspaceOverride isolation (NOT-801 D1)', () => {
+  const ENV = 'AGENT_DECK_WORKSPACE';
+  let previous: string | undefined;
+
+  beforeEach(() => {
+    previous = process.env[ENV];
+  });
+
+  afterEach(() => {
+    if (previous === undefined) {
+      delete process.env[ENV];
+    } else {
+      process.env[ENV] = previous;
+    }
+  });
+
+  it('rejects an override outside test-owned storage before any I/O', () => {
+    const outside = path.join(path.sep, 'agent-deck-canary-outside-tmpdir');
+    process.env[ENV] = outside;
+    expect(() => resolveWorkspaceOverride()).toThrow(/outside test-owned storage/);
+    expect(fs.existsSync(outside)).toBe(false);
+  });
+
+  it('honors a tmpdir override', () => {
+    const dir = makeWorkspace();
+    process.env[ENV] = dir;
+    expect(resolveWorkspaceOverride()).toBe(path.resolve(dir));
+  });
+});
 
 describe('mcp-launch assignment headers', () => {
   const endpoint = { host: '127.0.0.1', mcpPort: 1110 };

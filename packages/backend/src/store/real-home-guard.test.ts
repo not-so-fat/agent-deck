@@ -1,12 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import fs from 'node:fs';
-import { realAgentDeckHome } from '@agent-deck/shared';
 import { storePaths } from './paths';
 import { FileStoreWriter } from './writer';
 
 /**
  * Regression guard for NOT-122: an un-isolated test used to write stray decks and
  * services into the developer's real ~/.agent-deck, which then failed every reindex.
+ *
+ * NOT-801 D2: the "before/after" listing this file used to take read the live
+ * store itself — the test touching exactly what it guards. The throw happens
+ * during path resolution, before any I/O, so asserting the throw *is* the
+ * proof nothing was written; no listing is needed.
  */
 describe('store writes without an isolated AGENT_DECK_HOME', () => {
   const originalHome = process.env.AGENT_DECK_HOME;
@@ -24,8 +27,6 @@ describe('store writes without an isolated AGENT_DECK_HOME', () => {
   });
 
   it('throws instead of writing a deck into the real store', async () => {
-    const decksBefore = listDecks();
-
     await expect(
       new FileStoreWriter().writeDeck({
         id: '99999999-9999-4999-8999-999999999999',
@@ -37,8 +38,6 @@ describe('store writes without an isolated AGENT_DECK_HOME', () => {
         updatedAt: '2026-01-01T00:00:00.000Z',
       }),
     ).rejects.toThrow(/Refusing to use the real Agent Deck store/);
-
-    expect(listDecks()).toEqual(decksBefore);
   });
 
   it('throws before ensureLayout can create the real store dirs', async () => {
@@ -51,11 +50,3 @@ describe('store writes without an isolated AGENT_DECK_HOME', () => {
     expect(() => storePaths()).toThrow(/Refusing to use the real Agent Deck store/);
   });
 });
-
-function listDecks(): string[] {
-  try {
-    return fs.readdirSync(`${realAgentDeckHome()}/decks`).sort();
-  } catch {
-    return [];
-  }
-}

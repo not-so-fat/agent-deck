@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   BootstrapManifestSchema,
+  assertTestOwnedPath,
   resolveAgentDeckHome,
   type BootstrapHost,
   type BootstrapManifest,
@@ -48,16 +49,22 @@ type DigestRecord = {
 export function runBootstrap(options: BootstrapOptions = {}): BootstrapResult {
   const now = options.now ?? (() => new Date());
   const host = options.host ?? 'all';
+  // Env overrides are rejected before any I/O when they escape test-owned
+  // storage; explicit options and the home fallback are the caller's own.
+  const claudeEnv = process.env.AGENT_DECK_CLAUDE_PROJECTS_DIR;
+  const cursorEnv = process.env.AGENT_DECK_CURSOR_PROJECTS_DIR;
   const claudeProjectsDir = path.resolve(
     options.claudeProjectsDir ??
       options.projectsDir ??
-      process.env.AGENT_DECK_CLAUDE_PROJECTS_DIR ??
-      path.join(os.homedir(), '.claude', 'projects'),
+      (claudeEnv
+        ? assertTestOwnedPath('AGENT_DECK_CLAUDE_PROJECTS_DIR', claudeEnv)
+        : path.join(os.homedir(), '.claude', 'projects')),
   );
   const cursorProjectsDir = path.resolve(
     options.cursorProjectsDir ??
-      process.env.AGENT_DECK_CURSOR_PROJECTS_DIR ??
-      path.join(os.homedir(), '.cursor', 'projects'),
+      (cursorEnv
+        ? assertTestOwnedPath('AGENT_DECK_CURSOR_PROJECTS_DIR', cursorEnv)
+        : path.join(os.homedir(), '.cursor', 'projects')),
   );
   // Host-agnostic Agent Deck data root (same home as DB / logs), not under ~/.claude.
   const bootstrapRoot = path.resolve(
