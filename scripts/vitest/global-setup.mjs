@@ -12,7 +12,7 @@ function isolatedHome() {
   const home = process.env.AGENT_DECK_HOME;
   if (!home) {
     throw new Error(
-      'AGENT_DECK_HOME is unset — call useIsolatedAgentDeckHome() in vitest.config.ts before tests run.',
+      'AGENT_DECK_HOME is unset — call normalizeTestProcessEnv() in vitest.config.ts before tests run.',
     );
   }
   const expectedParent = path.resolve(os.tmpdir());
@@ -27,7 +27,12 @@ function isolatedHome() {
   return home;
 }
 
-/** Real-deck pids observed before the suite ran; empty when no deck is up. */
+/**
+ * Watched pids observed before the suite ran. NOT-801 D2: the default watch
+ * is a fake store under the isolated suite root — the harness never reads
+ * the operator's live run metadata — so this is empty in a normal run and
+ * only populated by the canary's own self-test.
+ */
 let realDeckPids = [];
 
 /**
@@ -45,7 +50,7 @@ function assertPortsCannotReachRealDeck() {
     const value = process.env[name];
     if (!value) {
       throw new Error(
-        `${name} is unset — call useUnreachableDeckPorts() in vitest.config.ts. ` +
+        `${name} is unset — call normalizeTestProcessEnv() in vitest.config.ts. ` +
           'Without it the CLI falls back to the real deck\'s ports.',
       );
     }
@@ -67,15 +72,17 @@ export async function setup(ctx) {
     console.log(`[agent-deck] shared build check skipped — ${guard.reason}`);
   }
   await fs.mkdir(isolatedHome(), { recursive: true });
-  // Independent of how any individual test is written: if this run stops the
-  // developer's own deck, teardown says so instead of leaving a dead daemon and
-  // a stuck queue for someone to discover hours later.
+  // Independent of how any individual test is written: if this run kills a
+  // watched process, teardown says so instead of leaving a dead daemon and
+  // a stuck queue for someone to discover hours later. The real deck itself
+  // is fenced off by the port assertion above plus the store/path guards —
+  // the watch below never reads live operator metadata (NOT-801 D2).
   realDeckPids = readRealDeckPids();
 }
 
 export async function teardown() {
-  // Before the store cleanup, so a suite that killed the real deck fails loudly
-  // even if the rm below were to throw.
+  // Before the store cleanup, so a suite that killed a watched process
+  // fails loudly even if the rm below were to throw.
   assertRealDeckSurvived(realDeckPids);
 
   const home = isolatedHome();

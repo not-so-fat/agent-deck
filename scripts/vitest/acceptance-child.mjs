@@ -11,10 +11,14 @@
  *   reports how path/dev-mode resolution sees it.
  * - `resolve-db <path>`: normalize, then resolve the DB path with `<path>`
  *   set explicitly, reporting whether the built guard rejected it.
+ * - `setup-teardown`: normalize, run the real `global-setup.mjs`
+ *   setup/teardown pair for the child's own suite, and report whether the
+ *   suite was created and then removed again.
  *
  * Plain ESM: imports the built `@agent-deck/shared`/`backend` dists the
  * same way production children do.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -89,6 +93,17 @@ async function modeResolveDb(raw) {
   }
 }
 
+async function modeSetupTeardown() {
+  const { setup, teardown } = await import('./global-setup.mjs');
+  normalizeTestProcessEnv('acceptance-d2');
+  const suite = process.env.AGENT_DECK_HOME;
+  await setup({ config: { root: path.join(ROOT, 'packages', 'cli') } });
+  const existed = fs.existsSync(suite);
+  await teardown();
+  const removed = !fs.existsSync(suite);
+  console.log(JSON.stringify({ ok: true, suite, existed, removed, ...snapshot() }));
+}
+
 const [mode, arg] = process.argv.slice(2);
 try {
   if (mode === 'report') {
@@ -97,6 +112,8 @@ try {
     await modeProdOverride();
   } else if (mode === 'resolve-db') {
     await modeResolveDb(arg);
+  } else if (mode === 'setup-teardown') {
+    await modeSetupTeardown();
   } else {
     console.log(JSON.stringify({ ok: false, error: `unknown mode: ${mode}` }));
     process.exitCode = 2;
