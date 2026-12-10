@@ -12,5 +12,6 @@ export * from './default-deck';
 export * from './trigger-hygiene';
 export * from './workspace-key';
 export * from './git-exclude';
+export * from './git-scope';
 export * from './strip-ansi';
 export * from './mcp-config';

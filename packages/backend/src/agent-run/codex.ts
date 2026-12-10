@@ -42,6 +42,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 
+import { gitChildEnv } from '@agent-deck/shared';
+
 import {
   defaultWorkerHomeDir,
   formatRunPlaybookPin,
@@ -369,6 +371,10 @@ export function defaultIsGitRepo(cwd: string): boolean {
     const probed = spawnSync('git', ['-C', cwd, 'rev-parse', '--is-inside-work-tree'], {
       encoding: 'utf8',
       timeout: 5000,
+      // Discovery overrides cleared (an inherited GIT_DIR would win over
+      // -C); a test ceiling passes through so no-repo fixtures stay
+      // bounded (NOT-801 D3).
+      env: gitChildEnv(),
     });
     return probed.status === 0 && (probed.stdout ?? '').trim() === 'true';
   } catch {

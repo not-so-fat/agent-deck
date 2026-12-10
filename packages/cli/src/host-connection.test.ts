@@ -462,6 +462,11 @@ describe('config readers (NOT-574)', () => {
 
   it('isInsideGitRepository finds .git here or above', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-host-conn-git-'));
+    // NOT-801 D3: bound the fixture to itself, so an ancestor repo of the
+    // tmpdir can never flip the negative case. The ceiling is the parent:
+    // git refuses to enter it, while `.git` at the fixture root still wins.
+    const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
+    process.env.GIT_CEILING_DIRECTORIES = path.dirname(root);
     try {
       const child = path.join(root, 'child', 'grandchild');
       fs.mkdirSync(child, { recursive: true });
@@ -470,6 +475,11 @@ describe('config readers (NOT-574)', () => {
       expect(isInsideGitRepository(child)).toBe(true);
       expect(isInsideGitRepository(root)).toBe(true);
     } finally {
+      if (previousCeiling === undefined) {
+        delete process.env.GIT_CEILING_DIRECTORIES;
+      } else {
+        process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
+      }
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
@@ -483,10 +493,12 @@ describe('inspectHostConnection fixtures (NOT-574)', () => {
   const tmpDirs: string[] = [];
   let savedCodexHome: string | undefined;
   let savedXdg: string | undefined;
+  let savedCeiling: string | undefined;
 
   beforeEach(() => {
     savedCodexHome = process.env.CODEX_HOME;
     savedXdg = process.env.XDG_CONFIG_HOME;
+    savedCeiling = process.env.GIT_CEILING_DIRECTORIES;
     delete process.env.CODEX_HOME;
     delete process.env.XDG_CONFIG_HOME;
   });
@@ -503,6 +515,11 @@ describe('inspectHostConnection fixtures (NOT-574)', () => {
     } else {
       process.env.XDG_CONFIG_HOME = savedXdg;
     }
+    if (savedCeiling === undefined) {
+      delete process.env.GIT_CEILING_DIRECTORIES;
+    } else {
+      process.env.GIT_CEILING_DIRECTORIES = savedCeiling;
+    }
     for (const dir of tmpDirs.splice(0)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -515,6 +532,10 @@ describe('inspectHostConnection fixtures (NOT-574)', () => {
     const xdg = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-hc-xdg-'));
     tmpDirs.push(home, workspace, codexHome, xdg);
     vi.spyOn(os, 'homedir').mockReturnValue(home);
+    // NOT-801 D3: bound lookup to the fixture, so an ancestor repo of the
+    // tmpdir can never flip a no-repo case. Intentional `.git`-in-workspace
+    // fixtures still resolve: the ceiling is the parent.
+    process.env.GIT_CEILING_DIRECTORIES = path.dirname(workspace);
     return { home, workspace, codexHome, xdg };
   }
 
