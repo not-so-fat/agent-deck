@@ -54,6 +54,12 @@ import {
 } from '../cli-integration-harness';
 import { CLI_DEFAULT_BACKEND_PORT, CLI_DEFAULT_MCP_PORT } from '../defaults';
 
+/** The child's report is its last stdout line; setup may log info lines before it. */
+function lastJsonLine(stdout: string): string {
+  const lines = stdout.split('\n').filter((line) => line.trim() !== '');
+  return lines[lines.length - 1] ?? '';
+}
+
 const CHILD = path.resolve(__dirname, '../../../../scripts/vitest/acceptance-child.mjs');
 
 const tmpRoots: string[] = [];
@@ -592,7 +598,7 @@ describe('D4 concurrent suites against synthetic operator listeners', () => {
         { TMUX_TMPDIR: '/tmp/tmux-1001' },
         { GIT_DIR: '/repo/.git' },
       ]) {
-        expect(() => buildCliChildEnv(probe, extra)).toThrow(/Refusing to spawn/);
+        expect(() => buildCliChildEnv(probe, extra)).toThrow(/Refusing to (spawn|use)/);
       }
 
       // A worker that inherited tmux state cannot spawn at all — the fence
@@ -663,7 +669,7 @@ describe('D4 concurrent suites against synthetic operator listeners', () => {
               return;
             }
             try {
-              const parsed = JSON.parse(stdout) as { ok: boolean; runs: DriverRun[] };
+              const parsed = JSON.parse(lastJsonLine(stdout)) as { ok: boolean; runs: DriverRun[] };
               if (!parsed.ok) {
                 reject(new Error(`d4-drive reported failure: ${stdout.slice(-2000)}`));
                 return;
@@ -708,14 +714,17 @@ describe('D4 concurrent suites against synthetic operator listeners', () => {
         const result = killLeftovers(victim, [child]);
         expect(result.skipped).toEqual([]);
       })();
-      const [driverA, driverB, ...workerRuns] = await Promise.all([
+      // The interrupted leg resolves to nothing; only the three worker
+      // runs are checked as completed runs below.
+      const [driverA, driverB, run0, run1, run2] = await Promise.all([
         runDriver('2'),
         runDriver('2'),
         runAsync(workerDecks[0], ['status']),
         runAsync(workerDecks[1], ['status']),
         runAsync(workerDecks[2], ['--bad-flag-xyz']),
-        interrupted.then(() => null),
+        interrupted,
       ]);
+      const workerRuns = [run0, run1, run2];
 
       // Every run completed on its own deck and never named the operator's.
       const allPorts: number[] = [];

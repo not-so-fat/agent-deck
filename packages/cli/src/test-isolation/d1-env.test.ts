@@ -36,6 +36,12 @@ import {
   writeCanaryFile,
 } from '../../../../scripts/vitest/canary.mjs';
 
+/** The child's report is its last stdout line; setup may log info lines before it. */
+function lastJsonLine(stdout: string): string {
+  const lines = stdout.split('\n').filter((line) => line.trim() !== '');
+  return lines[lines.length - 1] ?? '';
+}
+
 const CHILD = path.resolve(__dirname, '../../../../scripts/vitest/acceptance-child.mjs');
 const ROOT = path.resolve(__dirname, '../../../..');
 
@@ -169,7 +175,7 @@ function runChild(mode: string, env: NodeJS.ProcessEnv, arg?: string): Record<st
   });
   expect(result.error).toBeUndefined();
   expect(result.status).toBe(0);
-  const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
+  const parsed = JSON.parse(lastJsonLine(result.stdout)) as Record<string, unknown>;
   expect(parsed.ok).toBe(true);
   // The probe normalized its own suite root (no global setup runs there to
   // tear it down): remove what the child owned — ownership-verified by the

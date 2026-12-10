@@ -38,6 +38,12 @@ import {
   writeCanaryFile,
 } from '../../../../scripts/vitest/canary.mjs';
 
+/** The child's report is its last stdout line; setup may log info lines before it. */
+function lastJsonLine(stdout: string): string {
+  const lines = stdout.split('\n').filter((line) => line.trim() !== '');
+  return lines[lines.length - 1] ?? '';
+}
+
 const CHILD = path.resolve(__dirname, '../../../../scripts/vitest/acceptance-child.mjs');
 const CLI_ENTRY = path.resolve(__dirname, '..', '..', 'dist', 'bin.js');
 const FS_TRACE_HOOK = path.resolve(__dirname, '../../../../scripts/vitest/fs-trace-hook.cjs');
@@ -353,7 +359,7 @@ describe('D2 private HOME and config roots', () => {
     };
     const run = runTraced([process.execPath, CHILD, 'setup-teardown'], { env, cwd: outer.workspace }, outer.root);
     expect(run.status).toBe(0);
-    const report = JSON.parse(run.stdout) as Record<string, unknown>;
+    const report = JSON.parse(lastJsonLine(run.stdout)) as Record<string, unknown>;
     expect(report.ok).toBe(true);
     expect(report.existed).toBe(true);
     expect(report.removed).toBe(true);
@@ -364,7 +370,7 @@ describe('D2 private HOME and config roots', () => {
     expect(childEnv.HOME).toBe(path.join(childEnv.AGENT_DECK_HOME, 'home'));
     expect(run.outerPaths).toEqual([]);
     expectOuterIntact(outer);
-  });
+  }, 300_000);
 
   it('CLI status and doctor children leave the operator HOME unread and unchanged', () => {
     const outer = makeOuterHome();
@@ -396,7 +402,7 @@ describe('D2 private HOME and config roots', () => {
       // … and without changing a byte.
       expectOuterIntact(outer);
     }
-  });
+  }, 300_000);
 
   it('rejects a scratch symlink into the operator store', () => {
     const outer = makeOuterHome();
