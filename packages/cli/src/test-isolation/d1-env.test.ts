@@ -149,6 +149,10 @@ function hostileEnv(nodeEnv: string, fixture: Fixture): NodeJS.ProcessEnv {
   env.GIT_INDEX_FILE = path.join(fixture.root, 'outer-home', '.git', 'index');
   env.GIT_CONFIG_GLOBAL = path.join(fixture.root, 'outer-home', '.gitconfig');
   env.GIT_CEILING_DIRECTORIES = '/';
+  // Names outside the discovery-override list are scrubbed too.
+  env.GIT_EDITOR = 'true';
+  env.GIT_OBJECT_DIRECTORY = path.join(fixture.root, 'outer-home', '.git', 'objects');
+  env.GIT_SSH_COMMAND = 'ssh -o ProxyCommand=operator-canary';
   env.TMUX = '/tmp/tmux-1001/default,1234,0';
   env.TMUX_PANE = '%0';
   env.HOST = 'operator-canary.test';

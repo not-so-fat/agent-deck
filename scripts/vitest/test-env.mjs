@@ -13,8 +13,9 @@
  * - No inherited `AGENT_DECK_*` survives: the runner, workers and spawned
  *   children start from explicit fixture values set after scrubbing.
  * - `HOME`, XDG roots and client config roots point at suite-owned dirs.
- * - Inherited Git discovery overrides (`GIT_DIR`, `GIT_WORK_TREE`,
- *   `GIT_INDEX_FILE`, `GIT_CONFIG_*`, `GIT_CEILING_DIRECTORIES`) are
+ * - Every inherited `GIT_*` name, including the discovery overrides
+ *   (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG_*`,
+ *   `GIT_CEILING_DIRECTORIES`), is
  *   cleared; a no-repo fixture opts back into a ceiling per test (D3).
  * - Inherited tmux state (`TMUX`, `TMUX_PANE`) is cleared and
  *   `TMUX_TMPDIR` points at a suite-owned dir, so no test can reach the
@@ -197,6 +198,16 @@ function scrubList(names) {
   }
 }
 
+/**
+ * Every inherited `GIT_*` name, not only the listed overrides: operator
+ * shells carry others (`GIT_EDITOR`, `GIT_OBJECT_DIRECTORY`,
+ * `GIT_SSH_COMMAND`, ...) that re-scope or redirect fixture Git.
+ */
+function scrubGitEnv() {
+  scrubList(GIT_OVERRIDE_ENV_VARS);
+  scrubList(Object.keys(process.env).filter((name) => name.startsWith('GIT_')));
+}
+
 function outerHome() {
   // `$HOME` first (what `os.homedir()` consults on POSIX), passwd entry
   // when it is unset. Read BEFORE the suite overwrites `HOME`.
@@ -270,7 +281,7 @@ export function normalizeTestProcessEnv(pkg, extraFixture = {}) {
   // Deterministic baseline first: scrub, then set explicit fixtures.
   process.env.NODE_ENV = 'test';
   scrubAgentDeckEnv();
-  scrubList(GIT_OVERRIDE_ENV_VARS);
+  scrubGitEnv();
   scrubList(TMUX_ENV_VARS);
   scrubList(OTHER_OVERRIDE_ENV_VARS);
 
@@ -381,7 +392,7 @@ export function scrubWorkerEnv() {
       delete process.env[name];
     }
   }
-  scrubList(GIT_OVERRIDE_ENV_VARS);
+  scrubGitEnv();
   scrubList(TMUX_ENV_VARS);
   scrubList(OTHER_OVERRIDE_ENV_VARS);
 
@@ -429,10 +440,8 @@ export function assertWorkerBaseline() {
   if (process.env.TMUX || process.env.TMUX_PANE) {
     failures.push('inherited TMUX state survived the scrub');
   }
-  for (const name of GIT_OVERRIDE_ENV_VARS) {
-    if (process.env[name] !== undefined) {
-      failures.push(`${name} survived the scrub`);
-    }
+  for (const name of Object.keys(process.env).filter((key) => key.startsWith('GIT_'))) {
+    failures.push(`${name} survived the scrub`);
   }
   if (failures.length > 0) {
     throw new Error(`Test environment baseline violated:\n  - ${failures.join('\n  - ')}`);
