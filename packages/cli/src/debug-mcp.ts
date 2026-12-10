@@ -221,7 +221,7 @@ export async function runDebugMcp(): Promise<number> {
   const workspaceOverride = process.env.AGENT_DECK_WORKSPACE?.trim();
   // Reject an override escaping into the operator HOME before any I/O (NOT-801 D1).
   const workspaceRoot = workspaceOverride
-    ? assertTestOwnedPath('AGENT_DECK_WORKSPACE', workspaceOverride, { allowOutsideTmpdir: true })
+    ? assertTestOwnedPath('AGENT_DECK_WORKSPACE', workspaceOverride)
     : path.resolve(process.cwd());
   const assignment = await readAssignment(workspaceRoot);
 

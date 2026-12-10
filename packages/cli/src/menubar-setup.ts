@@ -69,7 +69,7 @@ export function resolveSwiftBarPluginDir(): {
   if (envDir) {
     // Reject an override escaping into the operator HOME before any I/O (NOT-801 D1).
     return {
-      dir: assertTestOwnedPath('AGENT_DECK_SWIFTBAR_DIR', envDir, { allowOutsideTmpdir: true }),
+      dir: assertTestOwnedPath('AGENT_DECK_SWIFTBAR_DIR', envDir),
       source: 'env',
     };
   }

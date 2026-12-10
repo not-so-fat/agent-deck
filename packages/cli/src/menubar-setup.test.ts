@@ -27,6 +27,13 @@ describe('menubar setup', () => {
     expect(resolveSwiftBarPluginDir()).toEqual({ dir: tmpDir, source: 'env' });
   });
 
+  it('rejects a SwiftBar override outside test-owned storage (NOT-801 D1)', () => {
+    const outside = path.join(path.sep, 'agent-deck-canary-outside-tmpdir');
+    process.env.AGENT_DECK_SWIFTBAR_DIR = outside;
+    expect(() => resolveSwiftBarPluginDir()).toThrow(/outside test-owned storage/);
+    expect(fs.existsSync(outside)).toBe(false);
+  });
+
   it('writes an executable plugin script that runs agent-deck menubar', () => {
     const result = installMenubarPlugin();
     expect(result.action).toBe('created');

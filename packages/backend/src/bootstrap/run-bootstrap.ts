@@ -57,17 +57,13 @@ export function runBootstrap(options: BootstrapOptions = {}): BootstrapResult {
     options.claudeProjectsDir ??
       options.projectsDir ??
       (claudeEnv
-        ? assertTestOwnedPath('AGENT_DECK_CLAUDE_PROJECTS_DIR', claudeEnv, {
-            allowOutsideTmpdir: true,
-          })
+        ? assertTestOwnedPath('AGENT_DECK_CLAUDE_PROJECTS_DIR', claudeEnv)
         : path.join(os.homedir(), '.claude', 'projects')),
   );
   const cursorProjectsDir = path.resolve(
     options.cursorProjectsDir ??
       (cursorEnv
-        ? assertTestOwnedPath('AGENT_DECK_CURSOR_PROJECTS_DIR', cursorEnv, {
-            allowOutsideTmpdir: true,
-          })
+        ? assertTestOwnedPath('AGENT_DECK_CURSOR_PROJECTS_DIR', cursorEnv)
         : path.join(os.homedir(), '.cursor', 'projects')),
   );
   // Host-agnostic Agent Deck data root (same home as DB / logs), not under ~/.claude.

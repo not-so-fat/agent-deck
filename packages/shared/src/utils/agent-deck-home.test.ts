@@ -112,6 +112,13 @@ describe('isUnderStoreRoot', () => {
     expect(isUnderStoreRoot(path.join(missing, 'decks'), missing)).toBe(true);
     expect(isUnderStoreRoot(path.join(dir, 'other'), missing)).toBe(false);
   });
+
+  it('matches a missing leaf beneath a symlinked directory (NOT-801 repair round 3)', () => {
+    const missing = path.join(link, 'missing.db');
+    expect(fs.existsSync(missing)).toBe(false);
+    expect(isUnderStoreRoot(missing, root)).toBe(true);
+    expect(isUnderStoreRoot(missing, path.join(dir, 'elsewhere'))).toBe(false);
+  });
 });
 
 describe('outer operator HOME escapes (NOT-801 D1/D2)', () => {
@@ -152,6 +159,22 @@ describe('outer operator HOME escapes (NOT-801 D1/D2)', () => {
     fs.symlinkSync(canary, link);
     expect(isOuterHomeEscape(link)).toBe(true);
     expect(fs.readFileSync(canary, 'utf8')).toBe('canary\n');
+  });
+
+  it('flags a missing leaf beneath a directory symlink into the outer HOME', () => {
+    const outer = makeOuterHome();
+    const linkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-linkdir-'));
+    tmpRoots.push(linkDir);
+    const link = path.join(linkDir, 'store-link');
+    fs.symlinkSync(outer, link);
+    // Lexically a tmpdir path — but the parent resolves into the operator
+    // HOME, where a later writer would create the leaf.
+    const missing = path.join(link, 'missing.db');
+    expect(fs.existsSync(missing)).toBe(false);
+    expect(isOuterHomeEscape(missing)).toBe(true);
+    delete process.env.AGENT_DECK_ALLOW_REAL_HOME_IN_TESTS;
+    expect(() => assertTestOwnedPath('AGENT_DECK_DB_PATH', missing)).toThrow(/outer operator HOME/);
+    expect(fs.existsSync(missing)).toBe(false);
   });
 
   it('is inert without a recorded outer HOME', () => {

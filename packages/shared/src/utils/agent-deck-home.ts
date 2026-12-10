@@ -50,14 +50,33 @@ function containsOrEquals(root: string, target: string): boolean {
 }
 
 /**
- * `realpathSync` throws on a path that does not exist yet; the literal path is then
- * all there is to compare, and the lexical pass has already used it.
+ * Resolve `target` through symlinks, including a path whose leaf does not
+ * exist yet: `realpathSync` throws for those, so resolve the deepest
+ * existing ancestor and re-append the missing suffix. Falling back to the
+ * unresolved lexical path would let `/tmp/link-to-outer/missing.db` look
+ * safely under tmp while SQLite later creates the leaf inside the operator
+ * HOME (NOT-801 repair round 3). Returns the literal path only when no
+ * ancestor resolves at all; the lexical pass has already used it.
  */
 function realpathOrSelf(target: string): string {
   try {
     return fs.realpathSync(target);
   } catch {
-    return target;
+    const suffix: string[] = [];
+    let current = path.resolve(target);
+    for (;;) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return target;
+      }
+      suffix.unshift(path.basename(current));
+      current = parent;
+      try {
+        return path.join(fs.realpathSync(current), ...suffix);
+      } catch {
+        continue;
+      }
+    }
   }
 }
 
@@ -113,17 +132,15 @@ export function isOuterHomeEscape(candidate: string): boolean {
  * Reject a Deck path override that escapes test-owned storage (NOT-801
  * D1). Call before any I/O on the resolved path. In test processes
  * without the explicit bypass this throws when the value resolves into
- * the recorded outer operator HOME — through symlinks too — and, unless
- * `allowOutsideTmpdir`, when it resolves outside the tmpdir.
+ * the recorded outer operator HOME — through symlinks too, including a
+ * missing leaf beneath a symlinked directory — and when it resolves
+ * outside the tmpdir. There is no opt-out: every path override must name
+ * test-owned storage (NOT-801 repair round 3).
  *
  * Production processes and explicit-bypass tests get the resolved path
  * unchanged.
  */
-export function assertTestOwnedPath(
-  envName: string,
-  rawValue: string,
-  opts?: { allowOutsideTmpdir?: boolean },
-): string {
+export function assertTestOwnedPath(envName: string, rawValue: string): string {
   const resolved = path.resolve(rawValue.trim());
   if (!isTestRunnerProcess() || isExplicitTestStoreBypass()) {
     return resolved;
@@ -135,14 +152,12 @@ export function assertTestOwnedPath(
         `outer operator HOME (${outer}). Point it at suite-owned tmp storage instead.`,
     );
   }
-  if (!opts?.allowOutsideTmpdir) {
-    const tmp = realpathOrSelf(path.resolve(os.tmpdir()));
-    if (!isUnderStoreRoot(resolved, tmp)) {
-      throw new Error(
-        `Refusing to use ${envName}=${resolved} from a test process: outside test-owned ` +
-          `storage (${tmp}). Point it at a tmpdir fixture instead.`,
-      );
-    }
+  const tmp = realpathOrSelf(path.resolve(os.tmpdir()));
+  if (!isUnderStoreRoot(resolved, tmp)) {
+    throw new Error(
+      `Refusing to use ${envName}=${resolved} from a test process: outside test-owned ` +
+        `storage (${tmp}). Point it at a tmpdir fixture instead.`,
+    );
   }
   return resolved;
 }

@@ -208,4 +208,27 @@ describe('runBootstrap', () => {
     expect(digests[0]).toContain('session-new');
     expect(digests[0]).not.toContain('session-old');
   });
+
+  it('rejects projects-dir env overrides outside test-owned storage before any I/O', () => {
+    const outside = path.join(path.sep, 'agent-deck-canary-outside-tmpdir');
+    for (const name of [
+      'AGENT_DECK_CLAUDE_PROJECTS_DIR',
+      'AGENT_DECK_CURSOR_PROJECTS_DIR',
+    ] as const) {
+      const previous = process.env[name];
+      process.env[name] = outside;
+      try {
+        expect(() =>
+          runBootstrap({ host: 'all', bootstrapRoot: makeTempDir('agent-deck-bootstrap-') }),
+        ).toThrow(/outside test-owned storage/);
+      } finally {
+        if (previous === undefined) {
+          delete process.env[name];
+        } else {
+          process.env[name] = previous;
+        }
+      }
+    }
+    expect(fs.existsSync(outside)).toBe(false);
+  });
 });

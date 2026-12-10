@@ -39,7 +39,7 @@ export function localBinDir(): string {
   const override = process.env.AGENT_DECK_LOCAL_BIN?.trim();
   if (override) {
     // Reject an override escaping into the operator HOME before any I/O (NOT-801 D1).
-    return assertTestOwnedPath('AGENT_DECK_LOCAL_BIN', override, { allowOutsideTmpdir: true });
+    return assertTestOwnedPath('AGENT_DECK_LOCAL_BIN', override);
   }
   return path.join(os.homedir(), '.local', 'bin');
 }

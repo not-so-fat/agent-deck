@@ -6,18 +6,22 @@
  *   ports (1110/1111, including cross-port swaps), loopback and
  *   alternate-host operator URLs, non-loopback hosts, inherited tmux state
  *   and git discovery overrides are rejected before the spawn.
- * - Deck ports are claimed cross-process and probed free before use, so
- *   concurrent suites are never handed the same port and a host-held port
- *   is never handed out.
+ * - Deck ports are claimed cross-process and connect-probed free before
+ *   use — the harness never binds, so there is no release/rebind window.
+ *   Concurrent suites are never handed the same port, a host-held port is
+ *   never handed out, and a host binder racing allocation fails loudly in
+ *   the child, never on operator ports.
  * - Signaling is scoped to owned fixture processes: a poisoned run.json
- *   cannot aim `killLeftovers` at a synthetic operator process.
+ *   cannot aim `killLeftovers` at a synthetic operator process, nor at a
+ *   process whose command line merely mentions the deck home — only an
+ *   exact deck-home environ match proves ownership.
  * - A future tmux user must pass an explicit suite-owned socket.
  *
- * The live operator-listener leg (synthetic 1110/1111 listeners plus a
- * synthetic operator tmux socket under concurrent successful/failed/
- * interrupted runs in separate processes) needs `listen()` and skips
- * through the test framework where the sandbox forbids it; every other
- * leg runs everywhere.
+ * The live operator-listener legs (synthetic 1110/1111 listeners, the
+ * host-race leg, plus a synthetic operator tmux socket under concurrent
+ * successful/failed/interrupted runs in separate processes) need
+ * `listen()` and skip through the test framework where the sandbox
+ * forbids it; every other leg runs everywhere.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -37,6 +41,8 @@ import {
   isAlive,
   killLeftovers,
   pidBelongsToDeck,
+  readLastStartFailureFile,
+  readRunStateFile,
   removeIsolatedDeck,
   reserveFreePort,
   runCli,
@@ -165,6 +171,29 @@ describe('D4 child env validation', () => {
     expect(() =>
       buildCliChildEnv(deck, { AGENT_DECK_DB_PATH: path.join(outer, 'x.db') }),
     ).toThrow(/outer operator HOME/);
+    // Every other path override is fenced to test-owned storage too: an
+    // inherited /etc-style path must never reach a child (NOT-801 D1).
+    for (const name of [
+      'AGENT_DECK_UI_DIST',
+      'AGENT_DECK_WORKSPACE',
+      'AGENT_DECK_LOCAL_BIN',
+      'AGENT_DECK_SWIFTBAR_DIR',
+    ] as const) {
+      expect(() =>
+        buildCliChildEnv(deck, { [name]: '/agent-deck-canary-outside-tmpdir' }),
+      ).toThrow(/outside test-owned storage/);
+    }
+    // ... while suite-owned tmpdir values still pass.
+    const owned = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-d4-owned-'));
+    tmpRoots.push(owned);
+    expect(() =>
+      buildCliChildEnv(deck, {
+        AGENT_DECK_UI_DIST: owned,
+        AGENT_DECK_WORKSPACE: owned,
+        AGENT_DECK_LOCAL_BIN: owned,
+        AGENT_DECK_SWIFTBAR_DIR: owned,
+      }),
+    ).not.toThrow();
   });
 
   it('scrubs worker pollution, pins the deck, and honors intentional overrides', async () => {
@@ -342,28 +371,39 @@ describe('D4 signaling stays inside owned fixture processes', () => {
       stdio: 'ignore',
       env: { PATH: process.env.PATH, AGENT_DECK_HOME: deck.home },
     });
+    // Poisoned command line: mentions the deck home in argv but pins
+    // nothing in its environment — a substring match is not ownership
+    // proof, so it must be spared too.
+    const poisoned = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', deck.home], {
+      stdio: 'ignore',
+      env: { PATH: process.env.PATH },
+    });
     try {
       expect(operator.pid).toBeDefined();
       expect(owned.pid).toBeDefined();
+      expect(poisoned.pid).toBeDefined();
       expect(pidBelongsToDeck(deck, operator.pid as number)).toBe(false);
       expect(pidBelongsToDeck(deck, owned.pid as number)).toBe(true);
+      expect(pidBelongsToDeck(deck, poisoned.pid as number)).toBe(false);
       expect(pidBelongsToDeck(deck, process.pid)).toBe(false);
       expect(pidBelongsToDeck(deck, 1)).toBe(false);
 
-      // A poisoned run.json aiming cleanup at the operator pid.
+      // A poisoned run.json aiming cleanup at the operator and poisoned pids.
       fs.writeFileSync(
         path.join(deck.home, 'run.json'),
-        JSON.stringify({ backendPid: owned.pid, mcpPid: operator.pid, cliPid: 0 }),
+        JSON.stringify({ backendPid: owned.pid, mcpPid: operator.pid, cliPid: poisoned.pid }),
         'utf8',
       );
       const result = killLeftovers(deck);
       expect(result.killed).toEqual([owned.pid]);
-      expect(result.skipped).toEqual([operator.pid]);
+      expect(result.skipped).toEqual([operator.pid, poisoned.pid]);
       expect(warn.mock.calls.flat().join('\n')).toContain('skipped unowned pid');
       await vi.waitFor(() => expect(isAlive(owned.pid as number)).toBe(false), { timeout: 15_000 });
       expect(isAlive(operator.pid as number)).toBe(true);
+      expect(isAlive(poisoned.pid as number)).toBe(true);
     } finally {
       operator.kill('SIGKILL');
+      poisoned.kill('SIGKILL');
       try {
         owned.kill('SIGKILL');
       } catch {
@@ -371,6 +411,87 @@ describe('D4 signaling stays inside owned fixture processes', () => {
       }
     }
   });
+});
+
+describe('D4 host binder racing allocation', () => {
+  it('fails loudly in the child, never on operator ports', async (ctx) => {
+    assertFreshBuild(CLI_PACKAGE);
+    const hits: string[] = [];
+    const servers: net.Server[] = [];
+    const closeServers = async (): Promise<void> => {
+      await Promise.all(
+        servers.splice(0).map(
+          (server) =>
+            new Promise<void>((resolve) => {
+              server.close(() => resolve());
+            }),
+        ),
+      );
+    };
+    async function listenTcp(server: net.Server, port: number): Promise<boolean> {
+      return new Promise((resolve) => {
+        server.once('error', () => resolve(false));
+        server.listen(port, '127.0.0.1', () => resolve(true));
+      });
+    }
+    try {
+      // Synthetic operator deck at the real defaults.
+      const backend = net.createServer((socket) => {
+        hits.push('backend:1111');
+        socket.destroy();
+      });
+      const mcp = net.createServer((socket) => {
+        hits.push('mcp:1110');
+        socket.destroy();
+      });
+      const backendUp = await listenTcp(backend, CLI_DEFAULT_BACKEND_PORT);
+      const mcpUp = await listenTcp(mcp, CLI_DEFAULT_MCP_PORT);
+      if (!backendUp || !mcpUp) {
+        await closeServers();
+        ctx.skip('synthetic operator listeners unavailable here');
+        return;
+      }
+      servers.push(backend, mcp);
+
+      // The race, won by the host: after allocation, a host process binds
+      // the deck's exact ports. Allocation never bound them (connect probe
+      // only), so this is not a window we opened — and the child's loud
+      // pre-spawn conflict check must catch it.
+      const deck = await makeDeck();
+      const raceBackend = net.createServer((socket) => socket.destroy());
+      const raceMcp = net.createServer((socket) => socket.destroy());
+      const raceBackendUp = await listenTcp(raceBackend, deck.backendPort);
+      const raceMcpUp = await listenTcp(raceMcp, deck.mcpPort);
+      if (!raceBackendUp || !raceMcpUp) {
+        await closeServers();
+        ctx.skip('a host process already holds the allocated deck port');
+        return;
+      }
+      servers.push(raceBackend, raceMcp);
+
+      const start = runCli(deck, ['start', '--daemon', '--no-ui', '--no-open']);
+      expect(start.status).toBe(1);
+      expect(start.stderr).toContain('is in use');
+      expect(start.stderr).not.toContain(':1110');
+      expect(start.stderr).not.toContain(':1111');
+      // Nothing was supervised: a failure record, not a run state.
+      expect(readRunStateFile(deck)).toBeNull();
+      expect(readLastStartFailureFile(deck)?.reason).toContain('is held by another program');
+
+      const status = runCli(deck, ['status']);
+      expect(status.status).not.toBeNull();
+      expect(status.stdout).toContain(`API :${deck.backendPort}`);
+      expect(status.stdout).toContain(`MCP :${deck.mcpPort}`);
+      expect(`${status.stdout}\n${status.stderr}`).not.toContain(':1110');
+      expect(`${status.stdout}\n${status.stderr}`).not.toContain(':1111');
+
+      // Let any stray connection land, then assert operator silence.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(hits).toEqual([]);
+    } finally {
+      await closeServers();
+    }
+  }, 120_000);
 });
 
 describe('D4 concurrent suites against synthetic operator listeners', () => {

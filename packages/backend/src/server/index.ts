@@ -17,7 +17,7 @@ import { registerLocalMCPRoutes } from '../routes/local-mcp';
 import { registerCredentialRoutes } from '../routes/credentials';
 import { registerScopeRoutes } from '../routes/scope';
 import { registerPlaybookRoutes } from '../routes/playbooks';
-import { ServiceStatusUpdate, DeckUpdate, WebSocketMessage } from '@agent-deck/shared';
+import { ServiceStatusUpdate, DeckUpdate, WebSocketMessage, assertTestOwnedPath } from '@agent-deck/shared';
 import { createSecretStore, CredentialManager, OAuthClientSecretVault, OAuthTokenVault, ServiceHeaderVault } from '../vault';
 import { UnavailableSecretStore } from '../vault/secret-store';
 import { resolveDatabasePath } from '../lib/paths';
@@ -57,6 +57,17 @@ import { buildFastifyLoggerOptions } from './log-level';
 export type CreateServerOptions = {
   logger?: FastifyServerOptions['logger'];
 };
+
+/**
+ * Dashboard static dir for this process: the `AGENT_DECK_UI_DIST` override
+ * when it names an existing dir, else undefined. The override is rejected
+ * before any I/O when it escapes test-owned storage (NOT-801 D1).
+ */
+export function resolveStaticUiDist(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const uiDistRaw = env.AGENT_DECK_UI_DIST?.trim();
+  const uiDist = uiDistRaw ? assertTestOwnedPath('AGENT_DECK_UI_DIST', uiDistRaw) : undefined;
+  return uiDist && fs.existsSync(uiDist) ? uiDist : undefined;
+}
 
 export async function createServer(options: CreateServerOptions = {}) {
   const fastify = Fastify({
@@ -226,10 +237,10 @@ export async function createServer(options: CreateServerOptions = {}) {
     };
   });
 
-  const uiDist = process.env.AGENT_DECK_UI_DIST?.trim();
-  if (uiDist && fs.existsSync(uiDist)) {
+  const uiDist = resolveStaticUiDist();
+  if (uiDist) {
     await registerDashboardStatic(fastify, uiDist);
-  } else if (!uiDist) {
+  } else if (!process.env.AGENT_DECK_UI_DIST?.trim()) {
     // Root endpoint when UI is not bundled (API-only mode)
     fastify.get('/', async () => ({
       name: 'Agent Deck Backend',

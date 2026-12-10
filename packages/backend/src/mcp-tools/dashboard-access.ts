@@ -43,7 +43,7 @@
 
 import fs from 'node:fs';
 
-import { DASHBOARD_NONCE_TTL_MS } from '@agent-deck/shared';
+import { DASHBOARD_NONCE_TTL_MS, assertTestOwnedPath } from '@agent-deck/shared';
 
 import { readAdminSecretFromEnvOrFile } from '../trusted-session/admin-secret';
 import type { McpToolHost } from './register';
@@ -142,7 +142,10 @@ export function resolveDashboardAccessBaseUrl(env: NodeJS.ProcessEnv = process.e
   if (dashboardUrl) {
     return normalizeDashboardAccessOrigin(dashboardUrl);
   }
-  const uiDist = env.AGENT_DECK_UI_DIST?.trim();
+  const uiDistRaw = env.AGENT_DECK_UI_DIST?.trim();
+  // Guard before the existsSync: a hostile override must be rejected before
+  // any I/O touches it (NOT-801 D1).
+  const uiDist = uiDistRaw ? assertTestOwnedPath('AGENT_DECK_UI_DIST', uiDistRaw) : undefined;
   if (uiDist && fs.existsSync(uiDist)) {
     const host = env.HOST?.trim() || '127.0.0.1';
     const port = env.PORT?.trim() || '8000';

@@ -83,7 +83,7 @@ export function resolveWorkspaceOverride(): string {
   if (!override) {
     return path.resolve(process.cwd());
   }
-  return assertTestOwnedPath('AGENT_DECK_WORKSPACE', override, { allowOutsideTmpdir: true });
+  return assertTestOwnedPath('AGENT_DECK_WORKSPACE', override);
 }
 
 /** Resolve launch headers from the folder assignment (migrating v2/Keychain → v3). */

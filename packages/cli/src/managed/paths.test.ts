@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   agentDeckHome,
   currentLinkPath,
+  localBinDir,
   partialVersionDir,
   versionDir,
   versionsDir,
@@ -27,5 +28,36 @@ describe('managed paths', () => {
     expect(versionDir('1.2.3')).toBe(path.join(tmp, 'versions', '1.2.3'));
     expect(partialVersionDir('1.2.3', 'tok')).toBe(path.join(tmp, 'versions', '.partial-1.2.3-tok'));
     expect(currentLinkPath()).toBe(path.join(tmp, 'current'));
+  });
+
+  it('rejects a local-bin override outside test-owned storage (NOT-801 D1)', () => {
+    const previous = process.env.AGENT_DECK_LOCAL_BIN;
+    const outside = path.join(path.sep, 'agent-deck-canary-outside-tmpdir');
+    process.env.AGENT_DECK_LOCAL_BIN = outside;
+    try {
+      expect(() => localBinDir()).toThrow(/outside test-owned storage/);
+      expect(fs.existsSync(outside)).toBe(false);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.AGENT_DECK_LOCAL_BIN;
+      } else {
+        process.env.AGENT_DECK_LOCAL_BIN = previous;
+      }
+    }
+  });
+
+  it('honors a tmpdir local-bin override', () => {
+    const previous = process.env.AGENT_DECK_LOCAL_BIN;
+    const localBin = path.join(tmp, 'local-bin');
+    process.env.AGENT_DECK_LOCAL_BIN = localBin;
+    try {
+      expect(localBinDir()).toBe(path.resolve(localBin));
+    } finally {
+      if (previous === undefined) {
+        delete process.env.AGENT_DECK_LOCAL_BIN;
+      } else {
+        process.env.AGENT_DECK_LOCAL_BIN = previous;
+      }
+    }
   });
 });

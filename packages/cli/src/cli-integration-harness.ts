@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -111,10 +111,13 @@ export function removeIsolatedDeck(deck: IsolatedDeck | undefined): void {
  *   never handed to another (a dead owner's claim is reclaimed);
  * - the probe rejects ports a host service already holds.
  *
- * The probe itself is bind-then-release, but the claim stays held until
- * the process exits, so no second *suite* can take the port in the window;
- * a host service racing the child's bind can only fail loudly as
- * EADDRINUSE in that child, never silently cross-talk decks.
+ * The probe connects; it never binds — so allocation has no
+ * release/rebind window for a host process to win (NOT-801 repair round
+ * 3). The fixture child's bind (or `start`'s pre-spawn conflict check) is
+ * the first and only bind of the port: a host process racing allocation
+ * loses loudly as the child's port-conflict failure (exit 1, `is held by
+ * another program`), never as silent cross-talk between decks. The D4
+ * host-race test pins this down.
  */
 const PORT_CLAIM_DIRNAME = 'agent-deck-test-port-claims';
 
@@ -200,24 +203,39 @@ function tryClaimPort(port: number): boolean {
 
 /**
  * Is anything listening on `port`? True = free, false = taken. `'unknown'`
- * when `listen()` itself is forbidden (a sandboxed runner): the claim still
+ * when connecting itself is forbidden (a sandboxed runner): the claim still
  * serializes suites, so allocation proceeds on the claim alone.
+ *
+ * Connect-based, never bind-based: a bare TCP connect sends no bytes and
+ * takes no hold, so — unlike the bind-then-release probe this replaced —
+ * there is no window in which a host process can slip between our release
+ * and the fixture child's bind.
  */
 function probePortFree(port: number): Promise<boolean | 'unknown'> {
   return new Promise((resolve) => {
-    const server = net.createServer();
-    server.once('error', (error: NodeJS.ErrnoException) => {
-      if (error?.code === 'EADDRINUSE') {
-        resolve(false);
-      } else if (error?.code === 'EPERM' || error?.code === 'EACCES') {
-        resolve('unknown');
-      } else {
-        // Unexpected probe failure — fail closed and try the next slot.
-        resolve(false);
+    const socket = net.connect({ host: '127.0.0.1', port });
+    let settled = false;
+    const done = (value: boolean | 'unknown'): void => {
+      if (settled) {
+        return;
       }
-    });
-    server.listen(port, '127.0.0.1', () => {
-      server.close(() => resolve(true));
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      resolve(value);
+    };
+    socket.setTimeout(1000);
+    // Something answers here — taken.
+    socket.once('connect', () => done(false));
+    // A connect that never answers is not provably free — fail closed.
+    socket.once('timeout', () => done(false));
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+        done('unknown');
+      } else {
+        // ECONNREFUSED et al: nothing listens — free.
+        done(true);
+      }
     });
   });
 }
@@ -485,7 +503,7 @@ export function validateCliChildEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     'AGENT_DECK_SWIFTBAR_DIR',
   ] as const) {
     if (env[name]) {
-      assertTestOwnedPath(name, env[name] as string, { allowOutsideTmpdir: true });
+      assertTestOwnedPath(name, env[name] as string);
     }
   }
   return env;
@@ -759,52 +777,33 @@ function pidDeckHome(pid: number): string | undefined | null {
   }
 }
 
-/** This pid's command line, best effort (`/proc`, else `ps`). */
-function readPidCmdline(pid: number): string | null {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return null;
-  }
-  if (process.platform !== 'win32') {
-    try {
-      return fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim() || null;
-    } catch {
-      // Not Linux, or unreadable — fall through to `ps`.
-    }
-  }
-  if (process.platform === 'win32') {
-    return null;
-  }
-  try {
-    const output = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    return output || null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * True only when `pid` is provably part of this fixture deck (NOT-801 D4):
- * its environment pins this deck's home, or its command line names it.
- * Anything else — a foreign home, an unreadable environ, this process
- * itself — is not owned. Fail-closed: an unprovable pid is never signaled.
+ * its environment pins this deck's home, exactly. The home carries a
+ * random mkdtemp suffix no foreign process can guess, so an exact environ
+ * match is unambiguous ownership proof — the same proof production `stop`
+ * uses before signaling a listener (NOT-605).
+ *
+ * A command line merely *mentioning* the home proves nothing — an editor,
+ * a tail, a diagnostic, or a deliberately poisoned argv can all contain
+ * the path — so the command line is never consulted (NOT-801 repair
+ * round 3). Anything else — a foreign home, a missing var, an unreadable
+ * environ, this process itself — is not owned. Fail-closed: an unprovable
+ * pid is never signaled.
  */
 export function pidBelongsToDeck(deck: IsolatedDeck, pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
     return false;
   }
   const home = pidDeckHome(pid);
-  if (home !== undefined && home !== null) {
-    try {
-      return path.resolve(home) === path.resolve(deck.home);
-    } catch {
-      return false;
-    }
+  if (home === undefined || home === null) {
+    return false;
   }
-  const cmdline = readPidCmdline(pid);
-  return !!cmdline && cmdline.includes(deck.home);
+  try {
+    return path.resolve(home) === path.resolve(deck.home);
+  } catch {
+    return false;
+  }
 }
 
 export interface KillLeftoversResult {

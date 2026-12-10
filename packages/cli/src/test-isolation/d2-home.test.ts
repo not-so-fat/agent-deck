@@ -7,9 +7,16 @@
  * teardown leave them unread and unchanged:
  * - byte-identical canaries afterwards (no writes),
  * - `chmod 000` canaries during the run (a non-swallowing read throws),
- * - `strace -e trace=%file` over setup/teardown and the CLI children shows
- *   zero file syscalls under the operator HOME (definitive unread proof;
- *   skipped where strace is unavailable),
+ * - a mandatory Node fs-trace hook (`NODE_OPTIONS=--require`) over
+ *   setup/teardown and the CLI children records zero genuine `fs` touches
+ *   under the operator HOME — and the run fails loudly when the hook
+ *   never loads, so the unread criterion can never pass unverified,
+ * - `strace -e trace=%file` over the same children shows zero genuine
+ *   file syscalls under the operator HOME (definitive syscall-level
+ *   proof; skipped where strace is unavailable),
+ *   (both layers allow only the guards' own metadata reads — realpath,
+ *   stat — of the bare recorded root, which read no content and list no
+ *   names; anything strictly under the root fails),
  * - CLI output never contains the canary tripwire markers.
  * Plus: a scratch symlink into the operator store is rejected, and the
  * worker's own suite roots are asserted private.
@@ -33,6 +40,7 @@ import {
 
 const CHILD = path.resolve(__dirname, '../../../../scripts/vitest/acceptance-child.mjs');
 const CLI_ENTRY = path.resolve(__dirname, '..', '..', 'dist', 'bin.js');
+const FS_TRACE_HOOK = path.resolve(__dirname, '../../../../scripts/vitest/fs-trace-hook.cjs');
 
 interface OuterFixture {
   root: string;
@@ -162,46 +170,136 @@ function straceAvailable(): boolean {
   if (!straceUsable && !straceFallbackLogged) {
     straceFallbackLogged = true;
     // eslint-disable-next-line no-console
-    console.log('[d2] strace cannot trace here (ptrace blocked?) — file-syscall proof skipped; chmod-000 canaries, tripwire markers and byte comparisons still apply.');
+    console.log('[d2] strace cannot trace here (ptrace blocked?) — syscall proof skipped; the mandatory fs-trace hook, chmod-000 canaries, tripwire markers and byte comparisons still apply.');
   }
   return straceUsable;
 }
 
 /**
- * Run `argv` under `strace -e trace=%file` (when available) and return
- * stdout/stderr plus every traced file path under `outerRoot` (must stay
- * empty). Without strace the command still runs; the chmod-000 canaries,
- * tripwire markers and byte comparisons remain as proof.
+ * `fs` methods that read only the bare root's own metadata (existence,
+ * identity) — the store/path guards call these on their recorded outer
+ * root to perform symlink-aware comparison. They read no file content and
+ * list no names, so on the bare root only they are not violations.
+ * Anything strictly under the root — or any other method on the root
+ * (open, readdir, read, watch, ...) — is.
+ */
+const HOOK_META_ON_ROOT = new Set([
+  'realpathSync',
+  'realpathSync.native',
+  'realpath',
+  'statSync',
+  'stat',
+  'lstatSync',
+  'lstat',
+  'accessSync',
+  'access',
+  'existsSync',
+  'statfsSync',
+  'statfs',
+]);
+
+/** True when a `method\tpath` hook line is a genuine operator-HOME touch. */
+function isHookViolation(line: string, outerRoot: string): boolean {
+  const tab = line.indexOf('\t');
+  if (tab === -1) {
+    return false; // Marker lines carry no path.
+  }
+  const method = line.slice(0, tab);
+  const candidate = line.slice(tab + 1);
+  if (candidate !== outerRoot && !candidate.startsWith(`${outerRoot}${path.sep}`)) {
+    return false;
+  }
+  if (candidate === outerRoot && HOOK_META_ON_ROOT.has(method)) {
+    return false; // The guard resolving its own recorded root.
+  }
+  return true;
+}
+
+/** True when a strace `%file` line is a genuine operator-HOME touch. */
+function isStraceViolation(line: string, outerRoot: string): boolean {
+  if (!line.includes(outerRoot)) {
+    return false;
+  }
+  if (line.includes(`${outerRoot}/`)) {
+    return true; // Something strictly under the root.
+  }
+  // Bare root only: allowed when a metadata syscall names exactly it (the
+  // guard's own realpath/stat, quoted by strace) — anything else fails.
+  const esc = outerRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const metaOnRoot = new RegExp(
+    `\\b(newfstatat|statx|stat|statfs|lstat|access|faccessat|faccessat2)\\(.*?"${esc}"(?!/)`,
+  );
+  return !metaOnRoot.test(line);
+}
+
+/**
+ * Run `argv` with the mandatory fs-trace hook (plus `strace -e trace=%file`
+ * where available) and return stdout/stderr plus every genuine file touch
+ * under `outerRoot` (must stay empty — the guards' own metadata reads of
+ * the bare recorded root aside). The hook log must exist, carry the
+ * hook's load marker, and name no violating path: a child that never
+ * loaded the hook fails here instead of passing the unread criterion
+ * unverified.
  */
 function runTraced(
   argv: string[],
   opts: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs?: number },
   outerRoot: string,
 ): { status: number | null; stdout: string; stderr: string; outerPaths: string[]; traced: boolean } {
-  const traceFile = track(makeCanaryRoot('d2-trace'));
-  const traceLog = path.join(traceFile, 'trace.log');
+  if (/\s/.test(FS_TRACE_HOOK)) {
+    throw new Error(
+      `fs-trace hook path contains whitespace, NODE_OPTIONS cannot quote it: ${FS_TRACE_HOOK}`,
+    );
+  }
+  const traceDir = track(makeCanaryRoot('d2-trace'));
+  const traceLog = path.join(traceDir, 'trace.log');
+  const fsTraceLog = path.join(traceDir, 'fs-trace.log');
+  fs.writeFileSync(fsTraceLog, '', 'utf8');
+  const childEnv: NodeJS.ProcessEnv = {
+    ...opts.env,
+    D2_FS_TRACE_ROOT: outerRoot,
+    D2_FS_TRACE_LOG: fsTraceLog,
+    NODE_OPTIONS: [opts.env.NODE_OPTIONS, `--require ${FS_TRACE_HOOK}`].filter(Boolean).join(' '),
+  };
   const traced = straceAvailable();
   const result = traced
     ? spawnSync('strace', ['-f', '-e', 'trace=%file', '-o', traceLog, ...argv], {
         encoding: 'utf8',
-        env: opts.env,
+        env: childEnv,
         cwd: opts.cwd,
         timeout: opts.timeoutMs ?? 120_000,
       })
     : spawnSync(argv[0], argv.slice(1), {
         encoding: 'utf8',
-        env: opts.env,
+        env: childEnv,
         cwd: opts.cwd,
         timeout: opts.timeoutMs ?? 120_000,
       });
-  let outerPaths: string[] = [];
+  const outerPaths: string[] = [];
   if (traced) {
     try {
       const log = fs.readFileSync(traceLog, 'utf8');
-      outerPaths = log.split('\n').filter((line) => line.includes(outerRoot));
+      for (const line of log.split('\n')) {
+        if (line && isStraceViolation(line, outerRoot)) {
+          outerPaths.push(line);
+        }
+      }
     } catch {
-      outerPaths = [`(could not read strace log at ${traceLog})`];
+      outerPaths.push(`(could not read strace log at ${traceLog})`);
     }
+  }
+  try {
+    const hookLog = fs.readFileSync(fsTraceLog, 'utf8');
+    if (!hookLog.includes('#hook-loaded')) {
+      outerPaths.push('(fs-trace hook never loaded in the child — unread criterion unverified)');
+    }
+    for (const line of hookLog.split('\n')) {
+      if (line && isHookViolation(line, outerRoot)) {
+        outerPaths.push(line);
+      }
+    }
+  } catch {
+    outerPaths.push(`(could not read fs-trace log at ${fsTraceLog})`);
   }
   return {
     status: result.status,
@@ -293,7 +391,7 @@ describe('D2 private HOME and config roots', () => {
         expect(run.stdout).toContain('Cursor connection: no-entry');
         expect(run.stdout).toContain('Muse connection: no-entry');
       }
-      // … without a single file syscall under the operator HOME …
+      // … without a single genuine file touch under the operator HOME …
       expect(run.outerPaths).toEqual([]);
       // … and without changing a byte.
       expectOuterIntact(outer);
