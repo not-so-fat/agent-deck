@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { assertTestOwnedPath } from '@agent-deck/shared';
+
 export const MENUBAR_PLUGIN_NAME = 'agent-deck.3s.sh';
 
 export const SWIFTBAR_FALLBACK_PLUGIN_DIR = path.join(
@@ -65,7 +67,11 @@ export function resolveSwiftBarPluginDir(): {
 } {
   const envDir = process.env.AGENT_DECK_SWIFTBAR_DIR?.trim();
   if (envDir) {
-    return { dir: envDir, source: 'env' };
+    // Reject an override escaping into the operator HOME before any I/O (NOT-801 D1).
+    return {
+      dir: assertTestOwnedPath('AGENT_DECK_SWIFTBAR_DIR', envDir, { allowOutsideTmpdir: true }),
+      source: 'env',
+    };
   }
 
   try {

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { assertTestOwnedPath } from '@agent-deck/shared';
+
 export function agentDeckHome(): string {
   return process.env.AGENT_DECK_HOME?.trim() || path.join(os.homedir(), '.agent-deck');
 }
@@ -36,7 +38,8 @@ export function updateStatePath(): string {
 export function localBinDir(): string {
   const override = process.env.AGENT_DECK_LOCAL_BIN?.trim();
   if (override) {
-    return override;
+    // Reject an override escaping into the operator HOME before any I/O (NOT-801 D1).
+    return assertTestOwnedPath('AGENT_DECK_LOCAL_BIN', override, { allowOutsideTmpdir: true });
   }
   return path.join(os.homedir(), '.local', 'bin');
 }

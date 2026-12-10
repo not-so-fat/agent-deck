@@ -1,11 +1,14 @@
 import path from 'node:path';
 import { defineConfig } from 'vitest/config';
-import { useIsolatedAgentDeckHome, useUnreachableDeckPorts } from '../../scripts/vitest/test-home.mjs';
+import { normalizeTestProcessEnv } from '../../scripts/vitest/test-env.mjs';
 
-// Fresh store root per run — tests must never write into the real ~/.agent-deck.
-const agentDeckHome = useIsolatedAgentDeckHome('backend');
-// No test may reach the developer's own deck through a default port.
-const deckPorts = useUnreachableDeckPorts();
+// Deterministic baseline (NOT-801 D1/D2): NODE_ENV=test, inherited
+// AGENT_DECK_*/Git/tmux overrides scrubbed, suite-owned HOME/XDG/client
+// roots, an isolated store, and unreachable deck ports.
+const testEnv = normalizeTestProcessEnv('backend', {
+  AGENT_DECK_MCP_SKIP_DECK_HEADER: '1',
+  AGENT_DECK_MCP_SKIP_ADMIN_CHECK: '1',
+});
 
 export default defineConfig({
   test: {
@@ -18,12 +21,8 @@ export default defineConfig({
     testTimeout: 20000,
     hookTimeout: 20000,
     globalSetup: [path.resolve(__dirname, '../../scripts/vitest/global-setup.mjs')],
-    env: {
-      AGENT_DECK_HOME: agentDeckHome,
-      ...deckPorts,
-      AGENT_DECK_MCP_SKIP_DECK_HEADER: '1',
-      AGENT_DECK_MCP_SKIP_ADMIN_CHECK: '1',
-    },
+    setupFiles: [path.resolve(__dirname, '../../scripts/vitest/setup.mjs')],
+    env: testEnv,
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],

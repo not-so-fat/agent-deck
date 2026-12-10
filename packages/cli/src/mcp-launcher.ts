@@ -18,6 +18,7 @@ import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_PLAYBOOK_PIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
+  assertTestOwnedPath,
   formatPlaybookPin,
   normalizePlaybookPin,
 } from '@agent-deck/shared';
@@ -76,9 +77,18 @@ export function parseLaunchHeaders(headers: string[]): Record<string, string> {
 export const NO_ASSIGNMENT_MESSAGE =
   '[agent-deck] No deck assigned — run `agent-deck use <deck>` in this folder.';
 
+/** Workspace override, rejected before any I/O when it escapes test-owned storage. */
+export function resolveWorkspaceOverride(): string {
+  const override = process.env.AGENT_DECK_WORKSPACE?.trim();
+  if (!override) {
+    return path.resolve(process.cwd());
+  }
+  return assertTestOwnedPath('AGENT_DECK_WORKSPACE', override, { allowOutsideTmpdir: true });
+}
+
 /** Resolve launch headers from the folder assignment (migrating v2/Keychain → v3). */
 export async function resolveMcpLaunchPlan(
-  workspaceRoot = path.resolve(process.env.AGENT_DECK_WORKSPACE?.trim() || process.cwd()),
+  workspaceRoot = resolveWorkspaceOverride(),
   endpoint: McpEndpoint = {
     host: process.env.AGENT_DECK_HOST ?? '127.0.0.1',
     mcpPort: Number(process.env.AGENT_DECK_MCP_PORT ?? '1110'),
@@ -218,7 +228,7 @@ export async function runMcpLaunch(): Promise<number> {
     currentVersion: readCurrentManagedVersion(),
   });
 
-  const workspaceRoot = path.resolve(process.env.AGENT_DECK_WORKSPACE?.trim() || process.cwd());
+  const workspaceRoot = resolveWorkspaceOverride();
   const host = process.env.AGENT_DECK_HOST ?? '127.0.0.1';
   const mcpPort = Number(process.env.AGENT_DECK_MCP_PORT ?? '1110');
   const endpoint: McpEndpoint = { host, mcpPort };

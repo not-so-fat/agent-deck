@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
+  assertTestOwnedPath,
 } from '@agent-deck/shared';
 import { readAssignment } from './assignment';
 import { isTcpPortOpen, listListeningPids, probeAgentDeck } from './ports';
@@ -217,7 +218,11 @@ export async function runDebugMcp(): Promise<number> {
   const backendPort = readCliBackendPort();
   const mcpPort = parseCliMcpPort(process.env.AGENT_DECK_MCP_PORT);
   const mcpUrl = `http://${host}:${mcpPort}`;
-  const workspaceRoot = path.resolve(process.env.AGENT_DECK_WORKSPACE?.trim() || process.cwd());
+  const workspaceOverride = process.env.AGENT_DECK_WORKSPACE?.trim();
+  // Reject an override escaping into the operator HOME before any I/O (NOT-801 D1).
+  const workspaceRoot = workspaceOverride
+    ? assertTestOwnedPath('AGENT_DECK_WORKSPACE', workspaceOverride, { allowOutsideTmpdir: true })
+    : path.resolve(process.cwd());
   const assignment = await readAssignment(workspaceRoot);
 
   console.log('Agent Deck MCP debug');
