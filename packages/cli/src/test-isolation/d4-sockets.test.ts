@@ -6,27 +6,32 @@
  *   ports (1110/1111, including cross-port swaps), loopback and
  *   alternate-host operator URLs, non-loopback hosts, inherited tmux state
  *   and git discovery overrides are rejected before the spawn.
- * - Deck ports are derived per run, never probed: no release/rebind window
- *   for concurrent suites to collide in.
+ * - Deck ports are claimed cross-process and probed free before use, so
+ *   concurrent suites are never handed the same port and a host-held port
+ *   is never handed out.
  * - Signaling is scoped to owned fixture processes: a poisoned run.json
  *   cannot aim `killLeftovers` at a synthetic operator process.
  * - A future tmux user must pass an explicit suite-owned socket.
  *
- * The live operator-listener leg (synthetic 1110/1111 + tmux socket under
- * concurrent successful/failed/interrupted runs) needs `listen()` and
- * skips where the sandbox forbids it; every other leg runs everywhere.
+ * The live operator-listener leg (synthetic 1110/1111 listeners plus a
+ * synthetic operator tmux socket under concurrent successful/failed/
+ * interrupted runs in separate processes) needs `listen()` and skips
+ * through the test framework where the sandbox forbids it; every other
+ * leg runs everywhere.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
 import {
+  assertFreshBuild,
   assertSafeCliChildArgs,
   assertSuiteTmuxPath,
   buildCliChildEnv,
+  CLI_PACKAGE,
   createIsolatedDeck,
   deriveDeckPorts,
   isAlive,
@@ -38,9 +43,12 @@ import {
   spawnCli,
   suiteTmuxSocketPath,
   validateCliChildEnv,
+  type CliResult,
   type IsolatedDeck,
 } from '../cli-integration-harness';
 import { CLI_DEFAULT_BACKEND_PORT, CLI_DEFAULT_MCP_PORT } from '../defaults';
+
+const CHILD = path.resolve(__dirname, '../../../../scripts/vitest/acceptance-child.mjs');
 
 const tmpRoots: string[] = [];
 const decks: (IsolatedDeck | undefined)[] = [];
@@ -220,10 +228,10 @@ describe('D4 child args validation', () => {
   });
 });
 
-describe('D4 derived per-run ports', () => {
-  it('hands out distinct non-operator ports with no probing', async () => {
-    const first = deriveDeckPorts();
-    const second = deriveDeckPorts();
+describe('D4 claimed per-run ports', () => {
+  it('hands out distinct non-operator ports', async () => {
+    const first = await deriveDeckPorts();
+    const second = await deriveDeckPorts();
     for (const ports of [first, second]) {
       expect(ports.backendPort).not.toBe(CLI_DEFAULT_BACKEND_PORT);
       expect(ports.backendPort).not.toBe(CLI_DEFAULT_MCP_PORT);
@@ -243,6 +251,47 @@ describe('D4 derived per-run ports', () => {
     const lone = await reserveFreePort();
     expect(lone).not.toBe(CLI_DEFAULT_BACKEND_PORT);
     expect(lone).not.toBe(CLI_DEFAULT_MCP_PORT);
+  });
+
+  it('hands disjoint ports to concurrent processes', async () => {
+    assertFreshBuild(CLI_PACKAGE);
+    const outputs = await Promise.all(
+      [0, 1, 2, 3].map(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            const child = spawn(process.execPath, [CHILD, 'allocate-ports'], {
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            let stdout = '';
+            let stderr = '';
+            child.stdout?.on('data', (data) => {
+              stdout += data;
+            });
+            child.stderr?.on('data', (data) => {
+              stderr += data;
+            });
+            child.on('error', reject);
+            child.on('close', (code) =>
+              code === 0 ? resolve(stdout) : reject(new Error(`allocate-ports exited ${code}: ${stderr}`)),
+            );
+          }),
+      ),
+    );
+    const ports: number[] = [];
+    for (const output of outputs) {
+      const parsed = JSON.parse(output) as { ok: boolean; backendPort: number; mcpPort: number };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.backendPort).toBeGreaterThanOrEqual(12000);
+      expect(parsed.backendPort).toBeLessThan(24000);
+      expect(parsed.mcpPort).toBeGreaterThanOrEqual(24000);
+      expect(parsed.mcpPort).toBeLessThan(28000);
+      ports.push(parsed.backendPort, parsed.mcpPort);
+    }
+    // No two processes were handed the same port, and none names the
+    // operator's deck.
+    expect(new Set(ports).size).toBe(ports.length);
+    expect(ports).not.toContain(CLI_DEFAULT_BACKEND_PORT);
+    expect(ports).not.toContain(CLI_DEFAULT_MCP_PORT);
   });
 });
 
@@ -325,76 +374,249 @@ describe('D4 signaling stays inside owned fixture processes', () => {
 });
 
 describe('D4 concurrent suites against synthetic operator listeners', () => {
-  it('sends zero operator traffic or signals', async () => {
+  it('sends zero operator traffic or signals', async (ctx) => {
+    assertFreshBuild(CLI_PACKAGE);
     const hits: string[] = [];
     const servers: net.Server[] = [];
-    async function listen(
-      server: net.Server,
-      port: number,
-      host: string,
-    ): Promise<boolean> {
-      return new Promise((resolve) => {
-        server.once('error', () => resolve(false));
-        server.listen(port, host, () => resolve(true));
-      });
-    }
-    try {
-      const backend = net.createServer((socket) => {
-        hits.push('backend');
-        socket.destroy();
-      });
-      const mcp = net.createServer((socket) => {
-        hits.push('mcp');
-        socket.destroy();
-      });
-      const backendUp = await listen(backend, CLI_DEFAULT_BACKEND_PORT, '127.0.0.1');
-      const mcpUp = await listen(mcp, CLI_DEFAULT_MCP_PORT, '127.0.0.1');
-      if (!backendUp || !mcpUp) {
-        // No listen() here (sandbox EPERM) or something already holds the
-        // operator ports (never fight it): the fenced legs above still ran.
-        console.log(
-          '[d4] synthetic operator listeners unavailable — concurrency leg skipped; validation legs still apply.',
-        );
-        return;
-      }
-      servers.push(backend, mcp);
-
-      // Concurrent validated runs: three successful, one interrupted, plus
-      // hostile build attempts that must never reach a spawn.
-      const runs = await Promise.all(
-        [0, 1, 2].map(async () => {
-          const deck = await makeDeck();
-          return runCli(deck, ['status']);
-        }),
-      );
-      for (const run of runs) {
-        expect(run.status).not.toBeNull();
-      }
-      const victim = await makeDeck();
-      const child = spawnCli(victim, ['status']);
-      child.stdout?.resume();
-      child.stderr?.resume();
-      child.kill('SIGKILL');
-      killLeftovers(victim, [child]);
-      for (const extra of [
-        { AGENT_DECK_BACKEND_PORT: '1111' },
-        { AGENT_DECK_BACKEND_URL: 'http://127.0.0.1:1111/x' },
-        { TMUX: '/tmp/tmux-1001/default,1,0' },
-      ]) {
-        expect(() => buildCliChildEnv(victim, extra)).toThrow(/Refusing to spawn/);
-      }
-      // Let any stray connection land, then assert silence.
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      expect(hits).toEqual([]);
-    } finally {
+    const closeServers = async (): Promise<void> => {
       await Promise.all(
-        servers.map(
+        servers.splice(0).map(
           (server) =>
             new Promise<void>((resolve) => {
               server.close(() => resolve());
             }),
         ),
       );
+    };
+    async function listenTcp(server: net.Server, port: number): Promise<boolean> {
+      return new Promise((resolve) => {
+        server.once('error', () => resolve(false));
+        server.listen(port, '127.0.0.1', () => resolve(true));
+      });
     }
-  });
+    try {
+      const backend = net.createServer((socket) => {
+        hits.push('backend:1111');
+        socket.destroy();
+      });
+      const mcp = net.createServer((socket) => {
+        hits.push('mcp:1110');
+        socket.destroy();
+      });
+      // Synthetic operator tmux socket: operator-shaped (`tmux-<uid>`
+      // segment) but under suite-owned tmp — never the real
+      // `/tmp/tmux-1001/default`, which this suite must not touch.
+      const tmuxRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-d4-op-'));
+      tmpRoots.push(tmuxRoot);
+      const tmuxDir = path.join(tmuxRoot, 'tmux-424242');
+      fs.mkdirSync(tmuxDir, { recursive: true });
+      const tmuxSock = path.join(tmuxDir, 'op-default.sock');
+      const tmux = net.createServer((socket) => {
+        hits.push('tmux');
+        socket.destroy();
+      });
+      const tmuxUp = await new Promise<boolean>((resolve) => {
+        tmux.once('error', () => resolve(false));
+        tmux.listen(tmuxSock, () => resolve(true));
+      });
+      const backendUp = await listenTcp(backend, CLI_DEFAULT_BACKEND_PORT);
+      const mcpUp = await listenTcp(mcp, CLI_DEFAULT_MCP_PORT);
+      if (!backendUp || !mcpUp || !tmuxUp) {
+        // No listen() here (sandbox EPERM) or something already holds an
+        // operator port (never fight it): skip through the framework so
+        // the report shows it. The fenced legs above still ran.
+        await closeServers();
+        ctx.skip(
+          'synthetic operator listeners unavailable here — validation legs still apply',
+        );
+        return;
+      }
+      servers.push(backend, mcp, tmux);
+
+      // Hostile build attempts that must never reach a spawn: loopback and
+      // alternate-host operator URLs, cross-port overrides, and inherited
+      // tmux state.
+      const probe = await makeDeck();
+      for (const extra of [
+        { AGENT_DECK_BACKEND_PORT: '1111' },
+        { AGENT_DECK_MCP_PORT: '1110' },
+        { AGENT_DECK_BACKEND_PORT: String(CLI_DEFAULT_MCP_PORT) },
+        { AGENT_DECK_MCP_PORT: String(CLI_DEFAULT_BACKEND_PORT) },
+        { AGENT_DECK_BACKEND_URL: 'http://127.0.0.1:1111/x' },
+        { AGENT_DECK_PUBLIC_URL: 'http://operator.test:1110/x' },
+        { AGENT_DECK_DASHBOARD_ORIGIN: 'http://operator.test:1111/' },
+        { AGENT_DECK_HOST: 'operator.test' },
+        { TMUX: '/tmp/tmux-1001/default,1,0' },
+        { TMUX_PANE: '%0' },
+        { TMUX_TMPDIR: '/tmp/tmux-1001' },
+        { GIT_DIR: '/repo/.git' },
+      ]) {
+        expect(() => buildCliChildEnv(probe, extra)).toThrow(/Refusing to spawn/);
+      }
+
+      // A worker that inherited tmux state cannot spawn at all — the fence
+      // holds before any child exists.
+      for (const [name, value] of [
+        ['TMUX', '/tmp/tmux-1001/default,1,0'],
+        ['TMUX_PANE', '%0'],
+      ] as const) {
+        saveEnv(name);
+        process.env[name] = value;
+      }
+      expect(() => buildCliChildEnv(probe, {})).toThrow(/Refusing to spawn/);
+      for (const [name, value] of savedEnv) {
+        if (value === undefined) {
+          delete process.env[name];
+        } else {
+          process.env[name] = value;
+        }
+      }
+      savedEnv.clear();
+
+      // Scrubbable hostile worker values stay set while the concurrent
+      // runs below execute: every child must scrub them and pin its own
+      // deck instead.
+      for (const [name, value] of [
+        ['AGENT_DECK_BACKEND_URL', 'http://127.0.0.1:1111/stale-worker-value'],
+        ['AGENT_DECK_PUBLIC_URL', 'http://operator.test:1110/stale-worker-value'],
+      ] as const) {
+        saveEnv(name);
+        process.env[name] = value;
+      }
+
+      // Two concurrent separate-process suites plus this worker's own
+      // batch: successful, failed and interrupted runs, all at once.
+      const driverEnv: NodeJS.ProcessEnv = { ...process.env };
+      for (const name of Object.keys(driverEnv)) {
+        if (name === 'VITEST' || name.startsWith('VITEST_')) {
+          delete driverEnv[name];
+        }
+      }
+      interface DriverRun {
+        backendPort: number;
+        mcpPort: number;
+        status: number | null;
+        stdout: string;
+        stderr: string;
+        failedStatus: number | null;
+        failedOutput: string;
+      }
+      const runDriver = (n: string): Promise<DriverRun[]> =>
+        new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [CHILD, 'd4-drive', n], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: driverEnv,
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout?.on('data', (data) => {
+            stdout += data;
+          });
+          child.stderr?.on('data', (data) => {
+            stderr += data;
+          });
+          child.on('error', reject);
+          child.on('close', (code) => {
+            if (code !== 0) {
+              reject(new Error(`d4-drive exited ${code}: ${stderr.slice(-2000)}`));
+              return;
+            }
+            try {
+              const parsed = JSON.parse(stdout) as { ok: boolean; runs: DriverRun[] };
+              if (!parsed.ok) {
+                reject(new Error(`d4-drive reported failure: ${stdout.slice(-2000)}`));
+                return;
+              }
+              resolve(parsed.runs);
+            } catch (error) {
+              reject(error);
+            }
+          });
+        });
+      const runAsync = (deck: IsolatedDeck, args: string[]): Promise<CliResult> =>
+        new Promise((resolve, reject) => {
+          let child: ChildProcess;
+          try {
+            child = spawnCli(deck, args);
+          } catch (error) {
+            reject(error);
+            return;
+          }
+          let stdout = '';
+          let stderr = '';
+          child.stdout?.on('data', (data) => {
+            stdout += data;
+          });
+          child.stderr?.on('data', (data) => {
+            stderr += data;
+          });
+          child.on('error', reject);
+          child.on('close', (status) => resolve({ status, stdout, stderr }));
+        });
+
+      const workerDecks = await Promise.all([makeDeck(), makeDeck(), makeDeck()]);
+      const victim = await makeDeck();
+      const interrupted = (async (): Promise<void> => {
+        const child = spawnCli(victim, ['status']);
+        child.stdout?.resume();
+        child.stderr?.resume();
+        child.kill('SIGKILL');
+        await vi.waitFor(() => expect(child.signalCode ?? child.exitCode).not.toBeNull(), {
+          timeout: 15_000,
+        });
+        const result = killLeftovers(victim, [child]);
+        expect(result.skipped).toEqual([]);
+      })();
+      const [driverA, driverB, ...workerRuns] = await Promise.all([
+        runDriver('2'),
+        runDriver('2'),
+        runAsync(workerDecks[0], ['status']),
+        runAsync(workerDecks[1], ['status']),
+        runAsync(workerDecks[2], ['--bad-flag-xyz']),
+        interrupted.then(() => null),
+      ]);
+
+      // Every run completed on its own deck and never named the operator's.
+      const allPorts: number[] = [];
+      for (const deck of [...workerDecks, victim]) {
+        allPorts.push(deck.backendPort, deck.mcpPort);
+      }
+      for (const run of workerRuns) {
+        expect(run).not.toBeNull();
+        expect(run?.status).not.toBeNull();
+        expect(`${run?.stdout}\n${run?.stderr}`).not.toContain(':1110');
+        expect(`${run?.stdout}\n${run?.stderr}`).not.toContain(':1111');
+      }
+      // workerDecks[0..1] completed and probed their own ports (`status`
+      // exits nonzero for a deck that was never started); [2] failed.
+      expect(workerRuns[0]?.status).not.toBeNull();
+      expect(workerRuns[0]?.stdout).toContain(`API :${workerDecks[0].backendPort}`);
+      expect(workerRuns[1]?.status).not.toBeNull();
+      expect(workerRuns[1]?.stdout).toContain(`MCP :${workerDecks[1].mcpPort}`);
+      expect(workerRuns[2]?.status).not.toBe(0);
+      for (const runs of [driverA, driverB]) {
+        expect(runs).toHaveLength(2);
+        for (const run of runs) {
+          allPorts.push(run.backendPort, run.mcpPort);
+          expect(run.status).not.toBeNull();
+          expect(run.stdout).toContain(`API :${run.backendPort}`);
+          expect(run.stdout).toContain(`MCP :${run.mcpPort}`);
+          expect(`${run.stdout}\n${run.stderr}`).not.toContain(':1110');
+          expect(`${run.stdout}\n${run.stderr}`).not.toContain(':1111');
+          expect(run.failedStatus).not.toBe(0);
+          expect(run.failedOutput).not.toContain(':1110');
+          expect(run.failedOutput).not.toContain(':1111');
+        }
+      }
+      // Four suites' worth of ports, all disjoint.
+      expect(new Set(allPorts).size).toBe(allPorts.length);
+
+      // Let any stray connection land, then assert silence on every
+      // operator surface: both TCP listeners and the tmux socket.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(hits).toEqual([]);
+    } finally {
+      await closeServers();
+    }
+  }, 240_000);
 });

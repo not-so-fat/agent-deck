@@ -1,13 +1,25 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { assertRealDeckSurvived, readRealDeckPids } from './real-deck-canary.mjs';
 import { CLI_DEFAULT_BACKEND_PORT, CLI_DEFAULT_MCP_PORT } from './deck-default-ports.mjs';
 import { assertSharedBuildGuardsRealStore } from './shared-build-guard.mjs';
-import { TEST_HOME_PREFIX } from './test-home.mjs';
+import {
+  TEST_HOME_PREFIX,
+  TEST_RUN_TOKEN_ENV_VAR,
+  ownsTestHome,
+  reapStaleTestStores,
+  readOwnerMarker,
+} from './test-home.mjs';
 
-/** Only a tmpdir path this repo minted is safe to create and rm -rf. */
+/**
+ * Only a tmpdir path this repo minted is safe to create and rm -rf — and
+ * only when this run owns it (NOT-801 D2). The ownership marker (pid +
+ * random token) is written by `useIsolatedAgentDeckHome()` in this same
+ * process; a reused pid or a forged `AGENT_DECK_HOME` never verifies.
+ */
 function isolatedHome() {
   const home = process.env.AGENT_DECK_HOME;
   if (!home) {
@@ -22,6 +34,14 @@ function isolatedHome() {
   ) {
     throw new Error(
       `AGENT_DECK_HOME (${home}) is not an isolated test store; expected ${expectedParent}/${TEST_HOME_PREFIX}*.`,
+    );
+  }
+  if (!ownsTestHome(home, process.env[TEST_RUN_TOKEN_ENV_VAR])) {
+    const marker = readOwnerMarker(home);
+    throw new Error(
+      `AGENT_DECK_HOME (${home}) is not owned by this run: refusing to use it. ` +
+        `The ownership marker names pid ${marker?.pid ?? '(missing)'}; this process is ${process.pid}. ` +
+        'Teardown only removes artifacts owned by the new run.',
     );
   }
   return home;
@@ -71,7 +91,13 @@ export async function setup(ctx) {
     // Say so out loud: a check that quietly decided not to run is how NOT-138 happened.
     console.log(`[agent-deck] shared build check skipped — ${guard.reason}`);
   }
-  await fs.mkdir(isolatedHome(), { recursive: true });
+  const home = isolatedHome();
+  await fs.mkdir(home, { recursive: true });
+  // Ownership-checked recovery of interrupted runs: stale suite roots whose
+  // owner is provably dead are removed; anything else is left alone.
+  for (const removed of reapStaleTestStores(home)) {
+    console.log(`[agent-deck] reaped stale test store from an interrupted run: ${removed}`);
+  }
   // Independent of how any individual test is written: if this run kills a
   // watched process, teardown says so instead of leaving a dead daemon and
   // a stuck queue for someone to discover hours later. The real deck itself
@@ -89,6 +115,10 @@ export async function teardown() {
   if (process.env.AGENT_DECK_KEEP_TEST_HOME === '1') {
     // Debugging aid: inspect what the run wrote instead of dropping it.
     console.log(`[agent-deck] keeping test store at ${home}`);
+    return;
+  }
+  // Ownership was verified above: this rm only removes this run's own store.
+  if (!fsSync.existsSync(home)) {
     return;
   }
   await fs.rm(home, { recursive: true, force: true });

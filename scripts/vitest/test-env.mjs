@@ -30,7 +30,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { TEST_HOME_PREFIX, useIsolatedAgentDeckHome, useUnreachableDeckPorts } from './test-home.mjs';
+import {
+  TEST_HOME_PREFIX,
+  TEST_RUN_TOKEN_ENV_VAR,
+  useIsolatedAgentDeckHome,
+  useUnreachableDeckPorts,
+} from './test-home.mjs';
 
 /**
  * D1 acceptance inventory: every `AGENT_DECK_*` name a hostile outer
@@ -117,6 +122,7 @@ export const TEST_OWNED_ENV_VARS = Object.freeze([
   'AGENT_DECK_BACKEND_PORT',
   'AGENT_DECK_MCP_PORT',
   'AGENT_DECK_TEST_ROOT',
+  'AGENT_DECK_TEST_RUN_TOKEN',
   'AGENT_DECK_TEST_OUTER_HOME',
   'AGENT_DECK_TEST_OUTER_XDG_CONFIG_HOME',
   'AGENT_DECK_TEST_OUTER_AGENT_DECK_HOME',
@@ -221,22 +227,32 @@ function mkdirQuiet(dir) {
 }
 
 /**
+ * Non-forgeable same-process re-entry marker (NOT-801 D1). An inherited
+ * `AGENT_DECK_TEST_ROOT` must never prove re-entry: a hostile launch can
+ * forge it, and the old env-sniffing check then preserved every other
+ * inherited `AGENT_DECK_*` and derived HOME from the forged home. Only a
+ * previous `normalizeTestProcessEnv()` call *in this process* counts.
+ */
+let normalizedFixture = null;
+
+/**
  * Normalize the main test process before anything else runs. Call from
  * vitest.config.ts (first statement) and pass the return value into
  * `test.env` so workers start from the same fixture values.
  *
  * Idempotent: a second call in the same process returns the existing
- * fixture instead of recording the suite roots as "outer" roots.
+ * fixture instead of recording the suite roots as "outer" roots. A fresh
+ * process always scrubs first — even when it inherits a forged
+ * `AGENT_DECK_TEST_ROOT` — and mints a new suite.
  */
 export function normalizeTestProcessEnv(pkg, extraFixture = {}) {
-  const existing = process.env[TEST_ROOT_ENV_VAR];
-  if (existing) {
+  if (normalizedFixture) {
     // Same-process re-entry (the config was loaded twice): keep the
     // recorded suite, but still drop any non-fixture overrides so a
     // nested run cannot inherit hostile values through the parent suite.
     scrubWorkerEnv();
     Object.assign(process.env, extraFixture);
-    return { ...workerFixtureEnv(existing), ...extraFixture };
+    return { ...normalizedFixture, ...extraFixture };
   }
 
   // Record-then-overwrite: the guards need the operator roots after `HOME`
@@ -301,10 +317,11 @@ export function normalizeTestProcessEnv(pkg, extraFixture = {}) {
   // package can pin behavior its suites rely on).
   Object.assign(process.env, extraFixture);
 
-  return {
+  normalizedFixture = {
     AGENT_DECK_HOME: agentDeckHome,
     ...deckPorts,
     [TEST_ROOT_ENV_VAR]: suite.suiteRoot,
+    [TEST_RUN_TOKEN_ENV_VAR]: process.env[TEST_RUN_TOKEN_ENV_VAR],
     [OUTER_HOME_ENV_VAR]: recordedOuterHome,
     ...(recordedOuterXdg ? { [OUTER_XDG_CONFIG_ENV_VAR]: recordedOuterXdg } : {}),
     ...(recordedOuterDeckHome ? { [OUTER_AGENT_DECK_HOME_ENV_VAR]: recordedOuterDeckHome } : {}),
@@ -317,6 +334,7 @@ export function normalizeTestProcessEnv(pkg, extraFixture = {}) {
     NODE_ENV: 'test',
     ...extraFixture,
   };
+  return { ...normalizedFixture };
 }
 
 /** Fixture env a worker derives when the main process already normalized. */
@@ -325,6 +343,7 @@ export function workerFixtureEnv(agentDeckHome) {
   return {
     AGENT_DECK_HOME: agentDeckHome,
     [TEST_ROOT_ENV_VAR]: suite.suiteRoot,
+    [TEST_RUN_TOKEN_ENV_VAR]: process.env[TEST_RUN_TOKEN_ENV_VAR],
     HOME: suite.home,
     XDG_CONFIG_HOME: suite.xdgConfigHome,
     XDG_DATA_HOME: suite.xdgDataHome,

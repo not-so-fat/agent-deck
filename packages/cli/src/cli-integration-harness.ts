@@ -1,4 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -86,8 +87,7 @@ export interface IsolatedDeck {
 }
 
 export async function createIsolatedDeck(prefix: string): Promise<IsolatedDeck> {
-  // Async for call-site compatibility; the ports are derived, never probed.
-  const { backendPort, mcpPort } = deriveDeckPorts();
+  const { backendPort, mcpPort } = await deriveDeckPorts();
   return { home: fs.mkdtempSync(path.join(os.tmpdir(), prefix)), backendPort, mcpPort };
 }
 
@@ -102,40 +102,176 @@ export function removeIsolatedDeck(deck: IsolatedDeck | undefined): void {
 }
 
 /**
- * Per-run deck ports, derived — never probed (NOT-801 D4). A bind-then-release
- * reservation has a release/rebind window in which a concurrent suite can
- * claim the same port and the two runs then stop each other's decks. These
- * come from the pid plus a per-process counter instead, in ranges outside
- * the ephemeral span and far from the operator's 1110/1111, so concurrent
- * suites cannot collide unless pids alias modulo the span — and a clash
- * there fails loudly as a port conflict, never silently.
+ * Cross-process port claims (NOT-801 D4). Pure pid+counter derivation lets
+ * two suites — or a suite and a host service — own the same port, and two
+ * processes collide whenever pids alias modulo the span. Every allocated
+ * port is therefore claimed with an atomic file *and* probed for a live
+ * listener before it is handed out:
+ * - the claim serializes concurrent suites: a port one live suite holds is
+ *   never handed to another (a dead owner's claim is reclaimed);
+ * - the probe rejects ports a host service already holds.
+ *
+ * The probe itself is bind-then-release, but the claim stays held until
+ * the process exits, so no second *suite* can take the port in the window;
+ * a host service racing the child's bind can only fail loudly as
+ * EADDRINUSE in that child, never silently cross-talk decks.
  */
-let deckPortCounter = 0;
+const PORT_CLAIM_DIRNAME = 'agent-deck-test-port-claims';
 
-export function deriveDeckPorts(): { backendPort: number; mcpPort: number } {
-  // Clear of the ephemeral span on Linux (32768+) and macOS (49152+), of
-  // well-known ports, and of the operator's 1110/1111.
-  const backendSpan = 12000;
-  const mcpSpan = 4000;
-  const slot = process.pid + deckPortCounter;
-  deckPortCounter += 1;
-  const backendPort = 12000 + (slot % backendSpan);
-  const mcpPort = 24000 + (slot % mcpSpan);
-  for (const port of [backendPort, mcpPort]) {
-    if (port === CLI_DEFAULT_BACKEND_PORT || port === CLI_DEFAULT_MCP_PORT) {
-      throw new Error(`derived test port ${port} aliases the operator deck — refusing to use it`);
-    }
+function portClaimPath(port: number): string {
+  return path.join(os.tmpdir(), PORT_CLAIM_DIRNAME, `${port}.json`);
+}
+
+function isClaimOwnerAlive(pid: unknown): boolean {
+  if (!Number.isInteger(pid) || (pid as number) <= 0) {
+    return false;
   }
-  return { backendPort, mcpPort };
+  try {
+    process.kill(pid as number, 0);
+    return true;
+  } catch (error) {
+    // EPERM means it exists but belongs to someone else — still alive.
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+const heldPortClaims = new Set<number>();
+let portClaimCleanupArmed = false;
+
+function trackPortClaim(port: number): void {
+  heldPortClaims.add(port);
+  if (portClaimCleanupArmed) {
+    return;
+  }
+  portClaimCleanupArmed = true;
+  // Best effort: a crash leaves the file behind and the next contender
+  // reclaims it once this pid is dead.
+  process.once('exit', () => {
+    for (const claimed of heldPortClaims) {
+      try {
+        fs.rmSync(portClaimPath(claimed));
+      } catch {
+        // Already reclaimed or removed.
+      }
+    }
+  });
+}
+
+function releasePortClaim(port: number): void {
+  heldPortClaims.delete(port);
+  try {
+    fs.rmSync(portClaimPath(port));
+  } catch {
+    // Someone else reclaimed it first, or it was never written.
+  }
 }
 
 /**
- * A port for tests that need "a free port" without a deck. Derived like
- * {@link deriveDeckPorts} (no release/rebind window); distinct from deck
- * ports handed out by this process.
+ * Atomically claim `port` for this process. False when a live suite holds
+ * it; a dead owner's claim is reclaimed. Never fails open: an
+ * unreadable claim file is treated as held.
  */
-export function reserveFreePort(): Promise<number> {
-  return Promise.resolve(deriveDeckPorts().backendPort);
+function tryClaimPort(port: number): boolean {
+  fs.mkdirSync(path.join(os.tmpdir(), PORT_CLAIM_DIRNAME), { recursive: true });
+  const payload = JSON.stringify({ pid: process.pid, claimedAt: new Date().toISOString() });
+  const claimFile = portClaimPath(port);
+  try {
+    fs.writeFileSync(claimFile, payload, { flag: 'wx' });
+    trackPortClaim(port);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+      return false;
+    }
+  }
+  try {
+    const existing = JSON.parse(fs.readFileSync(claimFile, 'utf8')) as { pid?: unknown };
+    if (!isClaimOwnerAlive(existing?.pid)) {
+      fs.rmSync(claimFile);
+      fs.writeFileSync(claimFile, payload, { flag: 'wx' });
+      trackPortClaim(port);
+      return true;
+    }
+  } catch {
+    // Lost a reclaim race, or the file is unreadable — held either way.
+  }
+  return false;
+}
+
+/**
+ * Is anything listening on `port`? True = free, false = taken. `'unknown'`
+ * when `listen()` itself is forbidden (a sandboxed runner): the claim still
+ * serializes suites, so allocation proceeds on the claim alone.
+ */
+function probePortFree(port: number): Promise<boolean | 'unknown'> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', (error: NodeJS.ErrnoException) => {
+      if (error?.code === 'EADDRINUSE') {
+        resolve(false);
+      } else if (error?.code === 'EPERM' || error?.code === 'EACCES') {
+        resolve('unknown');
+      } else {
+        // Unexpected probe failure — fail closed and try the next slot.
+        resolve(false);
+      }
+    });
+    server.listen(port, '127.0.0.1', () => {
+      server.close(() => resolve(true));
+    });
+  });
+}
+
+/**
+ * Per-run deck ports (NOT-801 D4): claimed cross-process and probed free
+ * before use, in ranges outside the ephemeral span and far from the
+ * operator's 1110/1111. Concurrent suites cannot be handed the same port,
+ * and a port a host service holds is never handed out.
+ */
+let deckPortCounter = 0;
+
+async function allocatePort(kind: 'backend' | 'mcp'): Promise<number> {
+  // Clear of the ephemeral span on Linux (32768+) and macOS (49152+), of
+  // well-known ports, and of the operator's 1110/1111.
+  const [base, span] = kind === 'backend' ? [12000, 12000] : [24000, 4000];
+  const start = process.pid + deckPortCounter + crypto.randomInt(span);
+  deckPortCounter += 1;
+  for (let attempt = 0; attempt < span; attempt += 1) {
+    const port = base + ((start + attempt) % span);
+    if (port === CLI_DEFAULT_BACKEND_PORT || port === CLI_DEFAULT_MCP_PORT) {
+      continue;
+    }
+    if (!tryClaimPort(port)) {
+      continue;
+    }
+    const probe = await probePortFree(port);
+    if (probe === false) {
+      releasePortClaim(port);
+      continue;
+    }
+    return port;
+  }
+  throw new Error(`could not allocate a test ${kind} port: every slot is claimed or taken`);
+}
+
+export async function deriveDeckPorts(): Promise<{ backendPort: number; mcpPort: number }> {
+  const backendPort = await allocatePort('backend');
+  try {
+    const mcpPort = await allocatePort('mcp');
+    return { backendPort, mcpPort };
+  } catch (error) {
+    releasePortClaim(backendPort);
+    throw error;
+  }
+}
+
+/**
+ * A port for tests that need "a free port" without a deck. Claimed and
+ * probed like {@link deriveDeckPorts}; the claim stays held so no other
+ * suite takes it while the caller binds.
+ */
+export async function reserveFreePort(): Promise<number> {
+  return allocatePort('backend');
 }
 
 /**

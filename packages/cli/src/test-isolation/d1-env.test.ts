@@ -14,7 +14,10 @@
  * environment (every inventory name set to a canary path, fake endpoint
  * or fake secret, plus hostile `NODE_ENV`, `GIT_*`, tmux and `HOME`) and
  * assert the worker starts from the prescribed baseline while every
- * canary stays byte-identical. The in-worker cases below make the same
+ * canary stays byte-identical. The hostile-launch cases go further and
+ * run the real `vitest` and `turbo` entry points under the same
+ * hostility, so runner/config/global-setup behavior is verified — not
+ * just the normalization helper. The in-worker cases below make the same
  * baseline hold for the suite itself, however it was launched.
  */
 import { afterEach, describe, expect, it } from 'vitest';
@@ -24,6 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { TEST_ENV_INVENTORY } from '../../../../scripts/vitest/test-env.mjs';
+import { ownsTestHome } from '../../../../scripts/vitest/test-home.mjs';
 import {
   expectCanaryAbsent,
   expectCanaryIntact,
@@ -33,6 +37,7 @@ import {
 } from '../../../../scripts/vitest/canary.mjs';
 
 const CHILD = path.resolve(__dirname, '../../../../scripts/vitest/acceptance-child.mjs');
+const ROOT = path.resolve(__dirname, '../../../..');
 
 const PORT_NAMES = new Set(['AGENT_DECK_BACKEND_PORT', 'AGENT_DECK_MCP_PORT', 'AGENT_DECK_PORT']);
 const URL_NAMES = new Set([
@@ -112,12 +117,14 @@ function canaryValueFor(name: string, fixture: Fixture): string {
 
 function hostileEnv(nodeEnv: string, fixture: Fixture): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  // A fresh outer shell carries hostile Deck overrides but none of this
-  // worker's suite markers: without this the child would treat the spawn
-  // as a same-process re-entry and keep the worker's suite.
+  // De-nesting, not de-hostiling: a fresh outer shell carries hostile Deck
+  // overrides but none of this worker's suite markers or Vitest worker
+  // state. Forged markers are covered separately — see hostileLaunchEnv
+  // and the forged-marker test, which set them instead of deleting them.
   for (const name of Object.keys(env)) {
     if (
       name === 'AGENT_DECK_TEST_ROOT' ||
+      name === 'AGENT_DECK_TEST_RUN_TOKEN' ||
       name.startsWith('AGENT_DECK_TEST_OUTER_') ||
       name === 'VITEST' ||
       name.startsWith('VITEST_')
@@ -161,16 +168,59 @@ function runChild(mode: string, env: NodeJS.ProcessEnv, arg?: string): Record<st
   const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
   expect(parsed.ok).toBe(true);
   // The probe normalized its own suite root (no global setup runs there to
-  // tear it down): remove what the child owned, nothing else.
+  // tear it down): remove what the child owned — ownership-verified by the
+  // run token it reported — and nothing else.
   const childHome = (parsed.env as Record<string, string> | undefined)?.AGENT_DECK_HOME;
-  if (
-    childHome &&
-    path.dirname(path.resolve(childHome)) === path.resolve(os.tmpdir()) &&
-    path.basename(childHome).startsWith('agent-deck-test-acceptance-')
-  ) {
+  const childToken = parsed.runToken;
+  if (childHome) {
+    if (
+      typeof childToken !== 'string' ||
+      path.dirname(path.resolve(childHome)) !== path.resolve(os.tmpdir()) ||
+      !path.basename(childHome).startsWith('agent-deck-test-acceptance-') ||
+      !ownsTestHome(childHome, childToken)
+    ) {
+      throw new Error(`refusing to clean a suite root this run cannot prove the child owned: ${childHome}`);
+    }
     fs.rmSync(childHome, { recursive: true, force: true });
   }
   return parsed;
+}
+
+/**
+ * A hostile *launch*: the full inventory plus forged suite markers, the way
+ * a hostile outer shell would carry them. Unlike {@link hostileEnv} this
+ * sets `AGENT_DECK_TEST_ROOT` instead of deleting it — the old harness
+ * treated any inherited marker as same-process re-entry and preserved
+ * every other inherited override.
+ */
+function hostileLaunchEnv(nodeEnv: string, fixture: Fixture): NodeJS.ProcessEnv {
+  const env = hostileEnv(nodeEnv, fixture);
+  env.AGENT_DECK_TEST_ROOT = path.join(fixture.root, 'forged-test-root');
+  env.AGENT_DECK_TEST_RUN_TOKEN = 'forged-run-token';
+  env.AGENT_DECK_TEST_OUTER_HOME = path.join(fixture.root, 'forged-outer-home');
+  env.AGENT_DECK_HOME = path.join(fixture.root, 'forged-deck-home');
+  return env;
+}
+
+function forgedPaths(env: NodeJS.ProcessEnv): string[] {
+  return [
+    env.AGENT_DECK_TEST_ROOT,
+    env.AGENT_DECK_HOME,
+    env.AGENT_DECK_TEST_OUTER_HOME,
+  ].filter((value): value is string => typeof value === 'string');
+}
+
+/** chmod-000 every canary so any direct read during the child run throws. */
+function lockCanaries(fixture: Fixture): void {
+  for (const canary of [...fixture.canaries, fixture.hosted]) {
+    fs.chmodSync(canary.path, 0o000);
+  }
+}
+
+function unlockCanaries(fixture: Fixture): void {
+  for (const canary of [...fixture.canaries, fixture.hosted]) {
+    fs.chmodSync(canary.path, 0o600);
+  }
 }
 
 function expectCanariesIntact(fixture: Fixture): void {
@@ -204,6 +254,7 @@ describe('D1 worker baseline under a hostile outer environment', () => {
           'AGENT_DECK_TEST_OUTER_HOME',
           'AGENT_DECK_TEST_OUTER_XDG_CONFIG_HOME',
           'AGENT_DECK_TEST_ROOT',
+          'AGENT_DECK_TEST_RUN_TOKEN',
         ].sort(),
       );
       expect(env.AGENT_DECK_ALLOW_REAL_HOME_IN_TESTS).toBeUndefined();
@@ -241,6 +292,37 @@ describe('D1 worker baseline under a hostile outer environment', () => {
     expect(childEnv.AGENT_DECK_KEEP_TEST_HOME).toBe('1');
     expect(childEnv.AGENT_DECK_KEEP_RUN_SCRATCH).toBeUndefined();
     expect(childEnv.AGENT_DECK_SKIP_SHARED_BUILD_CHECK).toBeUndefined();
+    expectCanariesIntact(fixture);
+  });
+
+  it('ignores a forged AGENT_DECK_TEST_ROOT and mints a fresh suite', () => {
+    const fixture = makeFixture();
+    fixtures.push(fixture);
+    const env = hostileLaunchEnv('production', fixture);
+    const report = runChild('report', env);
+    const childEnv = report.env as Record<string, string>;
+
+    // Same prescribed baseline as a marker-free launch.
+    expect(report.nodeEnv).toBe('test');
+    expect(childEnv.AGENT_DECK_BACKEND_PORT).toBe('0');
+    expect(childEnv.AGENT_DECK_MCP_PORT).toBe('0');
+    // The forged markers prove nothing: the suite is freshly minted and
+    // HOME derives from it, not from the forged home.
+    expect(childEnv.AGENT_DECK_TEST_ROOT).not.toBe(env.AGENT_DECK_TEST_ROOT);
+    expect(childEnv.AGENT_DECK_HOME).not.toBe(env.AGENT_DECK_HOME);
+    expect(path.dirname(path.resolve(childEnv.AGENT_DECK_HOME))).toBe(path.resolve(os.tmpdir()));
+    expect(path.basename(childEnv.AGENT_DECK_HOME).startsWith('agent-deck-test-')).toBe(true);
+    expect(report.home).toBe(path.join(childEnv.AGENT_DECK_HOME, 'home'));
+    expect(childEnv.AGENT_DECK_TEST_RUN_TOKEN).toBeTruthy();
+    expect(childEnv.AGENT_DECK_TEST_RUN_TOKEN).not.toBe('forged-run-token');
+    // The forged home is recorded (so guards reject escapes into it), while
+    // the forged outer recording is overwritten with the real outer HOME.
+    expect(childEnv.AGENT_DECK_TEST_OUTER_AGENT_DECK_HOME).toBe(env.AGENT_DECK_HOME);
+    expect(childEnv.AGENT_DECK_TEST_OUTER_HOME).toBe(path.join(fixture.root, 'outer-home'));
+    // Nothing was created at the forged paths and no canary was touched.
+    for (const forged of forgedPaths(env)) {
+      expectCanaryAbsent(forged);
+    }
     expectCanariesIntact(fixture);
   });
 });
@@ -299,6 +381,102 @@ describe('D1 path overrides outside test-owned storage', () => {
     expectCanaryAbsent(outside);
     expectCanariesIntact(fixture);
   });
+});
+
+describe('D1 hostile root and package launches', () => {
+  function expectLaunchPassed(
+    label: string,
+    result: { error?: Error; status: number | null; stdout: unknown; stderr: unknown },
+    fixture: Fixture,
+    env: NodeJS.ProcessEnv,
+  ): void {
+    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+    if (result.error || result.status !== 0) {
+      // eslint-disable-next-line no-console
+      console.log(`[${label}] child output tail:\n${output.slice(-6000)}`);
+    }
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(output).toContain('1 passed');
+    for (const forged of forgedPaths(env)) {
+      expectCanaryAbsent(forged);
+    }
+    expectCanariesIntact(fixture);
+  }
+
+  function runPackageProbe(pkg: string, nodeEnv: 'development' | 'production'): void {
+    const fixture = makeFixture();
+    fixtures.push(fixture);
+    const env = hostileLaunchEnv(nodeEnv, fixture);
+    const pkgDir = path.join(ROOT, 'packages', pkg);
+    const vitestBin = path.join(pkgDir, 'node_modules', '.bin', 'vitest');
+    lockCanaries(fixture);
+    let result;
+    try {
+      result = spawnSync(
+        vitestBin,
+        ['run', 'src/test-isolation/d1-hostile-launch-probe.test.ts'],
+        { cwd: pkgDir, env, encoding: 'utf8', timeout: 240_000, maxBuffer: 64 * 1024 * 1024 },
+      );
+    } finally {
+      unlockCanaries(fixture);
+    }
+    expectLaunchPassed(`d1:${pkg}:${nodeEnv}`, result, fixture, env);
+  }
+
+  it('runs the direct CLI package suite under hostile development env', () => {
+    runPackageProbe('cli', 'development');
+  }, 300_000);
+
+  it('runs the direct CLI package suite under hostile production env', () => {
+    runPackageProbe('cli', 'production');
+  }, 300_000);
+
+  it('runs the direct shared package suite under hostile production env', () => {
+    runPackageProbe('shared', 'production');
+  }, 300_000);
+
+  it('runs the direct backend package suite under hostile development env', () => {
+    runPackageProbe('backend', 'development');
+  }, 300_000);
+
+  it('runs the root turbo suite under hostile production env', () => {
+    const fixture = makeFixture();
+    fixtures.push(fixture);
+    const env = hostileLaunchEnv('production', fixture);
+    // Turbo-the-orchestrator hashes the repo with git before any package
+    // test runs; a hostile GIT_DIR breaks the orchestrator, not the test
+    // env, and is out of scope here. The direct package launches above
+    // carry the full GIT_* hostility into the real vitest entry point.
+    for (const name of Object.keys(env)) {
+      if (name.startsWith('GIT_')) {
+        delete env[name];
+      }
+    }
+    const turboBin = path.join(ROOT, 'node_modules', '.bin', 'turbo');
+    lockCanaries(fixture);
+    let result;
+    try {
+      result = spawnSync(
+        turboBin,
+        ['run', 'test', '--filter=@agent-deck/shared', '--force'],
+        { cwd: ROOT, env, encoding: 'utf8', timeout: 590_000, maxBuffer: 64 * 1024 * 1024 },
+      );
+    } finally {
+      unlockCanaries(fixture);
+    }
+    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+    if (result.error || result.status !== 0) {
+      // eslint-disable-next-line no-console
+      console.log(`[d1:turbo] child output tail:\n${output.slice(-6000)}`);
+    }
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    for (const forged of forgedPaths(env)) {
+      expectCanaryAbsent(forged);
+    }
+    expectCanariesIntact(fixture);
+  }, 600_000);
 });
 
 describe('D1 suite baseline (this worker)', () => {
