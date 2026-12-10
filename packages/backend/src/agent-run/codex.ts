@@ -42,8 +42,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 
-import { gitChildEnv } from '@agent-deck/shared';
-
 import {
   defaultWorkerHomeDir,
   formatRunPlaybookPin,
@@ -366,15 +364,32 @@ export function buildCodexArgv(args: CodexArgvArgs): string[] {
   return argv;
 }
 
+/**
+ * Env for the `git -C <dir>` probe below: discovery overrides cleared (an
+ * inherited `GIT_DIR` wins over `-C`), the ceiling passed through so
+ * no-repo fixtures stay bounded (NOT-801 D3). A local mirror of shared's
+ * `gitChildEnv()` — this module must stay dependency-free (NOT-479), so
+ * keep the cleared names in sync with `GIT_DISCOVERY_ENV_VARS`.
+ */
+function gitProbeEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  for (const name of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) {
+    delete env[name];
+  }
+  return env;
+}
+
 export function defaultIsGitRepo(cwd: string): boolean {
   try {
     const probed = spawnSync('git', ['-C', cwd, 'rev-parse', '--is-inside-work-tree'], {
       encoding: 'utf8',
       timeout: 5000,
-      // Discovery overrides cleared (an inherited GIT_DIR would win over
-      // -C); a test ceiling passes through so no-repo fixtures stay
-      // bounded (NOT-801 D3).
-      env: gitChildEnv(),
+      env: gitProbeEnv(),
     });
     return probed.status === 0 && (probed.stdout ?? '').trim() === 'true';
   } catch {
