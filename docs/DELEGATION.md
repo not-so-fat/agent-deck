@@ -229,8 +229,9 @@ When configured, every client launches as a unique transient service in the
 user systemd manager. The unit has `MemoryHigh`, `MemoryMax`, `OOMPolicy=kill`,
 and `KillMode=control-group`, so subprocesses such as simulations stay inside
 the same cap. Before the first launch Agent Deck runs a model-free probe through
-that manager and verifies `/proc/self/cgroup` is outside
-`/system.slice/agent-deck.service`; a missing user bus, invalid limit, or failed
+that manager and verifies `/proc/self/cgroup` is outside the supervisor's own
+cgroup (read from the daemon's `/proc/self/cgroup`, so it holds whether the
+service runs in `system.slice` or Agent Box's `agentdeck.slice`); a missing user bus, invalid limit, or failed
 placement rejects the run before the worker starts. The user manager therefore
 must be available to the service account (including linger where required).
 
@@ -275,6 +276,15 @@ worker cgroups and unit memory properties, the capped run's clear terminal
 error, the survivor result, and the service's unchanged active MainPID. Remove
 the fixture drop-in, restore the Agent Box supplied production limits and real
 `CODEX_BIN`, restart, and revoke the fixture grant after the proof.
+
+To prove the mechanism without restarting production, run an isolated
+fixture daemon from this checkout as a *user* service (its own `HOME`, port
+and store, with the same fixture environment) and set
+`NOT837_VPS_FIXTURE_SCOPE=user` and `NOT837_VPS_FIXTURE_SERVICE` to its unit.
+The supervisor checks then use `systemctl --user`, and every worker must sit
+outside the supervisor's own cgroup, wherever the host placed it. This does
+not replace the post-deploy check that production `agent-deck.service` keeps
+its MainPID.
 
 `NOT837_VPS_FIXTURE_URL`, `NOT837_VPS_FIXTURE_SERVICE`,
 `NOT837_VPS_FIXTURE_MEMORY_HIGH`, and `NOT837_VPS_FIXTURE_MEMORY_MAX` override

@@ -16,6 +16,12 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 const ENABLED = process.env.NOT837_VPS_MEMORY_FIXTURE === '1';
 const SERVICE = process.env.NOT837_VPS_FIXTURE_SERVICE ?? 'agent-deck.service';
+/**
+ * `system` (default) targets the installed agent-deck.service. `user` targets
+ * an isolated fixture daemon run as a user service, so the proof can run
+ * without restarting the production supervisor.
+ */
+const SCOPE = process.env.NOT837_VPS_FIXTURE_SCOPE === 'user' ? 'user' : 'system';
 const BASE_URL = process.env.NOT837_VPS_FIXTURE_URL ?? 'http://127.0.0.1:1111';
 const TOKEN = process.env.NOT837_VPS_FIXTURE_TOKEN ?? '';
 const DECK_ID = process.env.NOT837_VPS_FIXTURE_DECK_ID ?? '';
@@ -49,9 +55,19 @@ function command(commandName: string, args: string[]): string {
   return result.stdout.trim();
 }
 
+function serviceSystemctl(args: string[]): string {
+  return command('systemctl', SCOPE === 'user' ? ['--user', ...args] : args);
+}
+
+function cgroupOf(pid: number): string {
+  const match = /^0::(\/.*)$/m.exec(fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8'));
+  if (!match) throw new Error(`no unified cgroup for pid ${pid}`);
+  return match[1].trim();
+}
+
 function serviceMainPid(): number {
-  expect(command('systemctl', ['is-active', SERVICE])).toBe('active');
-  const pid = Number(command('systemctl', ['show', SERVICE, '--property=MainPID', '--value']));
+  expect(serviceSystemctl(['is-active', SERVICE])).toBe('active');
+  const pid = Number(serviceSystemctl(['show', SERVICE, '--property=MainPID', '--value']));
   expect(pid).toBeGreaterThan(1);
   return pid;
 }
@@ -63,7 +79,7 @@ function availableMemoryKib(): number {
 }
 
 function assertServiceConfiguration(): void {
-  const environment = command('systemctl', ['show', SERVICE, '--property=Environment', '--value']);
+  const environment = serviceSystemctl(['show', SERVICE, '--property=Environment', '--value']);
   expect(environment).toContain(`AGENT_DECK_WORKER_MEMORY_HIGH=${MEMORY_HIGH}`);
   expect(environment).toContain(`AGENT_DECK_WORKER_MEMORY_MAX=${MEMORY_MAX}`);
   expect(environment).toContain(`CODEX_BIN=${FIXTURE_BIN}`);
@@ -97,7 +113,15 @@ function assertServiceOwnsUrl(pid: number): void {
     }
   });
   expect(held, `${SERVICE} MainPID ${pid} does not own the listener at ${BASE_URL}`).toBe(true);
-  expect(fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8')).toContain(`/system.slice/${SERVICE}`);
+  // The MainPID sits in the service's own cgroup, wherever the host placed it
+  // (system.slice, agentdeck.slice, or the user manager for the fixture).
+  expect(cgroupOf(pid).endsWith(`/${SERVICE}`), `MainPID cgroup ${cgroupOf(pid)}`).toBe(true);
+}
+
+/** A worker cgroup is outside the supervisor: neither equal to it nor below it. */
+function expectOutsideSupervisor(workerCgroup: string, supervisorCgroup: string): void {
+  const worker = workerCgroup.replace(/^0::/, '').trim();
+  expect(worker === supervisorCgroup || worker.startsWith(`${supervisorCgroup}/`)).toBe(false);
 }
 
 async function api<T>(pathname: string, init?: RequestInit): Promise<T> {
@@ -146,7 +170,7 @@ function cgroupFromEvents(value: EventsResponse): string | undefined {
   return value.events.find((event) => event.type === 'text' && event.text?.startsWith('0::/'))?.text;
 }
 
-function unitReceipt(runId: string, workerCgroup: string): Record<string, string> {
+function unitReceipt(runId: string, workerCgroup: string, supervisorCgroup: string): Record<string, string> {
   const unit = `agent-deck-worker-${runId}.service`;
   const output = command('systemctl', [
     '--user',
@@ -163,7 +187,7 @@ function unitReceipt(runId: string, workerCgroup: string): Record<string, string
   expect(properties.ActiveState).toBe('active');
   expect(properties.ControlGroup).toBeTruthy();
   expect(workerCgroup).toContain(properties.ControlGroup);
-  expect(workerCgroup).not.toContain(`/system.slice/${SERVICE}`);
+  expectOutsideSupervisor(workerCgroup, supervisorCgroup);
   expect(Number(properties.MemoryHigh)).toBeGreaterThan(0);
   expect(Number(properties.MemoryMax)).toBeGreaterThan(Number(properties.MemoryHigh));
   return { unit, ...properties };
@@ -201,8 +225,9 @@ describe.skipIf(!ENABLED)('configured VPS worker memory containment (NOT-837)', 
       ]);
       const cappedCgroup = cgroupFromEvents(cappedStarted)!;
       const survivorCgroup = cgroupFromEvents(survivorStarted)!;
-      const cappedUnit = unitReceipt(cappedRunId, cappedCgroup);
-      const survivorUnit = unitReceipt(survivorRunId, survivorCgroup);
+      const supervisorCgroup = cgroupOf(mainPidBefore);
+      const cappedUnit = unitReceipt(cappedRunId, cappedCgroup, supervisorCgroup);
+      const survivorUnit = unitReceipt(survivorRunId, survivorCgroup, supervisorCgroup);
       expect(cappedUnit.ControlGroup).not.toBe(survivorUnit.ControlGroup);
 
       const [capped, survivor] = await Promise.all([
@@ -224,7 +249,15 @@ describe.skipIf(!ENABLED)('configured VPS worker memory containment (NOT-837)', 
       console.info(
         JSON.stringify({
           fixture: 'NOT-837',
-          supervisor: { service: SERVICE, active: true, mainPidBefore, mainPidAfter, url: BASE_URL },
+          supervisor: {
+            service: SERVICE,
+            scope: SCOPE,
+            cgroup: supervisorCgroup,
+            active: true,
+            mainPidBefore,
+            mainPidAfter,
+            url: BASE_URL,
+          },
           cappedRun: { runId: cappedRunId, state: capped.state, cgroup: cappedCgroup, unit: cappedUnit },
           concurrentRun: {
             runId: survivorRunId,
