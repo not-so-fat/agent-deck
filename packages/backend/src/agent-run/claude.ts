@@ -607,7 +607,12 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
             args: string[];
             cwd?: string;
             env: Record<string, string | undefined>;
+            signal?: AbortSignal;
           }): ChildProcessWithoutNullStreams => {
+            // A run canceled before the SDK spawned must not create its unit.
+            if (options.signal?.aborted || abortController?.signal.aborted) {
+              throw new Error('Run stopped before the worker launched');
+            }
             const launch = wrapWorkerCommand(
               options.command,
               options.args,

@@ -46,3 +46,71 @@ describe('worker memory containment', () => {
     expect(workerWasOomKilled('status=9/KILL')).toBe(false);
   });
 });
+
+describe('definitive worker unit stop (NOT-837)', () => {
+  it('re-stops a unit the manager registered after the first stop', async () => {
+    const { settleWorkerUnit } = await import('./worker-memory');
+    const stops: string[] = [];
+    const states = [true, true, false];
+    const ok = await settleWorkerUnit('agent-deck-worker-run-x.service', {
+      stop: (unit) => stops.push(unit),
+      active: () => states.shift() ?? false,
+      delayMs: 1,
+    });
+    expect(ok).toBe(true);
+    expect(stops).toHaveLength(3);
+  });
+
+  it('reports a unit that never stops', async () => {
+    const { settleWorkerUnit } = await import('./worker-memory');
+    const ok = await settleWorkerUnit('agent-deck-worker-run-y.service', {
+      stop: () => undefined,
+      active: () => true,
+      attempts: 2,
+      delayMs: 1,
+    });
+    expect(ok).toBe(false);
+  });
+});
+
+describe('isolation probe is relative to the supervisor cgroup (NOT-837)', () => {
+  it('reads the unified cgroup path', async () => {
+    const { supervisorCgroup } = await import('./worker-memory');
+    expect(supervisorCgroup('0::/agentdeck.slice/agent-deck.service\n')).toBe(
+      '/agentdeck.slice/agent-deck.service',
+    );
+    expect(supervisorCgroup('0::/\n')).toBeUndefined();
+    expect(supervisorCgroup('1:name=systemd:/x\n')).toBeUndefined();
+  });
+
+  it('fails closed without a supervisor cgroup', async () => {
+    const { verifyWorkerMemoryIsolation } = await import('./worker-memory');
+    expect(verifyWorkerMemoryIsolation({ high: '1G', max: '2G' }, null)).toEqual({
+      ok: false,
+      reason: 'cannot read the supervisor cgroup from /proc/self/cgroup',
+    });
+  });
+
+  it('passes the supervisor cgroup to the probe instead of a fixed system.slice path', async () => {
+    const { ISOLATION_PROBE_SCRIPT: script } = await import('./worker-memory');
+    // Run the real probe script under /bin/sh with a fake /proc line.
+    const { spawnSync } = await import('node:child_process');
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-probe-'));
+    const inside = path.join(dir, 'inside');
+    const outside = path.join(dir, 'outside');
+    fs.writeFileSync(inside, '0::/agentdeck.slice/agent-deck.service/sub\n');
+    fs.writeFileSync(outside, '0::/user.slice/user-1000.slice/user@1000.service/app.slice/w.service\n');
+    const run = (file: string) =>
+      spawnSync('/bin/sh', ['-c', script, 'probe', '/agentdeck.slice/agent-deck.service', file]).status;
+    expect(run(inside)).toBe(42);
+    expect(run(outside)).toBe(0);
+    // A sibling whose name merely starts with the supervisor's is outside.
+    fs.writeFileSync(outside, '0::/agentdeck.slice/agent-deck.service-other\n');
+    expect(run(outside)).toBe(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+

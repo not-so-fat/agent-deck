@@ -80,6 +80,7 @@ import {
 import { RUN_MODEL_RESUME_REJECTS_OVERRIDE, validateWorkerModelRequest } from './worker-model';
 import {
   resolveWorkerMemoryLimits,
+  settleWorkerUnit,
   stopWorkerUnit,
   verifyWorkerMemoryIsolation,
   workerUnitName,
@@ -190,6 +191,8 @@ export type AgentRunServiceDeps = {
   /** NOT-837: injectable host proof and unit stop seams. */
   verifyWorkerMemoryIsolation?: (limits: WorkerMemoryLimits) => WorkerIsolationCheck;
   stopWorkerUnit?: (unit: string) => void;
+  /** NOT-837: re-stop a stopped run's unit after its launcher has gone. */
+  settleWorkerUnit?: (unit: string) => Promise<boolean>;
 };
 
 export type AgentRunRequest = {
@@ -445,6 +448,8 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       : (deps.workerMemoryLimits ?? resolveWorkerMemoryLimits());
   const verifyMemoryIsolation = deps.verifyWorkerMemoryIsolation ?? verifyWorkerMemoryIsolation;
   const stopMemoryUnit = deps.stopWorkerUnit ?? stopWorkerUnit;
+  const settleMemoryUnit =
+    deps.settleWorkerUnit ?? ((unit: string) => settleWorkerUnit(unit, { stop: stopMemoryUnit }));
   let memoryIsolationCheck: WorkerIsolationCheck | undefined;
   const liveRuns = new Map<string, LiveRun>();
   // NOT-727: per-run scratch lives directly under the daemon tmp dir, so the
@@ -841,8 +846,11 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       signal: live.controller.signal,
       onProcessGroup(pgid) {
         if (live.stopped) {
-          // Canceled before the client spawned: stop it at once.
+          // Canceled before the client spawned: stop it at once. A
+          // configured launcher's group is systemd-run, not the worker, so
+          // stop the unit too (stoppedResult re-stops it once launch ends).
           killGroup(pgid);
+          if (meta.workerUnit) stopMemoryUnit(meta.workerUnit);
           return;
         }
         meta.pgid = pgid;
@@ -858,7 +866,13 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           appendRunLogLine(logPath, line);
         }
       };
-      const stoppedResult = (): FinishedRun => {
+      const stoppedResult = async (): Promise<FinishedRun> => {
+        // NOT-837: a cancel or shutdown that raced the launch may have
+        // stopped the unit before systemd-run registered it. The launcher
+        // has now gone, so stop it definitively.
+        if (meta.workerUnit) {
+          await settleMemoryUnit(meta.workerUnit);
+        }
         if (live.stopped === 'canceled') {
           // NOT-727: cancel deletes the scratch dir before aborting the
           // worker, so a worker that recreates the known path during the
@@ -953,12 +967,12 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           }
         }
         if (live.stopped) {
-          return stoppedResult();
+          return await stoppedResult();
         }
         appendLine({ t: 'end', ts: new Date().toISOString(), sessionId });
       } catch (error) {
         if (live.stopped) {
-          return stoppedResult();
+          return await stoppedResult();
         }
         const failure = String(error instanceof Error ? error.message : error).slice(0, 500);
         appendLine({ t: 'error', ts: new Date().toISOString(), message: failure, sessionId });

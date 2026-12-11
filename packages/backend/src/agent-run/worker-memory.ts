@@ -7,6 +7,7 @@
  * run and owns the client plus every descendant it starts.
  */
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 
 export const WORKER_MEMORY_MAX_ENV = 'AGENT_DECK_WORKER_MEMORY_MAX';
 export const WORKER_MEMORY_HIGH_ENV = 'AGENT_DECK_WORKER_MEMORY_HIGH';
@@ -89,13 +90,44 @@ export type WorkerIsolationCheck = { ok: true } | { ok: false; reason: string };
  * supervisor service. The probe uses the same properties as a real worker;
  * systemd itself validates the configured size values.
  */
-export function verifyWorkerMemoryIsolation(limits: WorkerMemoryLimits): WorkerIsolationCheck {
+/**
+ * Exit 42 when this process's cgroup ($2, default /proc/self/cgroup) is the
+ * supervisor cgroup ($1) or below it.
+ */
+export const ISOLATION_PROBE_SCRIPT =
+  'w=$(sed -n "s/^0:://p" "${2:-/proc/self/cgroup}"); case "$w/" in "$1"/*) exit 42;; esac';
+
+export function supervisorCgroup(procSelfCgroup?: string): string | undefined {
+  let text = procSelfCgroup;
+  if (text === undefined) {
+    try {
+      text = fs.readFileSync('/proc/self/cgroup', 'utf8');
+    } catch {
+      return undefined;
+    }
+  }
+  // cgroup v2 unified hierarchy: a single "0::<path>" line.
+  const path = /^0::(\/.*)$/m.exec(text)?.[1]?.trim();
+  return path && path !== '/' ? path : undefined;
+}
+
+export function verifyWorkerMemoryIsolation(
+  limits: WorkerMemoryLimits,
+  supervisor: string | null = supervisorCgroup() ?? null,
+): WorkerIsolationCheck {
+  if (!supervisor) {
+    return { ok: false, reason: 'cannot read the supervisor cgroup from /proc/self/cgroup' };
+  }
   const unit = `agent-deck-worker-probe-${process.pid}.service`;
+  // The worker must not sit in the supervisor's own cgroup or below it,
+  // wherever Agent Box placed the service (system.slice or agentdeck.slice).
   const probe = wrapWorkerCommand(
     '/bin/sh',
     [
       '-c',
-      "if grep -F '/system.slice/agent-deck.service' /proc/self/cgroup >/dev/null; then exit 42; fi",
+      ISOLATION_PROBE_SCRIPT,
+      'probe',
+      supervisor,
     ],
     unit,
     limits,
@@ -113,7 +145,7 @@ export function verifyWorkerMemoryIsolation(limits: WorkerMemoryLimits): WorkerI
       ok: false,
       reason:
         result.status === 42
-          ? 'the transient worker remained inside agent-deck.service'
+          ? `the transient worker remained inside the supervisor cgroup ${supervisor}`
           : detail || `systemd-run exited ${result.status}`,
     };
   }
@@ -125,4 +157,44 @@ export function stopWorkerUnit(unit: string): void {
     encoding: 'utf8',
     timeout: 15_000,
   });
+}
+
+/** True while the user manager still has the unit loaded and not inactive. */
+export function workerUnitActive(unit: string): boolean {
+  const result = spawnSync(
+    'systemctl',
+    ['--user', 'show', unit, '--property=LoadState', '--property=ActiveState'],
+    { encoding: 'utf8', timeout: 15_000 },
+  );
+  if (result.status !== 0) return false;
+  const load = /^LoadState=(.*)$/m.exec(result.stdout ?? '')?.[1];
+  const active = /^ActiveState=(.*)$/m.exec(result.stdout ?? '')?.[1];
+  return load === 'loaded' && active !== undefined && active !== 'inactive' && active !== 'failed';
+}
+
+/**
+ * Definitive stop for a run that was canceled or abandoned around launch.
+ * A stop issued before systemd-run registered the unit is a no-op, and
+ * killing the launcher does not stop a unit the manager already accepted,
+ * so re-stop after the launcher has gone until the unit is not running.
+ */
+export async function settleWorkerUnit(
+  unit: string,
+  deps: {
+    stop?: (unit: string) => void;
+    active?: (unit: string) => boolean;
+    attempts?: number;
+    delayMs?: number;
+  } = {},
+): Promise<boolean> {
+  const stop = deps.stop ?? stopWorkerUnit;
+  const active = deps.active ?? workerUnitActive;
+  const attempts = deps.attempts ?? 10;
+  const delayMs = deps.delayMs ?? 300;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    stop(unit);
+    if (!active(unit)) return true;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+  return !active(unit);
 }

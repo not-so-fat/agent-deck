@@ -1068,6 +1068,96 @@ describe('configured worker memory containment (NOT-837)', () => {
   });
 });
 
+describe('configured worker unit cancellation race (NOT-837)', () => {
+  const limits = { high: '2500M', max: '3G' };
+
+  it('stops the unit after launch when cancel lands before the launcher spawned', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const calls: string[] = [];
+    let releaseSpawn!: () => void;
+    const spawnGate = new Promise<void>((resolve) => {
+      releaseSpawn = resolve;
+    });
+    const adapter = fixtureAdapter('codex', {});
+    adapter.start = async function* (args) {
+      adapter.starts.push(args);
+      // Async client setup (preflight, config) before the launcher exists.
+      await spawnGate;
+      calls.push('spawn');
+      args.control?.onProcessGroup(424242);
+      // The killed launcher ends the stream.
+      throw new Error('systemd-run terminated');
+    };
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+      killProcessGroup: (pgid) => calls.push(`kill:${pgid}`),
+      stopWorkerUnit: (unit) => calls.push(`stop:${unit}`),
+      settleWorkerUnit: async (unit) => {
+        calls.push(`settle:${unit}`);
+        return true;
+      },
+    });
+
+    const launched = await service.launch(request(cwd), { ownProcessGroup: true });
+    if (launched.kind !== 'launched') throw new Error('expected a launched run');
+    const unit = `agent-deck-worker-${launched.runId}.service`;
+    expect(service.cancel(launched.runId)).toEqual({ kind: 'canceled' });
+    // The cancel-time stop ran while no unit existed yet.
+    expect(calls).toEqual([`stop:${unit}`]);
+    releaseSpawn();
+    const finished = await launched.completion;
+    expect(finished).toMatchObject({ state: 'canceled' });
+    expect(calls).toEqual([
+      `stop:${unit}`,
+      'spawn',
+      'kill:424242',
+      `stop:${unit}`,
+      `settle:${unit}`,
+    ]);
+  });
+
+  it('settles the unit of an abandoned configured run once its launcher has gone', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const settled: string[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter = fixtureAdapter('codex', { events: successEvents(), hold });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+      stopWorkerUnit: () => undefined,
+      settleWorkerUnit: async (unit) => {
+        settled.push(unit);
+        return true;
+      },
+    });
+    const launched = await service.launch(request(cwd));
+    if (launched.kind !== 'launched') throw new Error('expected a launched run');
+    service.shutdown();
+    release();
+    await launched.completion;
+    expect(settled).toEqual([`agent-deck-worker-${launched.runId}.service`]);
+  });
+
+  it('does not settle units for unconfigured runs', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const settle = vi.fn(async () => true);
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: null,
+      settleWorkerUnit: settle,
+    });
+    expect(await service.start(request(cwd))).toMatchObject({ state: 'ended' });
+    expect(settle).not.toHaveBeenCalled();
+  });
+});
+
 describe('worker profile enforcement gate and run token (NOT-669)', () => {
   const REMEDY = 'Worker profile enforcement is not implemented for this client yet.';
 
