@@ -70,17 +70,38 @@ describe('worker memory containment', () => {
 });
 
 describe('definitive worker unit stop (NOT-837)', () => {
-  it('re-stops a unit the manager registered after the first stop', async () => {
+  it('keeps stopping a unit the manager registers after the first quiet check', async () => {
     const { settleWorkerUnit } = await import('./worker-memory');
     const stops: string[] = [];
-    const states = [true, true, false];
+    // Not registered, then registered late (in-flight launch), then stopped.
+    const states = [false, false, true, true, false];
     const ok = await settleWorkerUnit('agent-deck-worker-run-x.service', {
-      stop: (unit) => stops.push(unit),
+      stop: (unit) => {
+        stops.push(unit);
+      },
       active: () => states.shift() ?? false,
+      quietChecks: 3,
       delayMs: 1,
     });
     expect(ok).toBe(true);
-    expect(stops).toHaveLength(3);
+    expect(stops).toHaveLength(2);
+  });
+
+  it('waits for the launcher to go before trusting an inactive unit', async () => {
+    const { settleWorkerUnit } = await import('./worker-memory');
+    const alive = [true, true, false];
+    const stops: string[] = [];
+    const ok = await settleWorkerUnit('agent-deck-worker-run-z.service', {
+      stop: (unit) => {
+        stops.push(unit);
+      },
+      active: () => false,
+      launcherAlive: () => alive.shift() ?? false,
+      quietChecks: 2,
+      delayMs: 1,
+    });
+    expect(ok).toBe(true);
+    expect(stops).toHaveLength(2);
   });
 
   it('reports a unit that never stops', async () => {
@@ -88,10 +109,20 @@ describe('definitive worker unit stop (NOT-837)', () => {
     const ok = await settleWorkerUnit('agent-deck-worker-run-y.service', {
       stop: () => undefined,
       active: () => true,
-      attempts: 2,
+      attempts: 3,
       delayMs: 1,
     });
     expect(ok).toBe(false);
+  });
+
+  it('never blocks: stop uses systemctl --no-block asynchronously', async () => {
+    const source = (await import('node:fs')).readFileSync(
+      new URL('./worker-memory.ts', import.meta.url),
+      'utf8',
+    );
+    const stopBody = source.slice(source.indexOf('export function stopWorkerUnit'));
+    expect(stopBody.slice(0, 600)).toContain("'--no-block'");
+    expect(stopBody.slice(0, 600)).not.toContain('spawnSync');
   });
 });
 
@@ -132,6 +163,9 @@ describe('isolation probe is relative to the supervisor cgroup (NOT-837)', () =>
     // A sibling whose name merely starts with the supervisor's is outside.
     fs.writeFileSync(outside, '0::/agentdeck.slice/agent-deck.service-other\n');
     expect(run(outside)).toBe(0);
+    // No readable unified cgroup is never proof of isolation.
+    fs.writeFileSync(outside, '1:name=systemd:/x\n');
+    expect(run(outside)).toBe(43);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 });

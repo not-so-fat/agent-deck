@@ -79,6 +79,7 @@ import {
 } from './scratch';
 import { RUN_MODEL_RESUME_REJECTS_OVERRIDE, validateWorkerModelRequest } from './worker-model';
 import {
+  launcherAlive,
   resolveWorkerMemoryLimits,
   settleWorkerUnit,
   stopWorkerUnit,
@@ -190,9 +191,13 @@ export type AgentRunServiceDeps = {
   workerMemoryLimits?: WorkerMemoryLimits | null;
   /** NOT-837: injectable host proof and unit stop seams. */
   verifyWorkerMemoryIsolation?: (limits: WorkerMemoryLimits) => WorkerIsolationCheck;
-  stopWorkerUnit?: (unit: string) => void;
-  /** NOT-837: re-stop a stopped run's unit after its launcher has gone. */
-  settleWorkerUnit?: (unit: string) => Promise<boolean>;
+  stopWorkerUnit?: (unit: string) => void | Promise<void>;
+  /**
+   * NOT-837: stop a stopped run's unit until its launcher (pgid) has gone
+   * and the unit is not running. Runs in the background from cancel,
+   * shutdown and reconciliation, independent of worker output.
+   */
+  settleWorkerUnit?: (unit: string, launcherPgid?: number) => Promise<boolean>;
 };
 
 export type AgentRunRequest = {
@@ -449,7 +454,13 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
   const verifyMemoryIsolation = deps.verifyWorkerMemoryIsolation ?? verifyWorkerMemoryIsolation;
   const stopMemoryUnit = deps.stopWorkerUnit ?? stopWorkerUnit;
   const settleMemoryUnit =
-    deps.settleWorkerUnit ?? ((unit: string) => settleWorkerUnit(unit, { stop: stopMemoryUnit }));
+    deps.settleWorkerUnit ??
+    ((unit: string, launcherPgid?: number) =>
+      settleWorkerUnit(unit, { stop: stopMemoryUnit, launcherAlive: () => launcherAlive(launcherPgid) }));
+  /** Background definitive stop; never blocks the caller or the event loop. */
+  const releaseMemoryUnit = (unit: string, launcherPgid?: number): void => {
+    void settleMemoryUnit(unit, launcherPgid).catch(() => undefined);
+  };
   let memoryIsolationCheck: WorkerIsolationCheck | undefined;
   const liveRuns = new Map<string, LiveRun>();
   // NOT-727: per-run scratch lives directly under the daemon tmp dir, so the
@@ -857,7 +868,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           // configured launcher's group is systemd-run, not the worker, so
           // stop the unit too (stoppedResult re-stops it once launch ends).
           killGroup(pgid);
-          if (meta.workerUnit) stopMemoryUnit(meta.workerUnit);
+          if (meta.workerUnit) releaseMemoryUnit(meta.workerUnit, pgid);
           return;
         }
         meta.pgid = pgid;
@@ -878,7 +889,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         // stopped the unit before systemd-run registered it. The launcher
         // has now gone, so stop it definitively.
         if (meta.workerUnit) {
-          await settleMemoryUnit(meta.workerUnit);
+          await settleMemoryUnit(meta.workerUnit, meta.pgid);
         }
         if (live.stopped === 'canceled') {
           // NOT-727: cancel deletes the scratch dir before aborting the
@@ -1155,7 +1166,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           killGroup(live.meta.pgid);
         }
         if (live.meta.workerUnit) {
-          stopMemoryUnit(live.meta.workerUnit);
+          releaseMemoryUnit(live.meta.workerUnit, live.meta.pgid);
         }
         return { kind: 'canceled' };
       }
@@ -1185,7 +1196,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           log: scratchLog,
         });
         if (meta.pgid !== undefined) killGroup(meta.pgid);
-        if (meta.workerUnit) stopMemoryUnit(meta.workerUnit);
+        if (meta.workerUnit) releaseMemoryUnit(meta.workerUnit, meta.pgid);
         // NOT-727: the worker can recreate the known scratch path during the
         // kill grace, and this service has no completion callback for a
         // foreign run — re-delete past the SIGKILL point instead. (The
@@ -1225,7 +1236,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           orphanSignaled = true;
         }
         if (meta.workerUnit) {
-          stopMemoryUnit(meta.workerUnit);
+          releaseMemoryUnit(meta.workerUnit, meta.pgid);
           orphanSignaled = true;
         }
         const next: RunMeta = { ...meta, state };
@@ -1278,7 +1289,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           killGroup(live.meta.pgid);
         }
         if (live.meta.workerUnit) {
-          stopMemoryUnit(live.meta.workerUnit);
+          releaseMemoryUnit(live.meta.workerUnit, live.meta.pgid);
         }
       }
     },

@@ -6,7 +6,7 @@
  * manager creates the worker in its own hierarchy. Each unit is unique to a
  * run and owns the client plus every descendant it starts.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 
 export const WORKER_MEMORY_MAX_ENV = 'AGENT_DECK_WORKER_MEMORY_MAX';
@@ -102,10 +102,12 @@ export type WorkerIsolationCheck = { ok: true } | { ok: false; reason: string };
  */
 /**
  * Exit 42 when this process's cgroup ($2, default /proc/self/cgroup) is the
- * supervisor cgroup ($1) or below it.
+ * supervisor cgroup ($1) or below it, and 43 when no unified cgroup path can
+ * be read (never accepted as proof of isolation).
  */
 export const ISOLATION_PROBE_SCRIPT =
-  'w=$(sed -n "s/^0:://p" "${2:-/proc/self/cgroup}"); case "$w/" in "$1"/*) exit 42;; esac';
+  'w=$(sed -n "s/^0:://p" "${2:-/proc/self/cgroup}"); case "$w" in /?*) ;; *) exit 43;; esac; ' +
+  'case "$w/" in "$1"/*) exit 42;; esac';
 
 export function supervisorCgroup(procSelfCgroup?: string): string | undefined {
   let text = procSelfCgroup;
@@ -156,55 +158,118 @@ export function verifyWorkerMemoryIsolation(
       reason:
         result.status === 42
           ? `the transient worker remained inside the supervisor cgroup ${supervisor}`
-          : detail || `systemd-run exited ${result.status}`,
+          : result.status === 43
+            ? 'the transient worker could not read its own cgroup'
+            : detail || `systemd-run exited ${result.status}`,
     };
   }
   return { ok: true };
 }
 
-export function stopWorkerUnit(unit: string): void {
-  spawnSync('systemctl', ['--user', 'stop', unit], {
-    encoding: 'utf8',
-    timeout: 15_000,
+/**
+ * Ask the user manager to stop a worker unit without waiting for the job:
+ * `--no-block` enqueues the stop, and the async spawn never blocks the
+ * supervisor's event loop while a slow simulation terminates.
+ */
+export function stopWorkerUnit(unit: string): Promise<void> {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn('systemctl', ['--user', 'stop', '--no-block', unit], { stdio: 'ignore' });
+    } catch {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve();
+    }, 15_000);
+    timer.unref?.();
+    child.once('error', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    child.once('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
   });
 }
 
 /** True while the user manager still has the unit loaded and not inactive. */
-export function workerUnitActive(unit: string): boolean {
-  const result = spawnSync(
-    'systemctl',
-    ['--user', 'show', unit, '--property=LoadState', '--property=ActiveState'],
-    { encoding: 'utf8', timeout: 15_000 },
-  );
-  if (result.status !== 0) return false;
-  const load = /^LoadState=(.*)$/m.exec(result.stdout ?? '')?.[1];
-  const active = /^ActiveState=(.*)$/m.exec(result.stdout ?? '')?.[1];
-  return load === 'loaded' && active !== undefined && active !== 'inactive' && active !== 'failed';
+export function workerUnitActive(unit: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile(
+      'systemctl',
+      ['--user', 'show', unit, '--property=LoadState', '--property=ActiveState'],
+      { encoding: 'utf8', timeout: 15_000 },
+      (error, stdout) => {
+        if (error) {
+          resolve(false);
+          return;
+        }
+        const load = /^LoadState=(.*)$/m.exec(stdout ?? '')?.[1];
+        const active = /^ActiveState=(.*)$/m.exec(stdout ?? '')?.[1];
+        resolve(
+          load === 'loaded' && active !== undefined && active !== 'inactive' && active !== 'failed',
+        );
+      },
+    );
+  });
+}
+
+/** Whether a launcher process (group leader pid) still exists. */
+export function launcherAlive(pid: number | undefined): boolean {
+  if (pid === undefined || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 /**
- * Definitive stop for a run that was canceled or abandoned around launch.
- * A stop issued before systemd-run registered the unit is a no-op, and
+ * Definitive stop for a canceled, abandoned or reconciled worker unit. A
+ * stop issued before systemd-run registered the unit is a no-op, and
  * killing the launcher does not stop a unit the manager already accepted,
- * so re-stop after the launcher has gone until the unit is not running.
+ * so keep stopping until the launcher has gone (its launch request has
+ * settled) and the unit is not running. Independent of worker output: a
+ * silent worker holding the launcher's stdout cannot delay it.
  */
 export async function settleWorkerUnit(
   unit: string,
   deps: {
-    stop?: (unit: string) => void;
-    active?: (unit: string) => boolean;
+    stop?: (unit: string) => void | Promise<void>;
+    active?: (unit: string) => boolean | Promise<boolean>;
+    launcherAlive?: () => boolean;
+    /** Consecutive quiet checks (launcher gone, unit not running) required. */
+    quietChecks?: number;
     attempts?: number;
     delayMs?: number;
   } = {},
 ): Promise<boolean> {
   const stop = deps.stop ?? stopWorkerUnit;
   const active = deps.active ?? workerUnitActive;
-  const attempts = deps.attempts ?? 10;
-  const delayMs = deps.delayMs ?? 300;
+  const alive = deps.launcherAlive ?? (() => false);
+  // A registration still in flight can surface after one quiet check, so
+  // require ~2 s of quiet (8 x 250 ms) within a ~10 s bound.
+  const quietChecks = deps.quietChecks ?? 8;
+  const attempts = deps.attempts ?? 40;
+  const delayMs = deps.delayMs ?? 250;
+  let quiet = 0;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    stop(unit);
-    if (!active(unit)) return true;
+    const launching = alive();
+    const running = await active(unit);
+    if (launching || running) {
+      quiet = 0;
+      await stop(unit);
+    } else {
+      quiet += 1;
+      if (quiet >= quietChecks) return true;
+    }
     await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
-  return !active(unit);
+  await stop(unit);
+  return false;
 }

@@ -1090,7 +1090,7 @@ describe('configured worker memory containment (NOT-837)', () => {
 describe('configured worker unit cancellation race (NOT-837)', () => {
   const limits = { high: '2500M', max: '3G' };
 
-  it('stops the unit after launch when cancel lands before the launcher spawned', async () => {
+  it('settles the unit from cancel and launch, independent of a silent worker', async () => {
     const home = makeDir('ad-svc-home-');
     const cwd = makeDir('ad-svc-cwd-');
     const calls: string[] = [];
@@ -1098,23 +1098,31 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
     const spawnGate = new Promise<void>((resolve) => {
       releaseSpawn = resolve;
     });
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
     const adapter = fixtureAdapter('codex', {});
+    // eslint-disable-next-line require-yield -- the launcher never emits
     adapter.start = async function* (args) {
       adapter.starts.push(args);
       // Async client setup (preflight, config) before the launcher exists.
       await spawnGate;
       calls.push('spawn');
       args.control?.onProcessGroup(424242);
-      // The killed launcher ends the stream.
+      // A silent worker keeps the launcher's stdout open: no events, no end.
+      await workerGate;
       throw new Error('systemd-run terminated');
     };
     const { service } = makeService(home, adapter, {
       workerMemoryLimits: limits,
       verifyWorkerMemoryIsolation: () => ({ ok: true }),
       killProcessGroup: (pgid) => calls.push(`kill:${pgid}`),
-      stopWorkerUnit: (unit) => calls.push(`stop:${unit}`),
-      settleWorkerUnit: async (unit) => {
-        calls.push(`settle:${unit}`);
+      stopWorkerUnit: (unit) => {
+        calls.push(`stop:${unit}`);
+      },
+      settleWorkerUnit: async (unit, pgid) => {
+        calls.push(`settle:${unit}:${pgid ?? '-'}`);
         return true;
       },
     });
@@ -1123,18 +1131,17 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
     if (launched.kind !== 'launched') throw new Error('expected a launched run');
     const unit = `agent-deck-worker-${launched.runId}.service`;
     expect(service.cancel(launched.runId)).toEqual({ kind: 'canceled' });
-    // The cancel-time stop ran while no unit existed yet.
-    expect(calls).toEqual([`stop:${unit}`]);
+    // Cancel starts a background settle at once (no launcher known yet).
+    expect(calls).toEqual([`settle:${unit}:-`]);
     releaseSpawn();
-    const finished = await launched.completion;
-    expect(finished).toMatchObject({ state: 'canceled' });
-    expect(calls).toEqual([
-      `stop:${unit}`,
-      'spawn',
-      'kill:424242',
-      `stop:${unit}`,
-      `settle:${unit}`,
-    ]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The launcher appeared after cancel: it is killed and its unit settled
+    // against that launcher while the silent worker still holds the stream.
+    expect(calls).toEqual([`settle:${unit}:-`, 'spawn', 'kill:424242', `settle:${unit}:424242`]);
+    releaseWorker();
+    expect(await launched.completion).toMatchObject({ state: 'canceled' });
+    expect(calls.at(-1)).toBe(`settle:${unit}:-`);
+    expect(calls.filter((call) => call.startsWith('stop:'))).toEqual([]);
   });
 
   it('settles the unit of an abandoned configured run once its launcher has gone', async () => {
@@ -1150,7 +1157,7 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
       workerMemoryLimits: limits,
       verifyWorkerMemoryIsolation: () => ({ ok: true }),
       stopWorkerUnit: () => undefined,
-      settleWorkerUnit: async (unit) => {
+      settleWorkerUnit: async (unit: string) => {
         settled.push(unit);
         return true;
       },
@@ -1160,7 +1167,10 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
     service.shutdown();
     release();
     await launched.completion;
-    expect(settled).toEqual([`agent-deck-worker-${launched.runId}.service`]);
+    const unit = `agent-deck-worker-${launched.runId}.service`;
+    // Shutdown settles in the background; the ended stream settles again.
+    expect(settled.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(settled)).toEqual(new Set([unit]));
   });
 
   it('does not settle units for unconfigured runs', async () => {

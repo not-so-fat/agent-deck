@@ -28,6 +28,16 @@ const DECK_ID = process.env.NOT837_VPS_FIXTURE_DECK_ID ?? '';
 const CWD = process.env.NOT837_VPS_FIXTURE_CWD ?? '';
 const MEMORY_HIGH = process.env.NOT837_VPS_FIXTURE_MEMORY_HIGH ?? '64M';
 const MEMORY_MAX = process.env.NOT837_VPS_FIXTURE_MEMORY_MAX ?? '96M';
+/** Optional AGENT_DECK_WORKER_SLICE the fixture service was configured with. */
+const SLICE = process.env.NOT837_VPS_FIXTURE_SLICE ?? '';
+
+/** systemd size syntax (K/M/G/T, base 1024) to bytes, as `systemctl show` prints. */
+function sizeBytes(value: string): number {
+  const match = /^(\d+)([KMGT]?)$/.exec(value.trim());
+  if (!match) throw new Error(`unsupported size ${value}`);
+  const power = { '': 0, K: 1, M: 2, G: 3, T: 4 }[match[2] as '' | 'K' | 'M' | 'G' | 'T'];
+  return Number(match[1]) * 1024 ** power;
+}
 const FIXTURE_BIN = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../../test-fixtures/not837-codex.mjs',
@@ -83,6 +93,7 @@ function assertServiceConfiguration(): void {
   expect(environment).toContain(`AGENT_DECK_WORKER_MEMORY_HIGH=${MEMORY_HIGH}`);
   expect(environment).toContain(`AGENT_DECK_WORKER_MEMORY_MAX=${MEMORY_MAX}`);
   expect(environment).toContain(`CODEX_BIN=${FIXTURE_BIN}`);
+  if (SLICE) expect(environment).toContain(`AGENT_DECK_WORKER_SLICE=${SLICE}`);
 }
 
 /** Prove the configured HTTP endpoint is a socket held by the service MainPID. */
@@ -176,7 +187,7 @@ function unitReceipt(runId: string, workerCgroup: string, supervisorCgroup: stri
     '--user',
     'show',
     unit,
-    '--property=ActiveState,ControlGroup,MemoryHigh,MemoryMax,MemorySwapMax',
+    '--property=ActiveState,ControlGroup,Slice,MemoryHigh,MemoryMax,MemorySwapMax',
   ]);
   const properties = Object.fromEntries(
     output.split('\n').map((line) => {
@@ -188,8 +199,13 @@ function unitReceipt(runId: string, workerCgroup: string, supervisorCgroup: stri
   expect(properties.ControlGroup).toBeTruthy();
   expect(workerCgroup).toContain(properties.ControlGroup);
   expectOutsideSupervisor(workerCgroup, supervisorCgroup);
-  expect(Number(properties.MemoryHigh)).toBeGreaterThan(0);
-  expect(Number(properties.MemoryMax)).toBeGreaterThan(Number(properties.MemoryHigh));
+  // Exactly the configured limits and slice, not merely plausible ones.
+  expect(Number(properties.MemoryHigh)).toBe(sizeBytes(MEMORY_HIGH));
+  expect(Number(properties.MemoryMax)).toBe(sizeBytes(MEMORY_MAX));
+  if (SLICE) {
+    expect(properties.Slice).toBe(SLICE);
+    expect(properties.ControlGroup).toContain(`/${SLICE}/`);
+  }
   // No swap escape: the cap ends in an OOM kill, not in host swap.
   expect(properties.MemorySwapMax).toBe('0');
   return { unit, ...properties };

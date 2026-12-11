@@ -426,3 +426,60 @@ describe('createClaudeWorkerInput shutdown condition (NOT-748)', () => {
     expect(input.closed).toBe(true);
   });
 });
+
+describe('contained Claude worker OOM classification (NOT-837)', () => {
+  it('reads the launcher summary that arrives after the SDK reports the exit', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-fake-systemd-run-'));
+    try {
+      // The launcher exits at once; a descendant still holding stderr writes
+      // systemd's OOM summary afterwards, so `exit` precedes that chunk.
+      fs.writeFileSync(
+        path.join(bin, 'systemd-run'),
+        '#!/bin/sh\n(sleep 0.3; echo "Finished with result: oom-kill" >&2) &\nexit 1\n',
+        { mode: 0o755 },
+      );
+      const query = ((input: { options: Record<string, unknown> }) => {
+        const spawnHook = input.options.spawnClaudeCodeProcess as (options: {
+          command: string;
+          args: string[];
+          env: Record<string, string | undefined>;
+          signal: AbortSignal;
+        }) => import('node:child_process').ChildProcess;
+        // eslint-disable-next-line require-yield -- the fake SDK only fails
+        return (async function* () {
+          const child = spawnHook({
+            command: 'claude',
+            args: [],
+            env: { PATH: `${bin}:${process.env.PATH ?? ''}` },
+            signal: new AbortController().signal,
+          });
+          await new Promise((resolve) => child.once('exit', resolve));
+          // The SDK rejects on exit, before the late stderr chunk lands.
+          throw new Error('Claude Code process exited with code 1');
+        })();
+      }) as unknown as Parameters<typeof createClaudeAdapter>[0] extends infer D
+        ? D extends { query?: infer Q }
+          ? Q
+          : never
+        : never;
+      const adapter = createClaudeAdapter({ query, homeDir: HOME, tmpDir: TMP });
+      await expect(
+        drain(
+          adapter.start(
+            startArgs('readonly', {
+              workerMemory: {
+                unit: 'agent-deck-worker-run-claude-oom.service',
+                limits: { high: '64M', max: '96M' },
+              },
+            }),
+          ),
+        ),
+      ).rejects.toThrow('Worker memory limit exceeded');
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  });
+});

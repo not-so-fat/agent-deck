@@ -601,6 +601,17 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
         }
       }
       let workerSystemdOutput = '';
+      // Resolves once the launcher's stdio has closed, so its final systemd
+      // summary (`Finished with result: oom-kill`) is read before the
+      // failure is classified, even when the SDK reports the exit first.
+      let launcherClosed: Promise<void> | undefined;
+      const launcherOutputDrained = async (): Promise<void> => {
+        if (!launcherClosed) return;
+        await Promise.race([
+          launcherClosed,
+          new Promise<void>((resolve) => setTimeout(resolve, 2000).unref?.()),
+        ]);
+      };
       const spawnContainedClaude = args.workerMemory
         ? (options: {
             command: string;
@@ -627,6 +638,10 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
             });
             child.stderr.on('data', (chunk) => {
               workerSystemdOutput = `${workerSystemdOutput}${String(chunk)}`.slice(-4000);
+            });
+            launcherClosed = new Promise<void>((resolve) => {
+              child.once('close', () => resolve());
+              child.once('error', () => resolve());
             });
             return child;
           }
@@ -787,6 +802,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           }
         }
       } catch (error) {
+        await launcherOutputDrained();
         if (workerWasOomKilled(workerSystemdOutput)) {
           throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
         }
@@ -795,6 +811,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
         // The CLI exited (or the consumer stopped): never leave the input open.
         input.close();
       }
+      await launcherOutputDrained();
       if (workerWasOomKilled(workerSystemdOutput)) {
         throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
       }
