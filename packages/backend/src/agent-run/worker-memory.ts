@@ -11,9 +11,11 @@ import fs from 'node:fs';
 
 export const WORKER_MEMORY_MAX_ENV = 'AGENT_DECK_WORKER_MEMORY_MAX';
 export const WORKER_MEMORY_HIGH_ENV = 'AGENT_DECK_WORKER_MEMORY_HIGH';
+/** Optional user-manager slice (Agent Box: agent-deck-workers.slice) holding all workers. */
+export const WORKER_SLICE_ENV = 'AGENT_DECK_WORKER_SLICE';
 export const WORKER_MEMORY_LIMIT_EXCEEDED = 'Worker memory limit exceeded';
 
-export type WorkerMemoryLimits = { max: string; high: string };
+export type WorkerMemoryLimits = { max: string; high: string; slice?: string };
 
 export function resolveWorkerMemoryLimits(
   env: NodeJS.ProcessEnv = process.env,
@@ -29,7 +31,11 @@ export function resolveWorkerMemoryLimits(
   if (/\s|[\0\r\n]/.test(max) || /\s|[\0\r\n]/.test(high)) {
     throw new Error('Worker memory limits must be single systemd size values');
   }
-  return { max, high };
+  const slice = env[WORKER_SLICE_ENV]?.trim();
+  if (slice && !/^[A-Za-z0-9_.@-]+\.slice$/.test(slice)) {
+    throw new Error(`${WORKER_SLICE_ENV} must name a .slice unit`);
+  }
+  return slice ? { max, high, slice } : { max, high };
 }
 
 export function workerUnitName(runId: string): string {
@@ -64,9 +70,13 @@ export function wrapWorkerCommand(
       `--unit=${unit}`,
       '--property=Type=exec',
       '--property=KillMode=control-group',
+      ...(limits.slice ? [`--slice=${limits.slice}`] : []),
       '--property=OOMPolicy=kill',
       `--property=MemoryHigh=${limits.high}`,
       `--property=MemoryMax=${limits.max}`,
+      // At MemoryMax the kernel would otherwise swap the worker out instead
+      // of OOM-killing it, letting one run fill host swap and stall the box.
+      '--property=MemorySwapMax=0',
       ...inheritedEnvironment,
       '--',
       // systemd's executable search path does not necessarily include the

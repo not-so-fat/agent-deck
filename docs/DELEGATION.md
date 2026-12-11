@@ -226,9 +226,13 @@ only one makes startup fail. Values use systemd size syntax (for example
 host policy; these variables only bound one run's process tree.
 
 When configured, every client launches as a unique transient service in the
-user systemd manager. The unit has `MemoryHigh`, `MemoryMax`, `OOMPolicy=kill`,
-and `KillMode=control-group`, so subprocesses such as simulations stay inside
-the same cap. Before the first launch Agent Deck runs a model-free probe through
+user systemd manager. The unit has `MemoryHigh`, `MemoryMax`,
+`MemorySwapMax=0`, `OOMPolicy=kill`, and `KillMode=control-group`, so
+subprocesses such as simulations stay inside the same cap and a worker at its
+cap is OOM-killed instead of filling host swap. When Agent Box also sets
+`AGENT_DECK_WORKER_SLICE` (for example `agent-deck-workers.slice`), every
+worker unit is started in that user-manager slice, whose own limits bound all
+workers together. Before the first launch Agent Deck runs a model-free probe through
 that manager and verifies `/proc/self/cgroup` is outside the supervisor's own
 cgroup (read from the daemon's `/proc/self/cgroup`, so it holds whether the
 service runs in `system.slice` or Agent Box's `agentdeck.slice`); a missing user bus, invalid limit, or failed

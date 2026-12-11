@@ -34,10 +34,32 @@ describe('worker memory containment', () => {
           '--property=OOMPolicy=kill',
           '--property=MemoryHigh=2500M',
           '--property=MemoryMax=3G',
+          '--property=MemorySwapMax=0',
           '--setenv=ALPHA', '--setenv=ZED',
           '--', '/usr/bin/env', '/usr/bin/codex', 'exec', '$HOME',
         ],
       });
+  });
+
+  it('places workers in the Agent Box worker slice when one is configured', () => {
+    const env = {
+      AGENT_DECK_WORKER_MEMORY_MAX: '4G',
+      AGENT_DECK_WORKER_MEMORY_HIGH: '3G',
+      AGENT_DECK_WORKER_SLICE: 'agent-deck-workers.slice',
+    };
+    const limits = resolveWorkerMemoryLimits(env)!;
+    expect(limits).toEqual({ max: '4G', high: '3G', slice: 'agent-deck-workers.slice' });
+    const unit = workerUnitName('run-20261211T212300-abcdef');
+    const { args } = wrapWorkerCommand('/usr/bin/codex', [], unit, limits);
+    expect(args).toContain('--slice=agent-deck-workers.slice');
+    expect(args).toContain('--property=MemorySwapMax=0');
+    expect(args.indexOf('--slice=agent-deck-workers.slice')).toBeLessThan(args.indexOf('--'));
+    expect(() =>
+      resolveWorkerMemoryLimits({ ...env, AGENT_DECK_WORKER_SLICE: 'workers.service' }),
+    ).toThrow('must name a .slice unit');
+    expect(() =>
+      resolveWorkerMemoryLimits({ ...env, AGENT_DECK_WORKER_SLICE: '../x.slice' }),
+    ).toThrow('must name a .slice unit');
   });
 
   it('recognizes systemd cgroup OOM results without treating ordinary SIGKILL as OOM', () => {

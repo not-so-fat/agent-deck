@@ -176,7 +176,7 @@ function unitReceipt(runId: string, workerCgroup: string, supervisorCgroup: stri
     '--user',
     'show',
     unit,
-    '--property=ActiveState,ControlGroup,MemoryHigh,MemoryMax',
+    '--property=ActiveState,ControlGroup,MemoryHigh,MemoryMax,MemorySwapMax',
   ]);
   const properties = Object.fromEntries(
     output.split('\n').map((line) => {
@@ -190,6 +190,8 @@ function unitReceipt(runId: string, workerCgroup: string, supervisorCgroup: stri
   expectOutsideSupervisor(workerCgroup, supervisorCgroup);
   expect(Number(properties.MemoryHigh)).toBeGreaterThan(0);
   expect(Number(properties.MemoryMax)).toBeGreaterThan(Number(properties.MemoryHigh));
+  // No swap escape: the cap ends in an OOM kill, not in host swap.
+  expect(properties.MemorySwapMax).toBe('0');
   return { unit, ...properties };
 }
 
