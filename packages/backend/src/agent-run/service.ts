@@ -722,13 +722,20 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     let metaPath: string;
     try {
       if (workerMemoryLimits) {
-        memoryIsolationCheck ??= verifyMemoryIsolation(workerMemoryLimits);
-        if (!memoryIsolationCheck.ok) {
+        // Cache only a proven placement: a failed probe (for example while
+        // the user manager is down) is retried on the next run instead of
+        // rejecting every run until the daemon restarts.
+        const isolation =
+          memoryIsolationCheck?.ok === true
+            ? memoryIsolationCheck
+            : verifyMemoryIsolation(workerMemoryLimits);
+        memoryIsolationCheck = isolation.ok ? isolation : undefined;
+        if (!isolation.ok) {
           drop();
           return {
             kind: 'rejected',
             code: 'client_unavailable',
-            message: `Worker memory isolation unavailable: ${memoryIsolationCheck.reason}. No worker was started.`,
+            message: `Worker memory isolation unavailable: ${isolation.reason}. No worker was started.`,
           };
         }
       }

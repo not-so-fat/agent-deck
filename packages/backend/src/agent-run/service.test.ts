@@ -1009,6 +1009,25 @@ describe('configured worker memory containment (NOT-837)', () => {
     expect(adapter.starts).toEqual([]);
   });
 
+  it('re-probes after a failed isolation check and caches only success', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const results = [
+      { ok: false as const, reason: 'Failed to connect to bus: No medium found' },
+      { ok: true as const },
+    ];
+    const verify = vi.fn(() => results.shift() ?? { ok: true as const });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: verify,
+    });
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'rejected' });
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'finished', state: 'ended' });
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'finished', state: 'ended' });
+    expect(verify).toHaveBeenCalledTimes(2);
+  });
+
   it('gives every configured run an independent recorded transient unit', async () => {
     const home = makeDir('ad-svc-home-');
     const cwd = makeDir('ad-svc-cwd-');
