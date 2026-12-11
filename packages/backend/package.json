@@ -59,6 +59,7 @@
     "type-check": "node --max-old-space-size=8192 ../../node_modules/typescript/bin/tsc --noEmit",
     "lint": "eslint src",
     "test": "vitest run",
+    "test:vps-worker-memory": "NOT837_VPS_MEMORY_FIXTURE=1 vitest run src/agent-run/worker-memory.vps.test.ts --reporter=verbose",
     "prepublishOnly": "node ../../scripts/pre-publish-check.mjs && npm run build"
   },
   "dependencies": {

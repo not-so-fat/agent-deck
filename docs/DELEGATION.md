@@ -239,6 +239,18 @@ An OOM result from systemd ends only that worker unit. The run becomes terminal
 daemon shutdown, and restart reconciliation also stop the recorded unit, so a
 worker moved outside the supervisor cgroup cannot be orphaned.
 
+The destructive host proof is opt-in and must run on the configured VPS, not
+in ordinary CI: `npm run test:vps-worker-memory`. It first enforces the robotics
+guard (`MemAvailable >= 3 GiB`), then starts two real Codex-adapter runs with
+small fixture-only limits. One worker allocates past `MemoryMax`; the other
+stays alive concurrently and completes. The test asserts the capped run's
+terminal error and log message, verifies both worker cgroups are outside
+`agent-deck.service`, and compares the service's active `MainPID` before and
+after the OOM. It prints one JSON receipt containing all three observations.
+`NOT837_VPS_FIXTURE_SERVICE`, `NOT837_VPS_FIXTURE_MEMORY_HIGH`, and
+`NOT837_VPS_FIXTURE_MEMORY_MAX` override the fixture service name and its
+safe test caps when a host needs different values.
+
 Polling cadence: the `agent-deck-run` skill polls `run status` every 30
 seconds and caps feedback at 3 resume rounds before escalating to the human
 (owner decision, NOT-432). The interval comes from three real read-only
