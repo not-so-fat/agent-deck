@@ -249,7 +249,8 @@ in ordinary CI. It submits both workers through the installed service's
 authenticated `/api/agent-runs` route; it does not construct a second run
 service in the test process. Before starting, the fixture proves that the
 configured URL's listening socket belongs to `agent-deck.service`'s MainPID
-and that the MainPID is in the service cgroup.
+or one of its descendants (`agent-deck start` serves the API from a child
+backend) in the same service cgroup.
 
 Configure a temporary systemd drop-in with small fixture-only limits and the
 committed fake Codex executable, then restart the service *before* taking the

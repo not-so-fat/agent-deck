@@ -82,6 +82,31 @@ function serviceMainPid(): number {
   return pid;
 }
 
+/** Every live descendant of a process, from /proc/<pid>/stat parent links. */
+function descendantsOf(root: number): number[] {
+  const children = new Map<number, number[]>();
+  for (const entry of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${entry}/stat`, 'utf8');
+      // Field 4 (ppid) follows the parenthesised command, which may hold spaces.
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      children.set(ppid, [...(children.get(ppid) ?? []), Number(entry)]);
+    } catch {
+      // The process exited while scanning.
+    }
+  }
+  const found: number[] = [];
+  const queue = [root];
+  while (queue.length > 0) {
+    for (const child of children.get(queue.shift()!) ?? []) {
+      found.push(child);
+      queue.push(child);
+    }
+  }
+  return found;
+}
+
 function availableMemoryKib(): number {
   const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
   if (!match) throw new Error('MemAvailable is missing from /proc/meminfo');
@@ -114,16 +139,29 @@ function assertServiceOwnsUrl(pid: number): void {
     }
   }
   expect(listeningInodes.size, `no loopback listener found for ${BASE_URL}`).toBeGreaterThan(0);
-  const held = fs.readdirSync(`/proc/${pid}/fd`).some((fd) => {
+  // `agent-deck start` keeps the CLI supervisor as MainPID and serves the API
+  // from a child backend, so the listener may belong to any process in the
+  // MainPID's tree (all of which share the service's cgroup).
+  const holdsListener = (owner: number): boolean => {
     try {
-      const target = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
-      const match = /^socket:\[(\d+)\]$/.exec(target);
-      return match ? listeningInodes.has(match[1]) : false;
+      return fs.readdirSync(`/proc/${owner}/fd`).some((fd) => {
+        try {
+          const match = /^socket:\[(\d+)\]$/.exec(fs.readlinkSync(`/proc/${owner}/fd/${fd}`));
+          return match ? listeningInodes.has(match[1]) : false;
+        } catch {
+          return false;
+        }
+      });
     } catch {
       return false;
     }
-  });
-  expect(held, `${SERVICE} MainPID ${pid} does not own the listener at ${BASE_URL}`).toBe(true);
+  };
+  const holder = [pid, ...descendantsOf(pid)].find(holdsListener);
+  const held = holder !== undefined;
+  if (holder !== undefined) {
+    expect(cgroupOf(holder), `listener holder ${holder} must share the service cgroup`).toBe(cgroupOf(pid));
+  }
+  expect(held, `${SERVICE} MainPID ${pid} (or a descendant) does not own the listener at ${BASE_URL}`).toBe(true);
   // The MainPID sits in the service's own cgroup, wherever the host placed it
   // (system.slice, agentdeck.slice, or the user manager for the fixture).
   expect(cgroupOf(pid).endsWith(`/${SERVICE}`), `MainPID cgroup ${cgroupOf(pid)}`).toBe(true);
