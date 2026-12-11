@@ -162,6 +162,33 @@ describe('D3 no parent-Git discovery', () => {
     expect(fs.readFileSync(markerPath, 'utf8')).toContain('/.agent-deck/');
   });
 
+  it('creates no Git metadata outside an explicitly initialized fixture workspace', async () => {
+    const tempRoot = track(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-d3-clean-')));
+    const parent = path.join(tempRoot, 'parent');
+    const workspace = path.join(parent, 'workspace');
+    fs.mkdirSync(workspace, { recursive: true });
+    useFakeHome();
+    vi.spyOn(os, 'tmpdir').mockReturnValue(tempRoot);
+    setCeiling(workspace);
+
+    const tempGit = path.join(tempRoot, '.git');
+    const parentGit = path.join(parent, '.git');
+    const workspaceGit = path.join(workspace, '.git');
+    expect(fs.existsSync(tempGit)).toBe(false);
+    expect(fs.existsSync(parentGit)).toBe(false);
+
+    const warned = await runMuseUse(workspace);
+    expect(warned).toContain('not inside a git repository');
+    expect(fs.existsSync(workspaceGit)).toBe(false);
+    expect(fs.existsSync(parentGit)).toBe(false);
+    expect(fs.existsSync(tempGit)).toBe(false);
+
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
+    expect(fs.statSync(workspaceGit).isDirectory()).toBe(true);
+    expect(fs.existsSync(parentGit)).toBe(false);
+    expect(fs.existsSync(tempGit)).toBe(false);
+  });
+
   it('an intentional repo at the scratch dir still works with a ceiling', async () => {
     const workspace = track(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-d3-own-')));
     execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
