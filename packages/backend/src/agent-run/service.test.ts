@@ -988,6 +988,86 @@ describe('claude resume provenance (NOT-672)', () => {
   });
 });
 
+describe('configured worker memory containment (NOT-837)', () => {
+  const limits = { high: '2500M', max: '3G' };
+
+  it('fails closed when the user manager cannot place workers outside agent-deck.service', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: false, reason: 'still in supervisor cgroup' }),
+    });
+
+    expect(await service.start(request(cwd))).toEqual({
+      kind: 'rejected',
+      code: 'client_unavailable',
+      message:
+        'Worker memory isolation unavailable: still in supervisor cgroup. No worker was started.',
+    });
+    expect(adapter.starts).toEqual([]);
+  });
+
+  it('gives every configured run an independent recorded transient unit', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+    });
+
+    const first = await service.start(request(cwd));
+    const second = await service.start(request(cwd));
+    if (first.kind !== 'finished' || second.kind !== 'finished') throw new Error('expected runs');
+    const units = adapter.starts.map((start) => start.workerMemory?.unit);
+    expect(units).toEqual([
+      `agent-deck-worker-${first.runId}.service`,
+      `agent-deck-worker-${second.runId}.service`,
+    ]);
+    expect(new Set(units).size).toBe(2);
+    expect(adapter.starts[0].workerMemory?.limits).toEqual(limits);
+    expect(readRunMeta(first.metaPath)).toMatchObject({
+      ok: true,
+      meta: { workerUnit: units[0], state: 'ended' },
+    });
+  });
+
+  it('records an OOM-killed worker as a clear terminal error while another run completes', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const doomed = fixtureAdapter('codex', { fail: new Error('Worker memory limit exceeded') });
+    const survivor = fixtureAdapter('muse', { events: successEvents('ses_survivor') });
+    const createAdapter = vi.fn((client: RunClient) => (client === 'codex' ? doomed : survivor));
+    const service = createAgentRunService({
+      homeDir: home,
+      resolveDeck: async () => DECK,
+      resolveDeckBinding: async () => ({ deckId: DECK.id, deckName: DECK.name }),
+      claudeProbe: async () => ({ ok: true }),
+      createAdapter,
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+    });
+
+    const [capped, other] = await Promise.all([
+      service.start(request(cwd, { client: 'codex' })),
+      service.start(request(cwd, { client: 'muse' })),
+    ]);
+    expect(capped).toMatchObject({
+      kind: 'finished',
+      state: 'error',
+      failure: 'Worker memory limit exceeded',
+    });
+    expect(other).toMatchObject({ kind: 'finished', state: 'ended', sessionId: 'ses_survivor' });
+    if (capped.kind !== 'finished') throw new Error('expected capped run');
+    expect(readJsonl(capped.logPath).at(-1)).toMatchObject({
+      t: 'error',
+      message: 'Worker memory limit exceeded',
+    });
+  });
+});
+
 describe('worker profile enforcement gate and run token (NOT-669)', () => {
   const REMEDY = 'Worker profile enforcement is not implemented for this client yet.';
 

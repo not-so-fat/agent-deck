@@ -78,6 +78,14 @@ import {
   KEEP_RUN_SCRATCH_ENV_VAR,
 } from './scratch';
 import { RUN_MODEL_RESUME_REJECTS_OVERRIDE, validateWorkerModelRequest } from './worker-model';
+import {
+  resolveWorkerMemoryLimits,
+  stopWorkerUnit,
+  verifyWorkerMemoryIsolation,
+  workerUnitName,
+  type WorkerIsolationCheck,
+  type WorkerMemoryLimits,
+} from './worker-memory';
 
 /** Grace between SIGTERM and SIGKILL for a canceled run's process group. */
 export const RUN_CANCEL_KILL_GRACE_MS = 5000;
@@ -177,6 +185,11 @@ export type AgentRunServiceDeps = {
    * {@link RUN_CANCEL_SCRATCH_RECLEANUP_DELAY_MS}.
    */
   cancelRecleanupDelayMs?: number;
+  /** NOT-837: override the environment-derived VPS worker limits (tests/embedders). */
+  workerMemoryLimits?: WorkerMemoryLimits | null;
+  /** NOT-837: injectable host proof and unit stop seams. */
+  verifyWorkerMemoryIsolation?: (limits: WorkerMemoryLimits) => WorkerIsolationCheck;
+  stopWorkerUnit?: (unit: string) => void;
 };
 
 export type AgentRunRequest = {
@@ -426,6 +439,13 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
   const createAdapter =
     deps.createAdapter ?? ((client: RunClient) => createRunAdapter(client, deps.adapters));
   const killGroup = deps.killProcessGroup ?? defaultKillProcessGroup;
+  const workerMemoryLimits =
+    deps.workerMemoryLimits === null
+      ? undefined
+      : (deps.workerMemoryLimits ?? resolveWorkerMemoryLimits());
+  const verifyMemoryIsolation = deps.verifyWorkerMemoryIsolation ?? verifyWorkerMemoryIsolation;
+  const stopMemoryUnit = deps.stopWorkerUnit ?? stopWorkerUnit;
+  let memoryIsolationCheck: WorkerIsolationCheck | undefined;
   const liveRuns = new Map<string, LiveRun>();
   // NOT-727: per-run scratch lives directly under the daemon tmp dir, so the
   // existing tmpdir sandbox allowances already cover it.
@@ -696,6 +716,17 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     let logPath: string;
     let metaPath: string;
     try {
+      if (workerMemoryLimits) {
+        memoryIsolationCheck ??= verifyMemoryIsolation(workerMemoryLimits);
+        if (!memoryIsolationCheck.ok) {
+          drop();
+          return {
+            kind: 'rejected',
+            code: 'client_unavailable',
+            message: `Worker memory isolation unavailable: ${memoryIsolationCheck.reason}. No worker was started.`,
+          };
+        }
+      }
       adapter = createAdapter(request.client);
       const preflight = await adapter.preflight({ scratchDir });
       if (!preflight.ok) {
@@ -712,6 +743,9 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         ...(launchDeckId ? { launchDeckId } : {}),
         scratchDir,
         ...(request.model !== undefined ? { model: request.model } : {}),
+        ...(workerMemoryLimits
+          ? { workerMemory: { unit: workerUnitName(runId), limits: workerMemoryLimits } }
+          : {}),
       };
       const startPlan = adapter.planStart(startArgs);
       if (!startPlan.ok) {
@@ -777,6 +811,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         runTokenHash: hashRunToken(runToken),
         scratchDir,
         ...(request.model !== undefined ? { model: request.model } : {}),
+        ...(startArgs.workerMemory ? { workerUnit: startArgs.workerMemory.unit } : {}),
       };
       writeRunMeta(metaPath, meta);
       // NOT-669: the token pointer makes this run resolvable from its worker
@@ -1098,6 +1133,9 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         if (live.meta.pgid !== undefined) {
           killGroup(live.meta.pgid);
         }
+        if (live.meta.workerUnit) {
+          stopMemoryUnit(live.meta.workerUnit);
+        }
         return { kind: 'canceled' };
       }
 
@@ -1115,13 +1153,18 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       if (state !== 'running') {
         return { kind: 'already_terminal', state };
       }
-      // Live under another process: cancel only through the group it recorded.
-      if (meta.pgid !== undefined && isRunPidAlive(meta.pgid, meta.pgidStartedAt ?? meta.startedAt)) {
+      // Live under another process: a configured worker is owned by its
+      // transient unit; legacy/unconfigured workers are owned by their group.
+      if (
+        meta.workerUnit ||
+        (meta.pgid !== undefined && isRunPidAlive(meta.pgid, meta.pgidStartedAt ?? meta.startedAt))
+      ) {
         recordCanceled(meta, metaPath, logPath, meta.sessionId ?? log.lastSessionId, {
           daemonTmpDir,
           log: scratchLog,
         });
-        killGroup(meta.pgid);
+        if (meta.pgid !== undefined) killGroup(meta.pgid);
+        if (meta.workerUnit) stopMemoryUnit(meta.workerUnit);
         // NOT-727: the worker can recreate the known scratch path during the
         // kill grace, and this service has no completion callback for a
         // foreign run — re-delete past the SIGKILL point instead. (The
@@ -1158,6 +1201,10 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         let orphanSignaled = false;
         if (meta.pgid !== undefined && isRunPidAlive(meta.pgid, meta.pgidStartedAt ?? meta.startedAt)) {
           killGroup(meta.pgid);
+          orphanSignaled = true;
+        }
+        if (meta.workerUnit) {
+          stopMemoryUnit(meta.workerUnit);
           orphanSignaled = true;
         }
         const next: RunMeta = { ...meta, state };
@@ -1208,6 +1255,9 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         live.controller.abort();
         if (live.meta.pgid !== undefined) {
           killGroup(live.meta.pgid);
+        }
+        if (live.meta.workerUnit) {
+          stopMemoryUnit(live.meta.workerUnit);
         }
       }
     },

@@ -88,6 +88,11 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  WORKER_MEMORY_LIMIT_EXCEEDED,
+  workerWasOomKilled,
+  wrapWorkerCommand,
+} from './worker-memory';
 
 export const CURSOR_JSON_VERSION_NOTE = 'cursor-agent 2026.10.01';
 
@@ -1328,7 +1333,16 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
       try {
         let child: CursorChild;
         try {
-          child = spawnFn(bin, argv, {
+          const launch = args.workerMemory
+            ? wrapWorkerCommand(
+                bin,
+                argv,
+                args.workerMemory.unit,
+                args.workerMemory.limits,
+                childEnv,
+              )
+            : { command: bin, args: argv };
+          child = spawnFn(launch.command, launch.args, {
             cwd: args.cwd,
             ...(args.control ? { control: args.control } : {}),
             env: childEnv,
@@ -1352,6 +1366,9 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
         }
         const { code, stderrTail } = settled;
         if (code !== 0) {
+          if (workerWasOomKilled(stderrTail)) {
+            throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
+          }
           throw new Error(
             `cursor-agent exited with code ${code}${stderrTail ? `: ${stderrTail.slice(0, 300)}` : ''}`,
           );

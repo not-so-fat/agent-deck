@@ -201,7 +201,9 @@ at launch), `pid`, `startedAt`, `state` (`running`|`ended`|`error`), plus
 `trustOverride` only when the launch bypassed a client
 workspace-trust guard, `resumedFrom` (`runId`, `sessionId`, `tools` of the
 run that started the session) only on a codex resume, and `wakeTarget` only
-on a run started with a terminal wake (NOT-750). New fields are only ever
+on a run started with a terminal wake (NOT-750). A memory-contained VPS run
+also records `workerUnit`, the transient user service that owns its process
+tree. New fields are only ever
 added; existing ones keep their names and meaning, so external readers of
 `meta.json` (for example agent-box's `wait-run.sh`) keep working.
 `agent-deck run status` (`agent-run/records.ts` `RunStatusInfo`) reports `runId`,
@@ -213,6 +215,29 @@ run resumed another run's session (human output: `resumed from <runId>
 (--tools <profile>)`); `run log` prints one readable line per event (`--json` prints raw
 JSONL, `--tail` limits, `--follow` streams until `end`/`error`); `run list`
 shows recent runs newest first (default limit 20).
+
+## VPS worker memory containment (NOT-837)
+
+Agent Box configures both `AGENT_DECK_WORKER_MEMORY_HIGH` and
+`AGENT_DECK_WORKER_MEMORY_MAX` on the Agent Deck service. Agent Deck supplies
+no default cap: both values must come from the host configuration, and setting
+only one makes startup fail. Values use systemd size syntax (for example
+`2500M` or `3G`). The existing host swap and simulation admission guard remain
+host policy; these variables only bound one run's process tree.
+
+When configured, every client launches as a unique transient service in the
+user systemd manager. The unit has `MemoryHigh`, `MemoryMax`, `OOMPolicy=kill`,
+and `KillMode=control-group`, so subprocesses such as simulations stay inside
+the same cap. Before the first launch Agent Deck runs a model-free probe through
+that manager and verifies `/proc/self/cgroup` is outside
+`/system.slice/agent-deck.service`; a missing user bus, invalid limit, or failed
+placement rejects the run before the worker starts. The user manager therefore
+must be available to the service account (including linger where required).
+
+An OOM result from systemd ends only that worker unit. The run becomes terminal
+`error` and its log contains `Worker memory limit exceeded`. Cancellation,
+daemon shutdown, and restart reconciliation also stop the recorded unit, so a
+worker moved outside the supervisor cgroup cannot be orphaned.
 
 Polling cadence: the `agent-deck-run` skill polls `run status` every 30
 seconds and caps feedback at 3 resume rounds before escalating to the human

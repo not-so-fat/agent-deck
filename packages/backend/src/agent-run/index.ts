@@ -16,6 +16,7 @@ export * from './scratch';
 export * from './service';
 export * from './wake';
 export * from './worker-env';
+export * from './worker-memory';
 // Named (not `export *`): `RUN_TOOL_PROFILES`/`RunToolsProfile` already come
 // through `./adapter`'s re-export, and a second star-export would shadow them.
 export {

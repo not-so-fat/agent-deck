@@ -25,6 +25,7 @@
  * the first result — still reaches `canUseTool`; see
  * `createClaudeWorkerInput`.
  */
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import os from 'node:os';
 
 import {
@@ -37,6 +38,11 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  WORKER_MEMORY_LIMIT_EXCEEDED,
+  workerWasOomKilled,
+  wrapWorkerCommand,
+} from './worker-memory';
 import {
   CLAUDE_WORKER_MCP_SERVER,
   CLAUDE_WORKER_PERMISSION_MODE,
@@ -346,6 +352,14 @@ export type RunQueryOptions = {
   env?: Record<string, string>;
   /** NOT-767: Claude model alias or id for this session. */
   model?: string;
+  /** NOT-837: SDK subprocess hook used to enter the per-run transient unit. */
+  spawnClaudeCodeProcess?: (options: {
+    command: string;
+    args: string[];
+    cwd?: string;
+    env: Record<string, string | undefined>;
+    signal: AbortSignal;
+  }) => ChildProcessWithoutNullStreams;
 };
 
 /**
@@ -586,6 +600,32 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           abortController.signal.addEventListener('abort', () => input.close(), { once: true });
         }
       }
+      let workerSystemdOutput = '';
+      const spawnContainedClaude = args.workerMemory
+        ? (options: {
+            command: string;
+            args: string[];
+            cwd?: string;
+            env: Record<string, string | undefined>;
+          }): ChildProcessWithoutNullStreams => {
+            const launch = wrapWorkerCommand(
+              options.command,
+              options.args,
+              args.workerMemory!.unit,
+              args.workerMemory!.limits,
+              options.env,
+            );
+            const child = spawn(launch.command, launch.args, {
+              ...(options.cwd ? { cwd: options.cwd } : {}),
+              env: options.env,
+              stdio: ['pipe', 'pipe', 'pipe'],
+            });
+            child.stderr.on('data', (chunk) => {
+              workerSystemdOutput = `${workerSystemdOutput}${String(chunk)}`.slice(-4000);
+            });
+            return child;
+          }
+        : undefined;
       const stream = query({
         prompt: input.prompt,
         options: {
@@ -610,6 +650,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           }),
           ...(abortController ? { abortController } : {}),
           ...(args.model ? { model: args.model } : {}),
+          ...(spawnContainedClaude ? { spawnClaudeCodeProcess: spawnContainedClaude } : {}),
           mcpServers: {
             [CLAUDE_WORKER_MCP_SERVER]: buildClaudeRunMcpServer({
               cwd: args.cwd,
@@ -740,9 +781,17 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
             };
           }
         }
+      } catch (error) {
+        if (workerWasOomKilled(workerSystemdOutput)) {
+          throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
+        }
+        throw error;
       } finally {
         // The CLI exited (or the consumer stopped): never leave the input open.
         input.close();
+      }
+      if (workerWasOomKilled(workerSystemdOutput)) {
+        throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
       }
       // No result arrived (the stream was cut short): flush whatever was
       // observed so the refusals are still recorded.
