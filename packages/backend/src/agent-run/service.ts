@@ -80,6 +80,7 @@ import {
 import { RUN_MODEL_RESUME_REJECTS_OVERRIDE, validateWorkerModelRequest } from './worker-model';
 import {
   launcherAlive,
+  requestWorkerUnitStopNow,
   resolveWorkerMemoryLimits,
   settleWorkerUnit,
   stopWorkerUnit,
@@ -201,6 +202,8 @@ export type AgentRunServiceDeps = {
    * shutdown and reconciliation, independent of worker output.
    */
   settleWorkerUnit?: (unit: string, launcherPgid?: number) => Promise<boolean>;
+  /** NOT-837: synchronous stop request used at daemon shutdown (tests). */
+  requestWorkerUnitStopNow?: (unit: string) => void;
   /** NOT-837: clock for the isolation re-probe interval (tests). */
   now?: () => number;
 };
@@ -458,6 +461,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       : (deps.workerMemoryLimits ?? resolveWorkerMemoryLimits());
   const verifyMemoryIsolation = deps.verifyWorkerMemoryIsolation ?? verifyWorkerMemoryIsolation;
   const stopMemoryUnit = deps.stopWorkerUnit ?? stopWorkerUnit;
+  const stopMemoryUnitNow = deps.requestWorkerUnitStopNow ?? requestWorkerUnitStopNow;
   const settleMemoryUnit =
     deps.settleWorkerUnit ??
     ((unit: string, launcherPgid?: number) =>
@@ -1299,6 +1303,10 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           killGroup(live.meta.pgid);
         }
         if (live.meta.workerUnit) {
+          // The daemon may exit before an async stop is even spawned, and a
+          // contained worker lives outside the daemon's cgroup: queue its
+          // stop synchronously, then keep settling while the process lives.
+          stopMemoryUnitNow(live.meta.workerUnit);
           releaseMemoryUnit(live.meta.workerUnit, live.meta.pgid);
         }
       }

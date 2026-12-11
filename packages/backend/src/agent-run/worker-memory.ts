@@ -198,6 +198,19 @@ export function stopWorkerUnit(unit: string): Promise<void> {
   });
 }
 
+/**
+ * Daemon shutdown: enqueue the unit's stop before the process exits. With
+ * `--no-block` systemctl only queues the job and returns within
+ * milliseconds, so this short synchronous call cannot stall shutdown, and
+ * the queued stop completes in the user manager after the daemon is gone.
+ */
+export function requestWorkerUnitStopNow(unit: string): void {
+  spawnSync('systemctl', ['--user', 'stop', '--no-block', unit], {
+    stdio: 'ignore',
+    timeout: 2_000,
+  });
+}
+
 /** True while the user manager still has the unit loaded and not inactive. */
 export function workerUnitActive(unit: string): Promise<boolean> {
   return new Promise((resolve) => {

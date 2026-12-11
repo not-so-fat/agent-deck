@@ -1155,6 +1155,7 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
     const home = makeDir('ad-svc-home-');
     const cwd = makeDir('ad-svc-cwd-');
     const settled: string[] = [];
+    const stoppedNow: string[] = [];
     let release!: () => void;
     const hold = new Promise<void>((resolve) => {
       release = resolve;
@@ -1164,6 +1165,9 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
       workerMemoryLimits: limits,
       verifyWorkerMemoryIsolation: () => ({ ok: true }),
       stopWorkerUnit: () => undefined,
+      requestWorkerUnitStopNow: (unit) => {
+        stoppedNow.push(unit);
+      },
       settleWorkerUnit: async (unit: string) => {
         settled.push(unit);
         return true;
@@ -1172,6 +1176,8 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
     const launched = await service.launch(request(cwd));
     if (launched.kind !== 'launched') throw new Error('expected a launched run');
     service.shutdown();
+    // The stop request is queued before shutdown returns (the daemon may exit next).
+    expect(stoppedNow).toEqual([`agent-deck-worker-${launched.runId}.service`]);
     release();
     await launched.completion;
     const unit = `agent-deck-worker-${launched.runId}.service`;

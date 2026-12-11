@@ -121,7 +121,11 @@ function assertServiceConfiguration(): void {
   if (SLICE) expect(environment).toContain(`AGENT_DECK_WORKER_SLICE=${SLICE}`);
 }
 
-/** Prove the configured HTTP endpoint is a socket held by the service MainPID. */
+/**
+ * Prove the configured HTTP endpoint is a socket held by the service: the
+ * MainPID itself, or (production `agent-deck start`) its backend child in the
+ * same service cgroup.
+ */
 function assertServiceOwnsUrl(pid: number): void {
   const url = new URL(BASE_URL);
   expect(url.protocol).toBe('http:');
