@@ -89,6 +89,9 @@ import {
   type WorkerMemoryLimits,
 } from './worker-memory';
 
+/** NOT-837: minimum wait before re-probing a failed worker isolation check. */
+export const WORKER_ISOLATION_RETRY_MS = 30_000;
+
 /** Grace between SIGTERM and SIGKILL for a canceled run's process group. */
 export const RUN_CANCEL_KILL_GRACE_MS = 5000;
 
@@ -198,6 +201,8 @@ export type AgentRunServiceDeps = {
    * shutdown and reconciliation, independent of worker output.
    */
   settleWorkerUnit?: (unit: string, launcherPgid?: number) => Promise<boolean>;
+  /** NOT-837: clock for the isolation re-probe interval (tests). */
+  now?: () => number;
 };
 
 export type AgentRunRequest = {
@@ -461,7 +466,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
   const releaseMemoryUnit = (unit: string, launcherPgid?: number): void => {
     void settleMemoryUnit(unit, launcherPgid).catch(() => undefined);
   };
-  let memoryIsolationCheck: WorkerIsolationCheck | undefined;
+  let memoryIsolationCheck: { result: WorkerIsolationCheck; at: number } | undefined;
   const liveRuns = new Map<string, LiveRun>();
   // NOT-727: per-run scratch lives directly under the daemon tmp dir, so the
   // existing tmpdir sandbox allowances already cover it.
@@ -733,14 +738,19 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     let metaPath: string;
     try {
       if (workerMemoryLimits) {
-        // Cache only a proven placement: a failed probe (for example while
-        // the user manager is down) is retried on the next run instead of
-        // rejecting every run until the daemon restarts.
+        // Cache a proven placement for the daemon's life. A failed probe (for
+        // example while the user manager is down) is retried, but at most
+        // once per WORKER_ISOLATION_RETRY_MS so an unresponsive manager
+        // cannot stall the event loop on every launch.
+        const now = (deps.now ?? Date.now)();
         const isolation =
-          memoryIsolationCheck?.ok === true
-            ? memoryIsolationCheck
+          memoryIsolationCheck &&
+          (memoryIsolationCheck.result.ok || now - memoryIsolationCheck.at < WORKER_ISOLATION_RETRY_MS)
+            ? memoryIsolationCheck.result
             : verifyMemoryIsolation(workerMemoryLimits);
-        memoryIsolationCheck = isolation.ok ? isolation : undefined;
+        if (!memoryIsolationCheck || memoryIsolationCheck.result !== isolation) {
+          memoryIsolationCheck = { result: isolation, at: now };
+        }
         if (!isolation.ok) {
           drop();
           return {

@@ -144,9 +144,11 @@ export function verifyWorkerMemoryIsolation(
     unit,
     limits,
   );
+  // Synchronous on the launch path, so keep it short: a healthy manager
+  // answers in well under a second.
   const result = spawnSync(probe.command, probe.args, {
     encoding: 'utf8',
-    timeout: 15_000,
+    timeout: 5_000,
   });
   if (result.error) {
     return { ok: false, reason: result.error.message };

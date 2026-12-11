@@ -1009,7 +1009,7 @@ describe('configured worker memory containment (NOT-837)', () => {
     expect(adapter.starts).toEqual([]);
   });
 
-  it('re-probes after a failed isolation check and caches only success', async () => {
+  it('re-probes a failed isolation check at most every 30 s and caches success', async () => {
     const home = makeDir('ad-svc-home-');
     const cwd = makeDir('ad-svc-cwd-');
     const adapter = fixtureAdapter('codex', { events: successEvents() });
@@ -1018,11 +1018,18 @@ describe('configured worker memory containment (NOT-837)', () => {
       { ok: true as const },
     ];
     const verify = vi.fn(() => results.shift() ?? { ok: true as const });
+    let clock = 1_000_000;
     const { service } = makeService(home, adapter, {
       workerMemoryLimits: limits,
       verifyWorkerMemoryIsolation: verify,
+      now: () => clock,
     });
     expect(await service.start(request(cwd))).toMatchObject({ kind: 'rejected' });
+    // Within the retry interval the failure is reused: no new blocking probe.
+    clock += 1_000;
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'rejected' });
+    expect(verify).toHaveBeenCalledTimes(1);
+    clock += 30_000;
     expect(await service.start(request(cwd))).toMatchObject({ kind: 'finished', state: 'ended' });
     expect(await service.start(request(cwd))).toMatchObject({ kind: 'finished', state: 'ended' });
     expect(verify).toHaveBeenCalledTimes(2);
