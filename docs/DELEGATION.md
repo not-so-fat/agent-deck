@@ -240,16 +240,46 @@ daemon shutdown, and restart reconciliation also stop the recorded unit, so a
 worker moved outside the supervisor cgroup cannot be orphaned.
 
 The destructive host proof is opt-in and must run on the configured VPS, not
-in ordinary CI: `npm run test:vps-worker-memory`. It first enforces the robotics
-guard (`MemAvailable >= 3 GiB`), then starts two real Codex-adapter runs with
-small fixture-only limits. One worker allocates past `MemoryMax`; the other
-stays alive concurrently and completes. The test asserts the capped run's
-terminal error and log message, verifies both worker cgroups are outside
-`agent-deck.service`, and compares the service's active `MainPID` before and
-after the OOM. It prints one JSON receipt containing all three observations.
-`NOT837_VPS_FIXTURE_SERVICE`, `NOT837_VPS_FIXTURE_MEMORY_HIGH`, and
-`NOT837_VPS_FIXTURE_MEMORY_MAX` override the fixture service name and its
-safe test caps when a host needs different values.
+in ordinary CI. It submits both workers through the installed service's
+authenticated `/api/agent-runs` route; it does not construct a second run
+service in the test process. Before starting, the fixture proves that the
+configured URL's listening socket belongs to `agent-deck.service`'s MainPID
+and that the MainPID is in the service cgroup.
+
+Configure a temporary systemd drop-in with small fixture-only limits and the
+committed fake Codex executable, then restart the service *before* taking the
+receipt (replace `<WORKTREE>` with this checkout's absolute path):
+
+```ini
+[Service]
+Environment=AGENT_DECK_WORKER_MEMORY_HIGH=64M
+Environment=AGENT_DECK_WORKER_MEMORY_MAX=96M
+Environment=CODEX_BIN=<WORKTREE>/packages/backend/test-fixtures/not837-codex.mjs
+```
+
+Run the proof as the service account, with a short-lived run grant that allows
+the selected deck and an existing absolute workspace assigned to that deck:
+
+```bash
+NOT837_VPS_FIXTURE_TOKEN='<run-grant-token>' \
+NOT837_VPS_FIXTURE_DECK_ID='<allowed-deck-id>' \
+NOT837_VPS_FIXTURE_CWD='<absolute-assigned-workspace>' \
+npm run test:vps-worker-memory
+```
+
+The test preserves the robotics guard (`MemAvailable >= 3 GiB`), proves the
+service account can reach its user manager, and inspects both transient units
+while they are alive. One service-launched worker allocates past `MemoryMax`;
+the other remains live concurrently and completes. The receipt includes both
+worker cgroups and unit memory properties, the capped run's clear terminal
+error, the survivor result, and the service's unchanged active MainPID. Remove
+the fixture drop-in, restore the Agent Box supplied production limits and real
+`CODEX_BIN`, restart, and revoke the fixture grant after the proof.
+
+`NOT837_VPS_FIXTURE_URL`, `NOT837_VPS_FIXTURE_SERVICE`,
+`NOT837_VPS_FIXTURE_MEMORY_HIGH`, and `NOT837_VPS_FIXTURE_MEMORY_MAX` override
+the loopback URL, service name, and expected safe test caps when a host needs
+different values.
 
 Polling cadence: the `agent-deck-run` skill polls `run status` every 30
 seconds and caps feedback at 3 resume rounds before escalating to the human

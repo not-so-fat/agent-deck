@@ -1,44 +1,49 @@
 /**
  * Opt-in configured-VPS proof for NOT-837.
  *
- * This is deliberately excluded from ordinary `npm test`: it allocates past
- * a real cgroup MemoryMax and requires both the system and user systemd
- * managers. Run it on the configured Agent Deck VPS with:
- *
- *   npm run test:vps-worker-memory
- *
- * The fixture uses the shipped run service, shipped Codex adapter, and the
- * same systemd-run wrapper as production. Its fake Codex executable makes no
- * network or model call; one invocation exceeds its cgroup cap while a second
- * remains alive long enough to prove the units are independent.
+ * Unlike an ordinary integration test, this fixture never constructs an
+ * AgentRunService in Vitest. It submits both runs to the already-installed
+ * agent-deck.service over its authenticated run API, then proves the API
+ * listener belongs to that service's MainPID. The configured service must
+ * use the committed fake Codex executable and small fixture-only limits; see
+ * docs/DELEGATION.md for the exact drop-in and invocation.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { fileURLToPath } from 'node:url';
+import { beforeAll, describe, expect, it } from 'vitest';
 
-import { createAgentRunService } from './service';
-import { createCodexAdapter } from './codex';
-import { readRunLog } from './records';
-
-// The test harness intentionally scrubs AGENT_DECK_* variables before Vitest
-// starts, so fixture controls use a ticket-local namespace.
 const ENABLED = process.env.NOT837_VPS_MEMORY_FIXTURE === '1';
 const SERVICE = process.env.NOT837_VPS_FIXTURE_SERVICE ?? 'agent-deck.service';
+const BASE_URL = process.env.NOT837_VPS_FIXTURE_URL ?? 'http://127.0.0.1:1111';
+const TOKEN = process.env.NOT837_VPS_FIXTURE_TOKEN ?? '';
+const DECK_ID = process.env.NOT837_VPS_FIXTURE_DECK_ID ?? '';
+const CWD = process.env.NOT837_VPS_FIXTURE_CWD ?? '';
+const MEMORY_HIGH = process.env.NOT837_VPS_FIXTURE_MEMORY_HIGH ?? '64M';
+const MEMORY_MAX = process.env.NOT837_VPS_FIXTURE_MEMORY_MAX ?? '96M';
+const FIXTURE_BIN = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../test-fixtures/not837-codex.mjs',
+);
 const MIN_AVAILABLE_KIB = 3 * 1024 * 1024;
-const limits = {
-  high: process.env.NOT837_VPS_FIXTURE_MEMORY_HIGH ?? '64M',
-  max: process.env.NOT837_VPS_FIXTURE_MEMORY_MAX ?? '96M',
-};
-const deck = { id: 'deck-not-837-fixture', name: 'not-837-fixture' };
-const scratch: string[] = [];
+const TERMINAL_STATES = new Set(['ended', 'error', 'died', 'canceled']);
 
-function command(command: string, args: string[]): string {
-  const result = spawnSync(command, args, { encoding: 'utf8', timeout: 15_000 });
+type RunStatus = { runId: string; state: string };
+type RunEvent = {
+  type: string;
+  text?: string;
+  subtype?: string;
+  result?: unknown;
+  message?: string;
+};
+type EventsResponse = { state: string; events: RunEvent[] };
+
+function command(commandName: string, args: string[]): string {
+  const result = spawnSync(commandName, args, { encoding: 'utf8', timeout: 15_000 });
   if (result.status !== 0) {
     throw new Error(
-      `${command} ${args.join(' ')} failed (${result.status ?? 'signal'}): ${result.stderr || result.stdout}`,
+      `${commandName} ${args.join(' ')} failed (${result.status ?? 'signal'}): ${result.stderr || result.stdout}`,
     );
   }
   return result.stdout.trim();
@@ -57,133 +62,179 @@ function availableMemoryKib(): number {
   return Number(match[1]);
 }
 
-function makeScratch(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), prefix));
-  scratch.push(dir);
-  return dir;
+function assertServiceConfiguration(): void {
+  const environment = command('systemctl', ['show', SERVICE, '--property=Environment', '--value']);
+  expect(environment).toContain(`AGENT_DECK_WORKER_MEMORY_HIGH=${MEMORY_HIGH}`);
+  expect(environment).toContain(`AGENT_DECK_WORKER_MEMORY_MAX=${MEMORY_MAX}`);
+  expect(environment).toContain(`CODEX_BIN=${FIXTURE_BIN}`);
 }
 
-function writeFakeCodex(dir: string): string {
-  const file = path.join(dir, 'codex-not-837-fixture.mjs');
-  fs.writeFileSync(
-    file,
-    `#!/usr/bin/env node
-const args = process.argv.slice(2);
-if (args[0] === '--version') {
-  console.log('codex-cli 0.169.0 fixture');
-  process.exit(0);
-}
-if (args[0] === 'login' && args[1] === 'status') {
-  console.error('Logged in using VPS fixture');
-  process.exit(0);
-}
-const prompt = args.at(-1);
-const cgroup = await import('node:fs').then(({ readFileSync }) => readFileSync('/proc/self/cgroup', 'utf8').trim());
-const thread = prompt === 'exceed-memory-cap' ? 'thread-doomed' : 'thread-survivor';
-console.log(JSON.stringify({ type: 'thread.started', thread_id: thread }));
-console.log(JSON.stringify({ type: 'item.completed', item: { id: 'cgroup', type: 'agent_message', text: cgroup } }));
-if (prompt === 'exceed-memory-cap') {
-  const pages = [];
-  while (true) {
-    const page = Buffer.allocUnsafe(8 * 1024 * 1024);
-    page.fill(0xa5);
-    pages.push(page);
+/** Prove the configured HTTP endpoint is a socket held by the service MainPID. */
+function assertServiceOwnsUrl(pid: number): void {
+  const url = new URL(BASE_URL);
+  expect(url.protocol).toBe('http:');
+  expect(['127.0.0.1', 'localhost', '::1']).toContain(url.hostname);
+  const port = Number(url.port || '80');
+  const portHex = port.toString(16).toUpperCase().padStart(4, '0');
+  const listeningInodes = new Set<string>();
+  for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    for (const line of fs.readFileSync(table, 'utf8').trim().split('\n').slice(1)) {
+      const fields = line.trim().split(/\s+/);
+      const localPort = fields[1]?.split(':').at(-1);
+      if (localPort === portHex && fields[3] === '0A' && fields[9]) {
+        listeningInodes.add(fields[9]);
+      }
+    }
   }
+  expect(listeningInodes.size, `no loopback listener found for ${BASE_URL}`).toBeGreaterThan(0);
+  const held = fs.readdirSync(`/proc/${pid}/fd`).some((fd) => {
+    try {
+      const target = fs.readlinkSync(`/proc/${pid}/fd/${fd}`);
+      const match = /^socket:\[(\d+)\]$/.exec(target);
+      return match ? listeningInodes.has(match[1]) : false;
+    } catch {
+      return false;
+    }
+  });
+  expect(held, `${SERVICE} MainPID ${pid} does not own the listener at ${BASE_URL}`).toBe(true);
+  expect(fs.readFileSync(`/proc/${pid}/cgroup`, 'utf8')).toContain(`/system.slice/${SERVICE}`);
 }
-await new Promise((resolve) => setTimeout(resolve, 3000));
-console.log(JSON.stringify({ type: 'item.completed', item: { id: 'done', type: 'agent_message', text: 'survivor completed' } }));
-console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }));
-`,
-    { mode: 0o755 },
+
+async function api<T>(pathname: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(new URL(pathname, BASE_URL), {
+    ...init,
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      ...(init?.headers ?? {}),
+    },
+  });
+  const body = (await response.json()) as { success?: boolean; data?: T; error?: unknown };
+  if (!response.ok || body.success !== true || body.data === undefined) {
+    throw new Error(`${init?.method ?? 'GET'} ${pathname} failed (${response.status}): ${JSON.stringify(body)}`);
+  }
+  return body.data;
+}
+
+async function startRun(prompt: string): Promise<string> {
+  const data = await api<RunStatus>('/api/agent-runs', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'idempotency-key': `not837-${prompt}-${Date.now()}`,
+    },
+    body: JSON.stringify({ deckId: DECK_ID, client: 'codex', cwd: CWD, prompt, tools: 'readonly' }),
+  });
+  return data.runId;
+}
+
+async function events(runId: string): Promise<EventsResponse> {
+  return api<EventsResponse>(`/api/agent-runs/${runId}/events?limit=1000`);
+}
+
+async function waitFor<T>(read: () => Promise<T>, ready: (value: T) => boolean, label: string): Promise<T> {
+  const deadline = Date.now() + 30_000;
+  let value = await read();
+  while (!ready(value) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    value = await read();
+  }
+  expect(ready(value), `timed out waiting for ${label}: ${JSON.stringify(value)}`).toBe(true);
+  return value;
+}
+
+function cgroupFromEvents(value: EventsResponse): string | undefined {
+  return value.events.find((event) => event.type === 'text' && event.text?.startsWith('0::/'))?.text;
+}
+
+function unitReceipt(runId: string, workerCgroup: string): Record<string, string> {
+  const unit = `agent-deck-worker-${runId}.service`;
+  const output = command('systemctl', [
+    '--user',
+    'show',
+    unit,
+    '--property=ActiveState,ControlGroup,MemoryHigh,MemoryMax',
+  ]);
+  const properties = Object.fromEntries(
+    output.split('\n').map((line) => {
+      const separator = line.indexOf('=');
+      return [line.slice(0, separator), line.slice(separator + 1)];
+    }),
   );
-  return file;
+  expect(properties.ActiveState).toBe('active');
+  expect(properties.ControlGroup).toBeTruthy();
+  expect(workerCgroup).toContain(properties.ControlGroup);
+  expect(workerCgroup).not.toContain(`/system.slice/${SERVICE}`);
+  expect(Number(properties.MemoryHigh)).toBeGreaterThan(0);
+  expect(Number(properties.MemoryMax)).toBeGreaterThan(Number(properties.MemoryHigh));
+  return { unit, ...properties };
 }
 
 beforeAll(() => {
   if (!ENABLED) return;
+  expect(TOKEN, 'NOT837_VPS_FIXTURE_TOKEN is required').not.toBe('');
+  expect(DECK_ID, 'NOT837_VPS_FIXTURE_DECK_ID is required').not.toBe('');
+  expect(CWD, 'NOT837_VPS_FIXTURE_CWD is required').not.toBe('');
+  expect(path.isAbsolute(CWD), 'NOT837_VPS_FIXTURE_CWD must be absolute').toBe(true);
+  expect(fs.statSync(CWD).isDirectory(), 'NOT837_VPS_FIXTURE_CWD must exist').toBe(true);
   expect(availableMemoryKib(), 'robotics guard requires MemAvailable >= 3 GiB').toBeGreaterThanOrEqual(
     MIN_AVAILABLE_KIB,
   );
   command('systemctl', ['--user', 'show-environment']);
-});
-
-afterAll(() => {
-  for (const dir of scratch) fs.rmSync(dir, { recursive: true, force: true });
+  assertServiceConfiguration();
 });
 
 describe.skipIf(!ENABLED)('configured VPS worker memory containment (NOT-837)', () => {
   it(
-    'OOM-kills one real adapter run without restarting the service or its concurrent run',
+    'OOM-kills one service-launched run while its concurrent run and supervisor survive',
     async () => {
       const mainPidBefore = serviceMainPid();
-      const homeDir = makeScratch('agent-deck-not-837-home-');
-      const cwd = makeScratch('agent-deck-not-837-cwd-');
-      const fakeCodex = writeFakeCodex(makeScratch('agent-deck-not-837-bin-'));
-      const adapter = createCodexAdapter({
-        bin: fakeCodex,
-        isGitRepo: () => true,
-        homeDir,
-      });
-      const service = createAgentRunService({
-        homeDir,
-        resolveDeck: async () => deck,
-        resolveDeckBinding: async () => ({ deckId: deck.id, deckName: deck.name }),
-        createAdapter: () => adapter,
-        workerMemoryLimits: limits,
-      });
+      assertServiceOwnsUrl(mainPidBefore);
 
-      const [capped, survivor] = await Promise.all([
-        service.start({
-          deckRef: deck.name,
-          client: 'codex',
-          cwd,
-          prompt: 'exceed-memory-cap',
-          tools: 'readonly',
-        }),
-        service.start({
-          deckRef: deck.name,
-          client: 'codex',
-          cwd,
-          prompt: 'survive-concurrent-oom',
-          tools: 'readonly',
-        }),
+      const [cappedRunId, survivorRunId] = await Promise.all([
+        startRun('exceed-memory-cap'),
+        startRun('survive-concurrent-oom'),
       ]);
 
-      expect(capped).toMatchObject({
-        kind: 'finished',
-        state: 'error',
-        failure: 'Worker memory limit exceeded',
-      });
-      expect(survivor).toMatchObject({ kind: 'finished', state: 'ended' });
-      if (capped.kind !== 'finished' || survivor.kind !== 'finished') {
-        throw new Error('both fixture runs must reach a terminal state');
-      }
-      const cappedLog = readRunLog(capped.logPath);
-      const survivorLog = readRunLog(survivor.logPath);
-      expect(cappedLog.lines.at(-1)).toMatchObject({
-        t: 'error',
-        message: 'Worker memory limit exceeded',
-      });
-      expect(survivorLog.lines).toContainEqual(
-        expect.objectContaining({ t: 'result', subtype: 'success', result: 'survivor completed' }),
+      const [cappedStarted, survivorStarted] = await Promise.all([
+        waitFor(() => events(cappedRunId), (value) => cgroupFromEvents(value) !== undefined, 'capped cgroup'),
+        waitFor(() => events(survivorRunId), (value) => cgroupFromEvents(value) !== undefined, 'survivor cgroup'),
+      ]);
+      const cappedCgroup = cgroupFromEvents(cappedStarted)!;
+      const survivorCgroup = cgroupFromEvents(survivorStarted)!;
+      const cappedUnit = unitReceipt(cappedRunId, cappedCgroup);
+      const survivorUnit = unitReceipt(survivorRunId, survivorCgroup);
+      expect(cappedUnit.ControlGroup).not.toBe(survivorUnit.ControlGroup);
+
+      const [capped, survivor] = await Promise.all([
+        waitFor(() => events(cappedRunId), (value) => TERMINAL_STATES.has(value.state), 'capped terminal state'),
+        waitFor(() => events(survivorRunId), (value) => TERMINAL_STATES.has(value.state), 'survivor terminal state'),
+      ]);
+      expect(capped.state).toBe('error');
+      expect(capped.events).toContainEqual(
+        expect.objectContaining({ type: 'error', message: 'Worker memory limit exceeded' }),
       );
-      const cgroups = [...cappedLog.lines, ...survivorLog.lines]
-        .filter((line) => line.t === 'text')
-        .map((line) => line.text);
-      expect(cgroups).not.toContainEqual(expect.stringContaining('/system.slice/agent-deck.service'));
+      expect(survivor.state).toBe('ended');
+      expect(survivor.events).toContainEqual(
+        expect.objectContaining({ type: 'result', subtype: 'success', result: 'survivor completed' }),
+      );
 
       const mainPidAfter = serviceMainPid();
       expect(mainPidAfter).toBe(mainPidBefore);
+      assertServiceOwnsUrl(mainPidAfter);
       console.info(
         JSON.stringify({
           fixture: 'NOT-837',
-          supervisor: { service: SERVICE, active: true, mainPidBefore, mainPidAfter },
-          cappedRun: { runId: capped.runId, state: capped.state, failure: capped.failure },
-          concurrentRun: { runId: survivor.runId, state: survivor.state },
-          cgroups,
+          supervisor: { service: SERVICE, active: true, mainPidBefore, mainPidAfter, url: BASE_URL },
+          cappedRun: { runId: cappedRunId, state: capped.state, cgroup: cappedCgroup, unit: cappedUnit },
+          concurrentRun: {
+            runId: survivorRunId,
+            state: survivor.state,
+            cgroup: survivorCgroup,
+            unit: survivorUnit,
+          },
         }),
       );
     },
-    30_000,
+    45_000,
   );
 });
