@@ -237,6 +237,49 @@ describe('synchronous worker stop at daemon shutdown (NOT-837)', () => {
     expect(fs.readFileSync(path.join(root, 'app.slice/live.service/cgroup.kill'), 'utf8')).toBe('');
   });
 
+  it('locates a worker in a slice that is listable but not searchable', () => {
+    const root = makeRoot();
+    const slice = path.join(root, 'noexec.slice');
+    fs.mkdirSync(path.join(slice, 'w.service'), { recursive: true });
+    fs.chmodSync(slice, 0o444);
+    try {
+      const result = requestWorkerUnitsStopNow(['w.service'], {
+        systemctl: () => ({ status: null, error: new Error('timeout') }),
+        userManagerCgroup: root,
+      });
+      if (process.getuid?.() === 0) return;
+      // Found by listing; the kill cannot be written, so it is reported.
+      expect(result).toEqual({ queued: false, killed: [], failed: ['w.service'] });
+    } finally {
+      fs.chmodSync(slice, 0o755);
+    }
+  });
+
+  it('still retries located workers gracefully when another unit is unresolved', () => {
+    const root = makeRoot();
+    fs.mkdirSync(path.join(root, 'app.slice/live.service'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'app.slice/live.service/cgroup.kill'), '');
+    const locked = path.join(root, 'locked.slice');
+    fs.mkdirSync(locked);
+    fs.chmodSync(locked, 0o000);
+    try {
+      const calls: string[][] = [];
+      const result = requestWorkerUnitsStopNow(['stale.service', 'live.service'], {
+        systemctl: (args) => {
+          calls.push(args);
+          return { status: args.includes('stale.service') ? 5 : 0 };
+        },
+        userManagerCgroup: root,
+      });
+      if (process.getuid?.() === 0) return;
+      expect(calls.at(-1)).toEqual(['--user', 'stop', '--no-block', 'live.service']);
+      expect(result).toEqual({ queued: false, killed: [], failed: ['stale.service'] });
+      expect(fs.readFileSync(path.join(root, 'app.slice/live.service/cgroup.kill'), 'utf8')).toBe('');
+    } finally {
+      fs.chmodSync(locked, 0o755);
+    }
+  });
+
   it('reports a unit as failed, not gone, when the search is incomplete', () => {
     const root = makeRoot();
     const unreadable = path.join(root, 'locked.slice');

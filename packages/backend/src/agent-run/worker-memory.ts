@@ -231,12 +231,16 @@ type CgroupLookup = { path?: string; complete: boolean };
  * the whole tree was searched.
  */
 function findUnitCgroup(dir: string, unit: string): CgroupLookup {
-  if (fs.existsSync(`${dir}/${unit}`)) return { path: `${dir}/${unit}`, complete: true };
+  // Decide from the listing alone: a slice that is readable but not
+  // searchable still lists the unit, while existsSync would report a miss.
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
     return { complete: false };
+  }
+  if (entries.some((entry) => entry.name === unit)) {
+    return { path: `${dir}/${unit}`, complete: true };
   }
   let complete = true;
   for (const entry of entries) {
@@ -278,30 +282,24 @@ export function requestWorkerUnitsStopNow(
   for (const unit of units) {
     lookups.set(unit, root ? findUnitCgroup(root, unit) : { complete: false });
   }
-  // Not found after a complete search: the unit is already gone.
-  const remaining = units.filter((unit) => {
+  // Not found after a complete search: the unit is already gone. Not
+  // located by an incomplete search: unresolved, reported as failed.
+  const located = units.filter((unit) => lookups.get(unit)!.path !== undefined);
+  for (const unit of units) {
     const lookup = lookups.get(unit)!;
-    return lookup.path !== undefined || !lookup.complete;
-  });
-  if (remaining.length === 0) return result;
-  // The manager answered but refused the batch (typically one unit already
-  // gone, which also fails `stop`): retry gracefully for the survivors only,
-  // so a stale unit cannot turn a queued graceful stop into a hard kill.
-  if (!first.error) {
-    const located = remaining.filter((unit) => lookups.get(unit)!.path !== undefined);
-    if (located.length === remaining.length) {
-      const retry = stop(located);
-      if (retry.status === 0 && !retry.error) return { ...result, queued: true };
-    }
+    if (lookup.path === undefined && !lookup.complete) result.failed.push(unit);
   }
-  for (const unit of remaining) {
-    const cgroup = lookups.get(unit)!.path;
-    if (!cgroup) {
-      result.failed.push(unit);
-      continue;
-    }
+  if (located.length === 0) return result;
+  // The manager answered but refused the batch (typically one unit already
+  // gone, which also fails `stop`): retry gracefully for the located units
+  // only, so a stale unit cannot turn a queued graceful stop into a hard kill.
+  if (!first.error) {
+    const retry = stop(located);
+    if (retry.status === 0 && !retry.error) return { ...result, queued: result.failed.length === 0 };
+  }
+  for (const unit of located) {
     try {
-      fs.writeFileSync(`${cgroup}/cgroup.kill`, '1');
+      fs.writeFileSync(`${lookups.get(unit)!.path}/cgroup.kill`, '1');
       result.killed.push(unit);
     } catch {
       result.failed.push(unit);
