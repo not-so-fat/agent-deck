@@ -242,7 +242,16 @@ must be available to the service account (including linger where required).
 An OOM result from systemd ends only that worker unit. The run becomes terminal
 `error` and its log contains `Worker memory limit exceeded`. Cancellation,
 daemon shutdown, and restart reconciliation also stop the recorded unit, so a
-worker moved outside the supervisor cgroup cannot be orphaned.
+worker moved outside the supervisor cgroup cannot be orphaned. At daemon
+shutdown one bounded (2 s) `systemctl --user stop --no-block` call queues the
+stop for every live worker before the process exits; if it fails, each
+remaining worker cgroup is killed through `cgroup.kill`.
+
+`MemoryHigh` below `MemoryMax` throttles rather than kills: with no swap, a
+runaway worker measured on the VPS sat just under `MemoryMax` (peak 95.6M of
+96M, 244 ms CPU in 30 s) without being OOM-killed. Its memory stays contained,
+but the run stalls until its own deadline. Hosts that prefer a prompt OOM
+result can set `MemoryHigh` equal to `MemoryMax`.
 
 The destructive host proof is opt-in and must run on the configured VPS, not
 in ordinary CI. It submits both workers through the installed service's
@@ -258,7 +267,7 @@ receipt (replace `<WORKTREE>` with this checkout's absolute path):
 
 ```ini
 [Service]
-Environment=AGENT_DECK_WORKER_MEMORY_HIGH=64M
+Environment=AGENT_DECK_WORKER_MEMORY_HIGH=96M
 Environment=AGENT_DECK_WORKER_MEMORY_MAX=96M
 Environment=CODEX_BIN=<WORKTREE>/packages/backend/test-fixtures/not837-codex.mjs
 ```
@@ -290,6 +299,9 @@ The supervisor checks then use `systemctl --user`, and every worker must sit
 outside the supervisor's own cgroup, wherever the host placed it. This does
 not replace the post-deploy check that production `agent-deck.service` keeps
 its MainPID.
+
+The fixture uses `MemoryHigh` equal to `MemoryMax` so that the capped worker
+reaches its OOM within the test window (see the throttling note above).
 
 `NOT837_VPS_FIXTURE_URL`, `NOT837_VPS_FIXTURE_SERVICE`,
 `NOT837_VPS_FIXTURE_MEMORY_HIGH`, and `NOT837_VPS_FIXTURE_MEMORY_MAX` override

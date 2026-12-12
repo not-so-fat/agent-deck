@@ -26,7 +26,9 @@ const BASE_URL = process.env.NOT837_VPS_FIXTURE_URL ?? 'http://127.0.0.1:1111';
 const TOKEN = process.env.NOT837_VPS_FIXTURE_TOKEN ?? '';
 const DECK_ID = process.env.NOT837_VPS_FIXTURE_DECK_ID ?? '';
 const CWD = process.env.NOT837_VPS_FIXTURE_CWD ?? '';
-const MEMORY_HIGH = process.env.NOT837_VPS_FIXTURE_MEMORY_HIGH ?? '64M';
+// HIGH equals MAX on purpose: with HIGH below MAX and no swap, the kernel
+// throttles a runaway allocation just under MAX instead of OOM-killing it.
+const MEMORY_HIGH = process.env.NOT837_VPS_FIXTURE_MEMORY_HIGH ?? '96M';
 const MEMORY_MAX = process.env.NOT837_VPS_FIXTURE_MEMORY_MAX ?? '96M';
 /** Optional AGENT_DECK_WORKER_SLICE the fixture service was configured with. */
 const SLICE = process.env.NOT837_VPS_FIXTURE_SLICE ?? '';
