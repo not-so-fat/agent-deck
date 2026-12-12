@@ -469,7 +469,9 @@ describe('D1 hostile root and package launches', () => {
     try {
       result = spawnSync(
         turboBin,
-        ['run', 'test', '--filter=@agent-deck/shared', '--force'],
+        // The outer test pipeline already built shared. Rebuilding it here
+        // would rewrite dist while sibling suites load it in subprocesses.
+        ['run', 'test', '--filter=@agent-deck/shared', '--only', '--force'],
         { cwd: ROOT, env, encoding: 'utf8', timeout: 590_000, maxBuffer: 64 * 1024 * 1024 },
       );
     } finally {
