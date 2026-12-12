@@ -191,21 +191,66 @@ describe('synchronous worker stop at daemon shutdown (NOT-837)', () => {
     expect(result).toEqual({ queued: true, killed: [], failed: [] });
   });
 
-  it('kills surviving unit cgroups directly when systemctl fails or times out', () => {
+  it('kills surviving unit cgroups directly when systemctl times out', () => {
     const root = makeRoot();
-    const nested = path.join(root, 'agent.slice/agent-deck.slice/agent-deck-workers.slice/b.service');
+    // Seven dashes nest seven slices deep: the search has no depth cap.
+    const deep = 'a.slice/a-b.slice/a-b-c.slice/a-b-c-d.slice/a-b-c-d-e.slice/a-b-c-d-e-f.slice/a-b-c-d-e-f-g.slice';
+    const nested = path.join(root, deep, 'b.service');
     fs.mkdirSync(path.join(root, 'app.slice/a.service'), { recursive: true });
     fs.mkdirSync(nested, { recursive: true });
     fs.writeFileSync(path.join(root, 'app.slice/a.service/cgroup.kill'), '');
     fs.writeFileSync(path.join(nested, 'cgroup.kill'), '');
     // c.service has no cgroup left (already gone); d.service cannot be killed.
     fs.mkdirSync(path.join(root, 'app.slice/d.service/cgroup.kill'), { recursive: true });
+    const calls: string[][] = [];
     const result = requestWorkerUnitsStopNow(['a.service', 'b.service', 'c.service', 'd.service'], {
-      systemctl: () => ({ status: null, error: new Error('spawnSync systemctl ETIMEDOUT') }),
+      systemctl: (args) => {
+        calls.push(args);
+        return { status: null, error: new Error('spawnSync systemctl ETIMEDOUT') };
+      },
       userManagerCgroup: root,
     });
+    // A manager that did not answer is not asked again.
+    expect(calls).toHaveLength(1);
     expect(result).toEqual({ queued: false, killed: ['a.service', 'b.service'], failed: ['d.service'] });
     expect(fs.readFileSync(path.join(root, 'app.slice/a.service/cgroup.kill'), 'utf8')).toBe('1');
     expect(fs.readFileSync(path.join(nested, 'cgroup.kill'), 'utf8')).toBe('1');
+  });
+
+  it('retries gracefully for survivors when a stale unit fails the batch', () => {
+    const root = makeRoot();
+    fs.mkdirSync(path.join(root, 'app.slice/live.service'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'app.slice/live.service/cgroup.kill'), '');
+    const calls: string[][] = [];
+    const result = requestWorkerUnitsStopNow(['stale.service', 'live.service'], {
+      systemctl: (args) => {
+        calls.push(args);
+        return { status: args.includes('stale.service') ? 5 : 0 };
+      },
+      userManagerCgroup: root,
+    });
+    expect(calls).toEqual([
+      ['--user', 'stop', '--no-block', 'stale.service', 'live.service'],
+      ['--user', 'stop', '--no-block', 'live.service'],
+    ]);
+    expect(result).toEqual({ queued: true, killed: [], failed: [] });
+    expect(fs.readFileSync(path.join(root, 'app.slice/live.service/cgroup.kill'), 'utf8')).toBe('');
+  });
+
+  it('reports a unit as failed, not gone, when the search is incomplete', () => {
+    const root = makeRoot();
+    const unreadable = path.join(root, 'locked.slice');
+    fs.mkdirSync(path.join(unreadable, 'inner.slice'), { recursive: true });
+    fs.chmodSync(unreadable, 0o000);
+    try {
+      const result = requestWorkerUnitsStopNow(['hidden.service'], {
+        systemctl: () => ({ status: null, error: new Error('timeout') }),
+        userManagerCgroup: root,
+      });
+      if (process.getuid?.() === 0) return; // root can read anything
+      expect(result).toEqual({ queued: false, killed: [], failed: ['hidden.service'] });
+    } finally {
+      fs.chmodSync(unreadable, 0o755);
+    }
   });
 });

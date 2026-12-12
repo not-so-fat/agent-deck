@@ -244,8 +244,10 @@ An OOM result from systemd ends only that worker unit. The run becomes terminal
 daemon shutdown, and restart reconciliation also stop the recorded unit, so a
 worker moved outside the supervisor cgroup cannot be orphaned. At daemon
 shutdown one bounded (2 s) `systemctl --user stop --no-block` call queues the
-stop for every live worker before the process exits; if it fails, each
-remaining worker cgroup is killed through `cgroup.kill`.
+stop for every live worker before the process exits. If the manager refuses
+the batch (for example one unit already gone), the surviving units get one
+more graceful call; if the manager does not answer, each surviving worker
+cgroup is killed through `cgroup.kill`.
 
 `MemoryHigh` below `MemoryMax` throttles rather than kills: with no swap, a
 runaway worker measured on the VPS sat just under `MemoryMax` (peak 95.6M of

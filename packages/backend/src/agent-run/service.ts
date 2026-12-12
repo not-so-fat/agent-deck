@@ -1320,7 +1320,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       // synchronously (one bounded call), then keep settling while we live.
       if (units.length > 0) {
         const stopped = stopMemoryUnitsNow(units);
-        if (!stopped.queued) {
+        if (stopped.killed.length > 0 || stopped.failed.length > 0) {
           console.warn(
             `agent-run shutdown: systemctl stop did not succeed; killed ${stopped.killed.length} worker cgroup(s) directly` +
               (stopped.failed.length > 0 ? `; could not stop ${stopped.failed.join(', ')}` : ''),

@@ -222,32 +222,43 @@ function userManagerCgroupDir(): string | undefined {
   return `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service`;
 }
 
-/** Bounded walk through nested slices for the unit's cgroup directory. */
-function findUnitCgroup(dir: string, unit: string, depth = 0): string | undefined {
-  if (fs.existsSync(`${dir}/${unit}`)) return `${dir}/${unit}`;
-  if (depth >= 6) return undefined;
+type CgroupLookup = { path?: string; complete: boolean };
+
+/**
+ * Walk every nested slice (no depth cap: systemd nests one level per dash in
+ * the slice name) for the unit's cgroup directory. `complete` is false when a
+ * directory could not be read, so "not found" is only trusted as "gone" when
+ * the whole tree was searched.
+ */
+function findUnitCgroup(dir: string, unit: string): CgroupLookup {
+  if (fs.existsSync(`${dir}/${unit}`)) return { path: `${dir}/${unit}`, complete: true };
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
-    return undefined;
+    return { complete: false };
   }
+  let complete = true;
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.endsWith('.slice')) continue;
-    const found = findUnitCgroup(`${dir}/${entry.name}`, unit, depth + 1);
-    if (found) return found;
+    const found = findUnitCgroup(`${dir}/${entry.name}`, unit);
+    if (found.path) return found;
+    complete &&= found.complete;
   }
-  return undefined;
+  return { complete };
 }
 
 /**
  * Daemon shutdown: stop every contained worker before the process exits.
  * The worker units sit outside the daemon's cgroup, so nothing else stops
  * them, and an async stop may never be spawned before exit. One
- * `systemctl --user stop --no-block` call queues all the jobs, bounded at two
- * seconds in total. If it does not succeed (user manager stalled, or a unit
- * already gone), every unit whose cgroup still exists is killed directly via
- * cgroup.kill, which does not depend on the user manager.
+ * `systemctl --user stop --no-block` call queues all the jobs (2 s bound).
+ * If it does not succeed, units proven gone by a complete cgroup search are
+ * dropped. When the manager answered (a stale unit fails the whole batch),
+ * the survivors get one more graceful call (2 s bound). Only if that also
+ * fails, or the manager did not answer, is each surviving cgroup killed via
+ * cgroup.kill, which does not depend on the user manager. A unit that could
+ * not be located by a complete search is reported as failed, never as gone.
  */
 export function requestWorkerUnitsStopNow(
   units: string[],
@@ -259,14 +270,34 @@ export function requestWorkerUnitsStopNow(
     options.systemctl ??
     ((args: string[]) =>
       spawnSync('systemctl', args, { stdio: 'ignore', timeout: STOP_NOW_TIMEOUT_MS }));
-  const stop = systemctl(['--user', 'stop', '--no-block', ...units]);
-  if (stop.status === 0 && !stop.error) return { ...result, queued: true };
+  const stop = (batch: string[]) => systemctl(['--user', 'stop', '--no-block', ...batch]);
+  const first = stop(units);
+  if (first.status === 0 && !first.error) return { ...result, queued: true };
   const root = options.userManagerCgroup ?? userManagerCgroupDir();
+  const lookups = new Map<string, CgroupLookup>();
   for (const unit of units) {
-    const cgroup = root ? findUnitCgroup(root, unit) : undefined;
+    lookups.set(unit, root ? findUnitCgroup(root, unit) : { complete: false });
+  }
+  // Not found after a complete search: the unit is already gone.
+  const remaining = units.filter((unit) => {
+    const lookup = lookups.get(unit)!;
+    return lookup.path !== undefined || !lookup.complete;
+  });
+  if (remaining.length === 0) return result;
+  // The manager answered but refused the batch (typically one unit already
+  // gone, which also fails `stop`): retry gracefully for the survivors only,
+  // so a stale unit cannot turn a queued graceful stop into a hard kill.
+  if (!first.error) {
+    const located = remaining.filter((unit) => lookups.get(unit)!.path !== undefined);
+    if (located.length === remaining.length) {
+      const retry = stop(located);
+      if (retry.status === 0 && !retry.error) return { ...result, queued: true };
+    }
+  }
+  for (const unit of remaining) {
+    const cgroup = lookups.get(unit)!.path;
     if (!cgroup) {
-      // No cgroup left: the unit is already gone (or cannot be located).
-      if (!root) result.failed.push(unit);
+      result.failed.push(unit);
       continue;
     }
     try {
