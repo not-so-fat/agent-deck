@@ -102,6 +102,8 @@ export type RunMeta = {
    */
   pgid?: number;
   pgidStartedAt?: string;
+  /** NOT-837: transient user service containing this worker and descendants. */
+  workerUnit?: string;
   canceledAt?: string;
   /** Present only when the launch bypassed a client workspace-trust guard. */
   trustOverride?: true;

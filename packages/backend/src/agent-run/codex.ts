@@ -53,6 +53,11 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  WORKER_MEMORY_LIMIT_EXCEEDED,
+  workerWasOomKilled,
+  wrapWorkerCommand,
+} from './worker-memory';
 import { WORKER_PROFILES } from './profiles';
 
 /** Tool-profile mapping: readonly is `-s read-only`, edit is `-s workspace-write`. */
@@ -1205,9 +1210,13 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): ClientAdapter {
       try {
         // No pin env on the child: the `-c` argv override above is the only
         // carrier (Codex MCP servers never see inherited env).
-        child = spawnFn(bin, argv, {
+        const childEnv = runWorkerEnv(args.scratchDir);
+        const launch = args.workerMemory
+          ? wrapWorkerCommand(bin, argv, args.workerMemory.unit, args.workerMemory.limits, childEnv)
+          : { command: bin, args: argv };
+        child = spawnFn(launch.command, launch.args, {
           cwd: args.cwd,
-          env: runWorkerEnv(args.scratchDir),
+          env: childEnv,
           ...(args.control ? { control: args.control } : {}),
         });
       } catch (error) {
@@ -1231,6 +1240,9 @@ export function createCodexAdapter(deps: CodexAdapterDeps = {}): ClientAdapter {
       }
       const { code, stderrTail } = settled;
       if (code !== 0) {
+        if (workerWasOomKilled(stderrTail)) {
+          throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
+        }
         throw new Error(
           `codex exited with code ${code}${stderrTail ? `: ${stderrTail.slice(0, 300)}` : ''}`,
         );

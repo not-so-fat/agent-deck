@@ -988,6 +988,252 @@ describe('claude resume provenance (NOT-672)', () => {
   });
 });
 
+describe('configured worker memory containment (NOT-837)', () => {
+  const limits = { high: '2500M', max: '3G' };
+
+  it('fails closed when the user manager cannot place workers outside agent-deck.service', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: false, reason: 'still in supervisor cgroup' }),
+    });
+
+    expect(await service.start(request(cwd))).toEqual({
+      kind: 'rejected',
+      code: 'client_unavailable',
+      message:
+        'Worker memory isolation unavailable: still in supervisor cgroup. No worker was started.',
+    });
+    expect(adapter.starts).toEqual([]);
+  });
+
+  it('re-probes a failed isolation check at most every 30 s and caches success', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const results = [
+      { ok: false as const, reason: 'Failed to connect to bus: No medium found' },
+      { ok: true as const },
+    ];
+    const verify = vi.fn(() => results.shift() ?? { ok: true as const });
+    let clock = 1_000_000;
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: verify,
+      now: () => clock,
+    });
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'rejected' });
+    // Within the retry interval the failure is reused: no new blocking probe.
+    clock += 1_000;
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'rejected' });
+    expect(verify).toHaveBeenCalledTimes(1);
+    clock += 30_000;
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'finished', state: 'ended' });
+    expect(await service.start(request(cwd))).toMatchObject({ kind: 'finished', state: 'ended' });
+    expect(verify).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives every configured run an independent recorded transient unit', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+    });
+
+    const first = await service.start(request(cwd));
+    const second = await service.start(request(cwd));
+    if (first.kind !== 'finished' || second.kind !== 'finished') throw new Error('expected runs');
+    const units = adapter.starts.map((start) => start.workerMemory?.unit);
+    expect(units).toEqual([
+      `agent-deck-worker-${first.runId}.service`,
+      `agent-deck-worker-${second.runId}.service`,
+    ]);
+    expect(new Set(units).size).toBe(2);
+    expect(adapter.starts[0].workerMemory?.limits).toEqual(limits);
+    expect(readRunMeta(first.metaPath)).toMatchObject({
+      ok: true,
+      meta: { workerUnit: units[0], state: 'ended' },
+    });
+  });
+
+  it('records an OOM-killed worker as a clear terminal error while another run completes', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const doomed = fixtureAdapter('codex', { fail: new Error('Worker memory limit exceeded') });
+    const survivor = fixtureAdapter('muse', { events: successEvents('ses_survivor') });
+    const createAdapter = vi.fn((client: RunClient) => (client === 'codex' ? doomed : survivor));
+    const service = createAgentRunService({
+      homeDir: home,
+      resolveDeck: async () => DECK,
+      resolveDeckBinding: async () => ({ deckId: DECK.id, deckName: DECK.name }),
+      claudeProbe: async () => ({ ok: true }),
+      createAdapter,
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+    });
+
+    const [capped, other] = await Promise.all([
+      service.start(request(cwd, { client: 'codex' })),
+      service.start(request(cwd, { client: 'muse' })),
+    ]);
+    expect(capped).toMatchObject({
+      kind: 'finished',
+      state: 'error',
+      failure: 'Worker memory limit exceeded',
+    });
+    expect(other).toMatchObject({ kind: 'finished', state: 'ended', sessionId: 'ses_survivor' });
+    if (capped.kind !== 'finished') throw new Error('expected capped run');
+    expect(readJsonl(capped.logPath).at(-1)).toMatchObject({
+      t: 'error',
+      message: 'Worker memory limit exceeded',
+    });
+  });
+});
+
+describe('configured worker unit cancellation race (NOT-837)', () => {
+  const limits = { high: '2500M', max: '3G' };
+
+  it('settles the unit from cancel and launch, independent of a silent worker', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const calls: string[] = [];
+    let releaseSpawn!: () => void;
+    const spawnGate = new Promise<void>((resolve) => {
+      releaseSpawn = resolve;
+    });
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const adapter = fixtureAdapter('codex', {});
+    // eslint-disable-next-line require-yield -- the launcher never emits
+    adapter.start = async function* (args) {
+      adapter.starts.push(args);
+      // Async client setup (preflight, config) before the launcher exists.
+      await spawnGate;
+      calls.push('spawn');
+      args.control?.onProcessGroup(424242);
+      // A silent worker keeps the launcher's stdout open: no events, no end.
+      await workerGate;
+      throw new Error('systemd-run terminated');
+    };
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+      killProcessGroup: (pgid) => calls.push(`kill:${pgid}`),
+      stopWorkerUnit: (unit) => {
+        calls.push(`stop:${unit}`);
+      },
+      settleWorkerUnit: async (unit, pgid) => {
+        calls.push(`settle:${unit}:${pgid ?? '-'}`);
+        return true;
+      },
+    });
+
+    const launched = await service.launch(request(cwd), { ownProcessGroup: true });
+    if (launched.kind !== 'launched') throw new Error('expected a launched run');
+    const unit = `agent-deck-worker-${launched.runId}.service`;
+    expect(service.cancel(launched.runId)).toEqual({ kind: 'canceled' });
+    // Cancel starts a background settle at once (no launcher known yet).
+    expect(calls).toEqual([`settle:${unit}:-`]);
+    releaseSpawn();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // The launcher appeared after cancel: it is killed and its unit settled
+    // against that launcher while the silent worker still holds the stream.
+    expect(calls).toEqual([`settle:${unit}:-`, 'spawn', 'kill:424242', `settle:${unit}:424242`]);
+    releaseWorker();
+    expect(await launched.completion).toMatchObject({ state: 'canceled' });
+    expect(calls.at(-1)).toBe(`settle:${unit}:-`);
+    expect(calls.filter((call) => call.startsWith('stop:'))).toEqual([]);
+  });
+
+  it('settles the unit of an abandoned configured run once its launcher has gone', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const settled: string[] = [];
+    const stoppedNow: string[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter = fixtureAdapter('codex', { events: successEvents(), hold });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+      stopWorkerUnit: () => undefined,
+      requestWorkerUnitsStopNow: (units) => {
+        stoppedNow.push(...units);
+        return { queued: true, killed: [], failed: [] };
+      },
+      settleWorkerUnit: async (unit: string) => {
+        settled.push(unit);
+        return true;
+      },
+    });
+    const launched = await service.launch(request(cwd));
+    if (launched.kind !== 'launched') throw new Error('expected a launched run');
+    service.shutdown();
+    // The stop request is queued before shutdown returns (the daemon may exit next).
+    expect(stoppedNow).toEqual([`agent-deck-worker-${launched.runId}.service`]);
+    release();
+    await launched.completion;
+    const unit = `agent-deck-worker-${launched.runId}.service`;
+    // Shutdown settles in the background; the ended stream settles again.
+    expect(settled.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(settled)).toEqual(new Set([unit]));
+  });
+
+  it('stops the unit of a run canceled just before shutdown in the same bounded call', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const batches: string[][] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter = fixtureAdapter('codex', { events: successEvents(), hold });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+      stopWorkerUnit: () => undefined,
+      requestWorkerUnitsStopNow: (units) => {
+        batches.push([...units]);
+        return { queued: true, killed: [], failed: [] };
+      },
+      // The cancel's settle never gets past its first status query.
+      settleWorkerUnit: () => new Promise<boolean>(() => undefined),
+    });
+    const first = await service.launch(request(cwd));
+    const second = await service.launch(request(cwd));
+    if (first.kind !== 'launched' || second.kind !== 'launched') {
+      throw new Error('expected launched runs');
+    }
+    expect(service.cancel(first.runId)).toEqual({ kind: 'canceled' });
+    service.shutdown();
+    expect(batches).toEqual([
+      [`agent-deck-worker-${first.runId}.service`, `agent-deck-worker-${second.runId}.service`],
+    ]);
+    release();
+  });
+
+  it('does not settle units for unconfigured runs', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const settle = vi.fn(async () => true);
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: null,
+      settleWorkerUnit: settle,
+    });
+    expect(await service.start(request(cwd))).toMatchObject({ state: 'ended' });
+    expect(settle).not.toHaveBeenCalled();
+  });
+});
+
 describe('worker profile enforcement gate and run token (NOT-669)', () => {
   const REMEDY = 'Worker profile enforcement is not implemented for this client yet.';
 

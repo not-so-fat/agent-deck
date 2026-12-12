@@ -466,6 +466,33 @@ describe('adapter contract coverage', () => {
 });
 
 describe.each(CASES)('adapter contract: $id', ({ make }) => {
+  it('routes a configured worker through its independent memory-capped unit', async () => {
+    const kase = make();
+    const record = await kase.launch({
+      workerMemory: {
+        unit: 'agent-deck-worker-run-20261211T212300-abcdef.service',
+        limits: { high: '2500M', max: '3G' },
+      },
+    });
+
+    if (record.client === 'claude') {
+      expect(record.options['spawnClaudeCodeProcess']).toEqual(expect.any(Function));
+      return;
+    }
+    expect(record.bin).toBe('systemd-run');
+    expect(record.argv).toEqual(
+      expect.arrayContaining([
+        '--user',
+        '--wait',
+        '--collect',
+        '--pipe',
+        '--property=MemoryHigh=2500M',
+        '--property=MemoryMax=3G',
+        '--unit=agent-deck-worker-run-20261211T212300-abcdef.service',
+      ]),
+    );
+  });
+
   it('emits well-formed normalized events in order', async () => {
     const kase = make();
 

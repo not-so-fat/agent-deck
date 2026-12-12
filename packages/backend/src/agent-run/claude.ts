@@ -25,6 +25,7 @@
  * the first result — still reaches `canUseTool`; see
  * `createClaudeWorkerInput`.
  */
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import os from 'node:os';
 
 import {
@@ -37,6 +38,11 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  WORKER_MEMORY_LIMIT_EXCEEDED,
+  workerWasOomKilled,
+  wrapWorkerCommand,
+} from './worker-memory';
 import {
   CLAUDE_WORKER_MCP_SERVER,
   CLAUDE_WORKER_PERMISSION_MODE,
@@ -346,6 +352,14 @@ export type RunQueryOptions = {
   env?: Record<string, string>;
   /** NOT-767: Claude model alias or id for this session. */
   model?: string;
+  /** NOT-837: SDK subprocess hook used to enter the per-run transient unit. */
+  spawnClaudeCodeProcess?: (options: {
+    command: string;
+    args: string[];
+    cwd?: string;
+    env: Record<string, string | undefined>;
+    signal: AbortSignal;
+  }) => ChildProcessWithoutNullStreams;
 };
 
 /**
@@ -586,6 +600,52 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           abortController.signal.addEventListener('abort', () => input.close(), { once: true });
         }
       }
+      let workerSystemdOutput = '';
+      // Resolves once the launcher's stdio has closed, so its final systemd
+      // summary (`Finished with result: oom-kill`) is read before the
+      // failure is classified, even when the SDK reports the exit first.
+      let launcherClosed: Promise<void> | undefined;
+      const launcherOutputDrained = async (): Promise<void> => {
+        if (!launcherClosed) return;
+        await Promise.race([
+          launcherClosed,
+          new Promise<void>((resolve) => setTimeout(resolve, 2000).unref?.()),
+        ]);
+      };
+      const spawnContainedClaude = args.workerMemory
+        ? (options: {
+            command: string;
+            args: string[];
+            cwd?: string;
+            env: Record<string, string | undefined>;
+            signal?: AbortSignal;
+          }): ChildProcessWithoutNullStreams => {
+            // A run canceled before the SDK spawned must not create its unit.
+            if (options.signal?.aborted || abortController?.signal.aborted) {
+              throw new Error('Run stopped before the worker launched');
+            }
+            const launch = wrapWorkerCommand(
+              options.command,
+              options.args,
+              args.workerMemory!.unit,
+              args.workerMemory!.limits,
+              options.env,
+            );
+            const child = spawn(launch.command, launch.args, {
+              ...(options.cwd ? { cwd: options.cwd } : {}),
+              env: options.env,
+              stdio: ['pipe', 'pipe', 'pipe'],
+            });
+            child.stderr.on('data', (chunk) => {
+              workerSystemdOutput = `${workerSystemdOutput}${String(chunk)}`.slice(-4000);
+            });
+            launcherClosed = new Promise<void>((resolve) => {
+              child.once('close', () => resolve());
+              child.once('error', () => resolve());
+            });
+            return child;
+          }
+        : undefined;
       const stream = query({
         prompt: input.prompt,
         options: {
@@ -610,6 +670,7 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           }),
           ...(abortController ? { abortController } : {}),
           ...(args.model ? { model: args.model } : {}),
+          ...(spawnContainedClaude ? { spawnClaudeCodeProcess: spawnContainedClaude } : {}),
           mcpServers: {
             [CLAUDE_WORKER_MCP_SERVER]: buildClaudeRunMcpServer({
               cwd: args.cwd,
@@ -740,9 +801,19 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
             };
           }
         }
+      } catch (error) {
+        await launcherOutputDrained();
+        if (workerWasOomKilled(workerSystemdOutput)) {
+          throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
+        }
+        throw error;
       } finally {
         // The CLI exited (or the consumer stopped): never leave the input open.
         input.close();
+      }
+      await launcherOutputDrained();
+      if (workerWasOomKilled(workerSystemdOutput)) {
+        throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
       }
       // No result arrived (the stream was cut short): flush whatever was
       // observed so the refusals are still recorded.

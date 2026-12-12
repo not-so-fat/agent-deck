@@ -82,6 +82,11 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  WORKER_MEMORY_LIMIT_EXCEEDED,
+  workerWasOomKilled,
+  wrapWorkerCommand,
+} from './worker-memory';
 
 /** Enforcement flags re-verified against this build (`muse exec --help`). */
 export const MUSE_ENFORCEMENT_VERSION_NOTE = 'Muse Code 1.4.25';
@@ -996,10 +1001,14 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
       try {
         let child: MuseChild;
         try {
-          child = spawnFn(bin, argv, {
+          const childEnv = { ...runWorkerEnv(args.scratchDir), XDG_CONFIG_HOME: workerConfig };
+          const launch = args.workerMemory
+            ? wrapWorkerCommand(bin, argv, args.workerMemory.unit, args.workerMemory.limits, childEnv)
+            : { command: bin, args: argv };
+          child = spawnFn(launch.command, launch.args, {
             cwd: args.cwd,
             ...(args.control ? { control: args.control } : {}),
-            env: { ...runWorkerEnv(args.scratchDir), XDG_CONFIG_HOME: workerConfig },
+            env: childEnv,
           });
         } catch (error) {
           throw wrapSpawnError(error);
@@ -1029,6 +1038,9 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
         }
         const { code, stderrTail } = settled;
         if (code !== 0) {
+          if (workerWasOomKilled(stderrTail)) {
+            throw new Error(WORKER_MEMORY_LIMIT_EXCEEDED);
+          }
           throw new Error(
             `muse exited with code ${code}${stderrTail ? `: ${stderrTail.slice(0, 300)}` : ''}`,
           );

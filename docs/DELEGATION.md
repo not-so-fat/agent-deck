@@ -201,7 +201,9 @@ at launch), `pid`, `startedAt`, `state` (`running`|`ended`|`error`), plus
 `trustOverride` only when the launch bypassed a client
 workspace-trust guard, `resumedFrom` (`runId`, `sessionId`, `tools` of the
 run that started the session) only on a codex resume, and `wakeTarget` only
-on a run started with a terminal wake (NOT-750). New fields are only ever
+on a run started with a terminal wake (NOT-750). A memory-contained VPS run
+also records `workerUnit`, the transient user service that owns its process
+tree. New fields are only ever
 added; existing ones keep their names and meaning, so external readers of
 `meta.json` (for example agent-box's `wait-run.sh`) keep working.
 `agent-deck run status` (`agent-run/records.ts` `RunStatusInfo`) reports `runId`,
@@ -213,6 +215,100 @@ run resumed another run's session (human output: `resumed from <runId>
 (--tools <profile>)`); `run log` prints one readable line per event (`--json` prints raw
 JSONL, `--tail` limits, `--follow` streams until `end`/`error`); `run list`
 shows recent runs newest first (default limit 20).
+
+## VPS worker memory containment (NOT-837)
+
+Agent Box configures both `AGENT_DECK_WORKER_MEMORY_HIGH` and
+`AGENT_DECK_WORKER_MEMORY_MAX` on the Agent Deck service. Agent Deck supplies
+no default cap: both values must come from the host configuration, and setting
+only one makes startup fail. Values use systemd size syntax (for example
+`2500M` or `3G`). The existing host swap and simulation admission guard remain
+host policy; these variables only bound one run's process tree.
+
+When configured, every client launches as a unique transient service in the
+user systemd manager. The unit has `MemoryHigh`, `MemoryMax`,
+`MemorySwapMax=0`, `OOMPolicy=kill`, and `KillMode=control-group`, so
+subprocesses such as simulations stay inside the same cap and a worker at its
+cap is OOM-killed instead of filling host swap. When Agent Box also sets
+`AGENT_DECK_WORKER_SLICE` (for example `agent-deck-workers.slice`), every
+worker unit is started in that user-manager slice, whose own limits bound all
+workers together. Before the first launch Agent Deck runs a model-free probe through
+that manager and verifies `/proc/self/cgroup` is outside the supervisor's own
+cgroup (read from the daemon's `/proc/self/cgroup`, so it holds whether the
+service runs in `system.slice` or Agent Box's `agentdeck.slice`); a missing user bus, invalid limit, or failed
+placement rejects the run before the worker starts. The user manager therefore
+must be available to the service account (including linger where required).
+
+An OOM result from systemd ends only that worker unit. The run becomes terminal
+`error` and its log contains `Worker memory limit exceeded`. Cancellation,
+daemon shutdown, and restart reconciliation also stop the recorded unit, so a
+worker moved outside the supervisor cgroup cannot be orphaned. At daemon
+shutdown one bounded (2 s) `systemctl --user stop --no-block` call queues the
+stop for every live worker before the process exits. If the manager refuses
+the batch (for example one unit already gone), the surviving units get one
+more graceful call; if the manager does not answer, each surviving worker
+cgroup is killed through `cgroup.kill`.
+
+`MemoryHigh` below `MemoryMax` throttles rather than kills: with no swap, a
+runaway worker measured on the VPS sat just under `MemoryMax` (peak 95.6M of
+96M, 244 ms CPU in 30 s) without being OOM-killed. Its memory stays contained,
+but the run stalls until its own deadline. Hosts that prefer a prompt OOM
+result can set `MemoryHigh` equal to `MemoryMax`.
+
+The destructive host proof is opt-in and must run on the configured VPS, not
+in ordinary CI. It submits both workers through the installed service's
+authenticated `/api/agent-runs` route; it does not construct a second run
+service in the test process. Before starting, the fixture proves that the
+configured URL's listening socket belongs to `agent-deck.service`'s MainPID
+or one of its descendants (`agent-deck start` serves the API from a child
+backend) in the same service cgroup.
+
+Configure a temporary systemd drop-in with small fixture-only limits and the
+committed fake Codex executable, then restart the service *before* taking the
+receipt (replace `<WORKTREE>` with this checkout's absolute path):
+
+```ini
+[Service]
+Environment=AGENT_DECK_WORKER_MEMORY_HIGH=96M
+Environment=AGENT_DECK_WORKER_MEMORY_MAX=96M
+Environment=CODEX_BIN=<WORKTREE>/packages/backend/test-fixtures/not837-codex.mjs
+```
+
+Run the proof as the service account, with a short-lived run grant that allows
+the selected deck and an existing absolute workspace assigned to that deck:
+
+```bash
+NOT837_VPS_FIXTURE_TOKEN='<run-grant-token>' \
+NOT837_VPS_FIXTURE_DECK_ID='<allowed-deck-id>' \
+NOT837_VPS_FIXTURE_CWD='<absolute-assigned-workspace>' \
+npm run test:vps-worker-memory
+```
+
+The test preserves the robotics guard (`MemAvailable >= 3 GiB`), proves the
+service account can reach its user manager, and inspects both transient units
+while they are alive. One service-launched worker allocates past `MemoryMax`;
+the other remains live concurrently and completes. The receipt includes both
+worker cgroups and unit memory properties, the capped run's clear terminal
+error, the survivor result, and the service's unchanged active MainPID. Remove
+the fixture drop-in, restore the Agent Box supplied production limits and real
+`CODEX_BIN`, restart, and revoke the fixture grant after the proof.
+
+To prove the mechanism without restarting production, run an isolated
+fixture daemon from this checkout as a *user* service (its own `HOME`, port
+and store, with the same fixture environment) and set
+`NOT837_VPS_FIXTURE_SCOPE=user` and `NOT837_VPS_FIXTURE_SERVICE` to its unit.
+The supervisor checks then use `systemctl --user`, and every worker must sit
+outside the supervisor's own cgroup, wherever the host placed it. This does
+not replace the post-deploy check that production `agent-deck.service` keeps
+its MainPID.
+
+The fixture uses `MemoryHigh` equal to `MemoryMax` so that the capped worker
+reaches its OOM within the test window (see the throttling note above).
+
+`NOT837_VPS_FIXTURE_URL`, `NOT837_VPS_FIXTURE_SERVICE`,
+`NOT837_VPS_FIXTURE_MEMORY_HIGH`, and `NOT837_VPS_FIXTURE_MEMORY_MAX` override
+the loopback URL, service name, and expected safe test caps when a host needs
+different values.
 
 Polling cadence: the `agent-deck-run` skill polls `run status` every 30
 seconds and caps feedback at 3 resume rounds before escalating to the human

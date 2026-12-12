@@ -10,6 +10,7 @@
  * service: adapters receive the profile name and map it to client flags.
  */
 import type { RunDenialKind, RunResumeOrigin } from './records';
+import type { WorkerMemoryLimits } from './worker-memory';
 
 /** Tool profiles live in the shared definition (NOT-669); re-exported here. */
 export { RUN_TOOL_PROFILES, type RunToolsProfile } from './profiles';
@@ -170,6 +171,8 @@ export type AdapterStartArgs = {
   scratchDir?: string;
   /** NOT-767: worker model override; omitted uses each client's default. */
   model?: string;
+  /** NOT-837: transient user-service unit and Agent Box supplied limits. */
+  workerMemory?: { unit: string; limits: WorkerMemoryLimits };
 };
 
 export type AdapterPreflight = { ok: true } | { ok: false; remedy: string };
