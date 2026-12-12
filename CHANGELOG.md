@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.10.1 — 2026-12-12
+
+Contain worker memory so a single worker OOM cannot restart Agent Deck
+
+- test: avoid rebuilding shared during the CLI isolation probe (#307)
+- NOT-837: Contain worker memory so one run's OOM cannot restart Agent Deck (#306)
+- test: guard against Git metadata escaping fixture workspaces (#305)
+- NOT-801: Agent Deck tests: isolate env, HOME, parent Git, sockets and ports from the live box (#304)
+
 ## 2.10.0 — 2026-12-05
 
 Add worker model selection, wake-claim cleanup, and faster dashboard and MCP discovery
