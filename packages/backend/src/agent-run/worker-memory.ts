@@ -198,17 +198,85 @@ export function stopWorkerUnit(unit: string): Promise<void> {
   });
 }
 
+export type WorkerStopNowResult = {
+  /** systemctl accepted the stop jobs for every unit. */
+  queued: boolean;
+  /** Units whose cgroup was killed directly because systemctl did not succeed. */
+  killed: string[];
+  /** Units still holding a cgroup that could not be stopped or killed. */
+  failed: string[];
+};
+
+export type WorkerStopNowOptions = {
+  /** Runs `systemctl <args>` synchronously (tests). */
+  systemctl?: (args: string[]) => { status: number | null; error?: Error };
+  /** The user manager's cgroup directory (tests). */
+  userManagerCgroup?: string;
+};
+
+const STOP_NOW_TIMEOUT_MS = 2_000;
+
+function userManagerCgroupDir(): string | undefined {
+  const uid = process.getuid?.();
+  if (uid === undefined) return undefined;
+  return `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service`;
+}
+
+/** Bounded walk through nested slices for the unit's cgroup directory. */
+function findUnitCgroup(dir: string, unit: string, depth = 0): string | undefined {
+  if (fs.existsSync(`${dir}/${unit}`)) return `${dir}/${unit}`;
+  if (depth >= 6) return undefined;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return undefined;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.endsWith('.slice')) continue;
+    const found = findUnitCgroup(`${dir}/${entry.name}`, unit, depth + 1);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /**
- * Daemon shutdown: enqueue the unit's stop before the process exits. With
- * `--no-block` systemctl only queues the job and returns within
- * milliseconds, so this short synchronous call cannot stall shutdown, and
- * the queued stop completes in the user manager after the daemon is gone.
+ * Daemon shutdown: stop every contained worker before the process exits.
+ * The worker units sit outside the daemon's cgroup, so nothing else stops
+ * them, and an async stop may never be spawned before exit. One
+ * `systemctl --user stop --no-block` call queues all the jobs, bounded at two
+ * seconds in total. If it does not succeed (user manager stalled, or a unit
+ * already gone), every unit whose cgroup still exists is killed directly via
+ * cgroup.kill, which does not depend on the user manager.
  */
-export function requestWorkerUnitStopNow(unit: string): void {
-  spawnSync('systemctl', ['--user', 'stop', '--no-block', unit], {
-    stdio: 'ignore',
-    timeout: 2_000,
-  });
+export function requestWorkerUnitsStopNow(
+  units: string[],
+  options: WorkerStopNowOptions = {},
+): WorkerStopNowResult {
+  const result: WorkerStopNowResult = { queued: false, killed: [], failed: [] };
+  if (units.length === 0) return { ...result, queued: true };
+  const systemctl =
+    options.systemctl ??
+    ((args: string[]) =>
+      spawnSync('systemctl', args, { stdio: 'ignore', timeout: STOP_NOW_TIMEOUT_MS }));
+  const stop = systemctl(['--user', 'stop', '--no-block', ...units]);
+  if (stop.status === 0 && !stop.error) return { ...result, queued: true };
+  const root = options.userManagerCgroup ?? userManagerCgroupDir();
+  for (const unit of units) {
+    const cgroup = root ? findUnitCgroup(root, unit) : undefined;
+    if (!cgroup) {
+      // No cgroup left: the unit is already gone (or cannot be located).
+      if (!root) result.failed.push(unit);
+      continue;
+    }
+    try {
+      fs.writeFileSync(`${cgroup}/cgroup.kill`, '1');
+      result.killed.push(unit);
+    } catch {
+      result.failed.push(unit);
+    }
+  }
+  return result;
 }
 
 /** True while the user manager still has the unit loaded and not inactive. */

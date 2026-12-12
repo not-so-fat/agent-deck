@@ -1,6 +1,11 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import {
+  requestWorkerUnitsStopNow,
   resolveWorkerMemoryLimits,
   workerUnitName,
   workerWasOomKilled,
@@ -170,3 +175,37 @@ describe('isolation probe is relative to the supervisor cgroup (NOT-837)', () =>
   });
 });
 
+describe('synchronous worker stop at daemon shutdown (NOT-837)', () => {
+  const makeRoot = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'ad-cg-'));
+
+  it('queues every unit in one systemctl call', () => {
+    const calls: string[][] = [];
+    const result = requestWorkerUnitsStopNow(['a.service', 'b.service'], {
+      systemctl: (args) => {
+        calls.push(args);
+        return { status: 0 };
+      },
+      userManagerCgroup: makeRoot(),
+    });
+    expect(calls).toEqual([['--user', 'stop', '--no-block', 'a.service', 'b.service']]);
+    expect(result).toEqual({ queued: true, killed: [], failed: [] });
+  });
+
+  it('kills surviving unit cgroups directly when systemctl fails or times out', () => {
+    const root = makeRoot();
+    const nested = path.join(root, 'agent.slice/agent-deck.slice/agent-deck-workers.slice/b.service');
+    fs.mkdirSync(path.join(root, 'app.slice/a.service'), { recursive: true });
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(root, 'app.slice/a.service/cgroup.kill'), '');
+    fs.writeFileSync(path.join(nested, 'cgroup.kill'), '');
+    // c.service has no cgroup left (already gone); d.service cannot be killed.
+    fs.mkdirSync(path.join(root, 'app.slice/d.service/cgroup.kill'), { recursive: true });
+    const result = requestWorkerUnitsStopNow(['a.service', 'b.service', 'c.service', 'd.service'], {
+      systemctl: () => ({ status: null, error: new Error('spawnSync systemctl ETIMEDOUT') }),
+      userManagerCgroup: root,
+    });
+    expect(result).toEqual({ queued: false, killed: ['a.service', 'b.service'], failed: ['d.service'] });
+    expect(fs.readFileSync(path.join(root, 'app.slice/a.service/cgroup.kill'), 'utf8')).toBe('1');
+    expect(fs.readFileSync(path.join(nested, 'cgroup.kill'), 'utf8')).toBe('1');
+  });
+});

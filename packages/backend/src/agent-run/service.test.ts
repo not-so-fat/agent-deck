@@ -1165,8 +1165,9 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
       workerMemoryLimits: limits,
       verifyWorkerMemoryIsolation: () => ({ ok: true }),
       stopWorkerUnit: () => undefined,
-      requestWorkerUnitStopNow: (unit) => {
-        stoppedNow.push(unit);
+      requestWorkerUnitsStopNow: (units) => {
+        stoppedNow.push(...units);
+        return { queued: true, killed: [], failed: [] };
       },
       settleWorkerUnit: async (unit: string) => {
         settled.push(unit);
@@ -1184,6 +1185,39 @@ describe('configured worker unit cancellation race (NOT-837)', () => {
     // Shutdown settles in the background; the ended stream settles again.
     expect(settled.length).toBeGreaterThanOrEqual(1);
     expect(new Set(settled)).toEqual(new Set([unit]));
+  });
+
+  it('stops the unit of a run canceled just before shutdown in the same bounded call', async () => {
+    const home = makeDir('ad-svc-home-');
+    const cwd = makeDir('ad-svc-cwd-');
+    const batches: string[][] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter = fixtureAdapter('codex', { events: successEvents(), hold });
+    const { service } = makeService(home, adapter, {
+      workerMemoryLimits: limits,
+      verifyWorkerMemoryIsolation: () => ({ ok: true }),
+      stopWorkerUnit: () => undefined,
+      requestWorkerUnitsStopNow: (units) => {
+        batches.push([...units]);
+        return { queued: true, killed: [], failed: [] };
+      },
+      // The cancel's settle never gets past its first status query.
+      settleWorkerUnit: () => new Promise<boolean>(() => undefined),
+    });
+    const first = await service.launch(request(cwd));
+    const second = await service.launch(request(cwd));
+    if (first.kind !== 'launched' || second.kind !== 'launched') {
+      throw new Error('expected launched runs');
+    }
+    expect(service.cancel(first.runId)).toEqual({ kind: 'canceled' });
+    service.shutdown();
+    expect(batches).toEqual([
+      [`agent-deck-worker-${first.runId}.service`, `agent-deck-worker-${second.runId}.service`],
+    ]);
+    release();
   });
 
   it('does not settle units for unconfigured runs', async () => {

@@ -80,7 +80,7 @@ import {
 import { RUN_MODEL_RESUME_REJECTS_OVERRIDE, validateWorkerModelRequest } from './worker-model';
 import {
   launcherAlive,
-  requestWorkerUnitStopNow,
+  requestWorkerUnitsStopNow,
   resolveWorkerMemoryLimits,
   settleWorkerUnit,
   stopWorkerUnit,
@@ -88,6 +88,7 @@ import {
   workerUnitName,
   type WorkerIsolationCheck,
   type WorkerMemoryLimits,
+  type WorkerStopNowResult,
 } from './worker-memory';
 
 /** NOT-837: minimum wait before re-probing a failed worker isolation check. */
@@ -202,8 +203,8 @@ export type AgentRunServiceDeps = {
    * shutdown and reconciliation, independent of worker output.
    */
   settleWorkerUnit?: (unit: string, launcherPgid?: number) => Promise<boolean>;
-  /** NOT-837: synchronous stop request used at daemon shutdown (tests). */
-  requestWorkerUnitStopNow?: (unit: string) => void;
+  /** NOT-837: synchronous stop of all contained workers at daemon shutdown (tests). */
+  requestWorkerUnitsStopNow?: (units: string[]) => WorkerStopNowResult;
   /** NOT-837: clock for the isolation re-probe interval (tests). */
   now?: () => number;
 };
@@ -461,7 +462,8 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       : (deps.workerMemoryLimits ?? resolveWorkerMemoryLimits());
   const verifyMemoryIsolation = deps.verifyWorkerMemoryIsolation ?? verifyWorkerMemoryIsolation;
   const stopMemoryUnit = deps.stopWorkerUnit ?? stopWorkerUnit;
-  const stopMemoryUnitNow = deps.requestWorkerUnitStopNow ?? requestWorkerUnitStopNow;
+  const stopMemoryUnitsNow =
+    deps.requestWorkerUnitsStopNow ?? ((units: string[]) => requestWorkerUnitsStopNow(units));
   const settleMemoryUnit =
     deps.settleWorkerUnit ??
     ((unit: string, launcherPgid?: number) =>
@@ -1293,7 +1295,14 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       return available;
     },
     shutdown() {
+      // Every live run with a contained worker, including runs already
+      // canceled or stopped whose async settle may still be pending.
+      const units: string[] = [];
+      const settle: Array<{ unit: string; pgid?: number }> = [];
       for (const live of liveRuns.values()) {
+        if (live.meta.workerUnit) {
+          units.push(live.meta.workerUnit);
+        }
         if (live.stopped) {
           continue;
         }
@@ -1303,12 +1312,23 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           killGroup(live.meta.pgid);
         }
         if (live.meta.workerUnit) {
-          // The daemon may exit before an async stop is even spawned, and a
-          // contained worker lives outside the daemon's cgroup: queue its
-          // stop synchronously, then keep settling while the process lives.
-          stopMemoryUnitNow(live.meta.workerUnit);
-          releaseMemoryUnit(live.meta.workerUnit, live.meta.pgid);
+          settle.push({ unit: live.meta.workerUnit, pgid: live.meta.pgid });
         }
+      }
+      // The daemon may exit before an async stop is even spawned, and a
+      // contained worker lives outside the daemon's cgroup: stop them all
+      // synchronously (one bounded call), then keep settling while we live.
+      if (units.length > 0) {
+        const stopped = stopMemoryUnitsNow(units);
+        if (!stopped.queued) {
+          console.warn(
+            `agent-run shutdown: systemctl stop did not succeed; killed ${stopped.killed.length} worker cgroup(s) directly` +
+              (stopped.failed.length > 0 ? `; could not stop ${stopped.failed.join(', ')}` : ''),
+          );
+        }
+      }
+      for (const { unit, pgid } of settle) {
+        releaseMemoryUnit(unit, pgid);
       }
     },
   };
