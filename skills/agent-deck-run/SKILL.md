@@ -28,7 +28,8 @@ start_run { "client": "claude", "prompt": "<brief>", "tools": "readonly" }
 - `client`: `claude`, `codex`, `cursor`, or `muse`.
 - `prepareFinalization: true` only with `tools: "edit"` when the brief owner wants a finalization-ready edit run (clean Git worktree required).
 - `playbookVersion: { "playbookId": "pb_…", "versionId": "…" }` only when the user asks to pin one playbook version (for example a baseline evaluation).
-- `start_run` takes no deck and no cwd: the deck is the session's current deck and the cwd is the launch workspace.
+- `start_run` takes no `deckId` and no cwd: the deck is the session's current deck and the cwd is the launch workspace.
+- `deck: "<name>"` runs the worker on another deck without switching yours, but only when the owner approved that deck for your deck. Pass it only when the user or brief names that deck. `DECK_NOT_APPROVED` lists the approved decks (or says none): report it and stop; do not guess another name. A resume without `deck` stays on the worker's deck, and `get_run` / `cancel_run` keep working from your deck.
 
 It returns `{ runId, state }`.
 
@@ -64,6 +65,7 @@ On each failure below, report it in one or two sentences with the error code and
 | No launch workspace | `WORKSPACE_REQUIRED` | Report that this session was launched without an execution workspace. Stop. Only the launcher can supply it. |
 | Workspace gone | `WORKSPACE_INVALID` | Report that the launch workspace no longer exists on the host. Stop. |
 | Provider unavailable | `CLIENT_UNAVAILABLE`, or `PROFILE_UNSUPPORTED` | Report which client is unavailable on the host (missing or signed out) or cannot enforce the profile. Stop. Do not pick a different client unless the user says so. |
+| Worker deck not approved | `DECK_NOT_APPROVED` | Report the deck you asked for and the approved list from the message. Stop. Only the owner can approve a worker deck. |
 | Deck switch not approved | `switch_deck` rejected or expired, `DECK_FIXED`, or `ADMIN_REQUIRED` | Report that the deck was not switched and that the session is still on the previous deck. Do not start the run on the old deck unless the user says so. Stop. |
 | Run failed | `state` is `error` or `died` | Report the `runId`, `sessionId`, state, and the error event's message. Stop. Do not start it again on your own. |
 | Run canceled | `state` is `canceled` | Report that the run was canceled and by whom, if known. Stop. |
@@ -83,6 +85,6 @@ Report the `runId`, `sessionId`, tool profile, terminal state, and the result (o
 ## Hard rules
 
 - Delegate only through Agent Deck MCP. Never run the Agent Deck command-line tool, call the host's loopback ports, inspect host processes, or install a second Agent Deck copy as a fallback. If MCP cannot do it, report and stop.
-- Never pick or change the deck on your own; the user names it, and a switch needs human approval.
+- Never pick or change the deck on your own; the user names it, and a switch needs human approval. A worker `deck` must be one the owner approved for your deck.
 - Never raise the tool profile from `readonly` to `edit` on your own; only the brief owner does.
 - No secrets in briefs, prompts, or reports.

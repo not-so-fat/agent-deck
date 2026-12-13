@@ -27,6 +27,7 @@ import { runUpgrade } from './upgrade';
 import { runInstall } from './install';
 import { runUseCommand } from './use';
 import { runDefaultCommand } from './default-deck';
+import { runWorkerDecksCommand } from './worker-decks';
 import { runRunCommand } from './run';
 import { runDrainRuns } from './drain-runs';
 import { runWakeCleanupEligibility } from './wake-cleanup-eligibility';
@@ -60,6 +61,7 @@ function printUsage() {
   agent-deck setup --client codex|cursor|claude|claude-desktop|muse [--scope global|project] [--start]
   agent-deck use <deck> [--client cursor|claude|codex|muse|both] [--refresh] [--mcp-port PORT]
   agent-deck default [<deck>] [--clear]
+  agent-deck worker-decks <deck> [<worker-deck>...|--clear]
   agent-deck run <deck> --client claude|codex|cursor|muse --cwd <dir> (--prompt <text>|--prompt-file <path>) [--tools readonly|edit] [--log <path>] [--resume <sessionId>] [--detach]
   agent-deck run status <runId> [--json]
   agent-deck run log <runId> [--tail <n>] [--follow] [--json]
@@ -102,6 +104,7 @@ const TOP_LEVEL_COMMANDS = [
   'setup',
   'use',
   'default',
+  'worker-decks',
   'run',
   'drain-runs',
   'wake-cleanup-eligibility',
@@ -447,6 +450,8 @@ export async function runCli(argv: string[]): Promise<number> {
       return runUseCommand(rest);
     case 'default':
       return runDefaultCommand(rest);
+    case 'worker-decks':
+      return runWorkerDecksCommand(rest);
     case 'run':
       return runRunCommand(rest);
     case 'drain-runs':

@@ -34,11 +34,12 @@ belongs in the workspace (the run's cwd), never under `$TMPDIR`.
 
 | | Source | Not from |
 |---|---|---|
-| Deck | The runtime session's **live** deck — including a human-approved *This session only* `switch_deck` | a tool argument; `.agent-deck/use.json` |
+| Deck | The runtime session's **live** deck — including a human-approved *This session only* `switch_deck` — or an owner-approved worker deck named by `deck` ([below](#worker-decks-not-879)) | `deckId`; `.agent-deck/use.json` |
 | Workspace (cwd) | The **launch-bound** workspace: the `x-agent-deck-workspace` header on the launch request (or the host's `AGENT_DECK_WORKSPACE`) | a tool argument; `bind_workspace`; `.agent-deck/use.json` |
 
 - `start_run` accepts no `deckId` and no `cwd`; an extra field is rejected
-  before any launch.
+  before any launch. The optional `deck` only selects among owner-approved
+  worker decks (see [Worker decks](#worker-decks-not-879)).
 - The workspace is read once, at the session's initial launch
   authentication, and stored on the backend runtime session. It never
   changes after that. A launch that named no workspace stays without one: a
@@ -64,18 +65,55 @@ Without a launch-bound workspace every run tool fails with
 `WORKSPACE_REQUIRED` before any client starts. The agent cannot fix this; the
 launcher must provide the workspace when it starts the session.
 
+## Worker decks (NOT-879)
+
+A leader often needs its worker on another deck — for example a leader on
+`leader` starting a Dealer worker that needs `planner`'s playbooks and
+operating instructions — while the leader itself stays on `leader`. The owner
+approves this once per calling deck:
+
+```sh
+agent-deck worker-decks leader planner            # approve exactly these worker decks for leader
+agent-deck worker-decks leader                    # show them
+agent-deck worker-decks leader --clear            # remove every approval for leader
+```
+
+Approvals live in `$AGENT_DECK_HOME/worker-decks.json` as deck ids (a rename
+keeps them). There is no MCP tool to change them. Then:
+
+- `start_run({ deck: "planner", … })` from a `leader` session launches the
+  worker on `planner` with no per-run prompt. The leader session does not
+  move. The worker's MCP connection carries `planner` as its launch deck, so
+  its first `get_session_context` reports `planner` with `planner`'s
+  playbooks and operating instructions. Playbooks stay on their owning deck.
+- `deck` matches **exactly** (case-sensitive) against the live names of the
+  decks approved for the caller's **current** deck; naming the caller's own
+  deck is the same as omitting it. An unknown or unapproved name fails with
+  `DECK_NOT_APPROVED` before anything is allocated or launched; the message
+  lists the approved decks or says none are approved. Approvals on another
+  deck grant nothing.
+- Omitting `deck` keeps the inheritance above, except a resume: a
+  `resumeSessionId` whose session a worker run started on an approved worker
+  deck *from this deck* resumes on that worker deck.
+- The run records the launching deck (`launcherDeckId`). Any session on that
+  deck in the same workspace — the starter, or a reconnect — keeps `get_run`
+  and `cancel_run` for it. `wakeTarget` is unchanged: the wake goes to the
+  leader that passed it, whatever deck the worker ran on.
+
 ## Tools
 
 ### `start_run`
 
 ```json
-{ "client": "codex", "prompt": "…", "tools": "edit",
+{ "client": "codex", "prompt": "…", "tools": "edit", "deck": "planner",
   "resumeSessionId": "…", "prepareFinalization": true,
   "playbookVersion": { "playbookId": "pb_x", "versionId": "…" },
   "wakeTarget": "<64 lowercase hex>" }
 ```
 
 `client` and `prompt` are required; `tools` defaults to `readonly`.
+`deck` (optional) names an owner-approved worker deck; see
+[Worker decks](#worker-decks-not-879).
 `resumeSessionId` continues an earlier run's `sessionId` (Codex and Claude
 resume only a session an Agent Deck run started on the same deck,
 workspace, and tools).
@@ -114,8 +152,10 @@ unchanged.
 ## Scope
 
 `get_run` and `cancel_run` reach a run only when its captured deck **and**
-canonical workspace match the caller's current session; otherwise they return
-`RESOURCE_OUT_OF_SCOPE`. A reconnected MCP session launched with the same deck
+canonical workspace match the caller's current session — or the run was
+launched onto a worker deck from the caller's current deck — otherwise they
+return `RESOURCE_OUT_OF_SCOPE`. The session that started a run also keeps
+`get_run` after switching decks. A reconnected MCP session launched with the same deck
 and workspace reaches the same runs. There is no grant, owner, or
 multi-user model on this path.
 

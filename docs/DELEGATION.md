@@ -7,7 +7,7 @@ Agent Deck host.
 
 | | Who | How | When |
 |---|---|---|---|
-| **Normal: agent-operated** | An agent in a bound Agent Deck MCP session, including a Dealer role worktree or any coding sandbox | MCP tools only: `get_session_context`, optional human-approved `switch_deck`, `start_run`, `get_run`, `cancel_run` ([MCP_RUN_TOOLS.md](./MCP_RUN_TOOLS.md)); protocol in the [`agent-deck-run` skill](../skills/agent-deck-run/SKILL.md) | Every delegation an agent performs |
+| **Normal: agent-operated** | An agent in a bound Agent Deck MCP session, including a Dealer role worktree or any coding sandbox | MCP tools only: `get_session_context`, optional human-approved `switch_deck` (or an owner-approved worker `deck` on `start_run`), `start_run`, `get_run`, `cancel_run` ([MCP_RUN_TOOLS.md](./MCP_RUN_TOOLS.md)); protocol in the [`agent-deck-run` skill](../skills/agent-deck-run/SKILL.md) | Every delegation an agent performs |
 | **Exceptional: host CLI** | A human operator (or a script) in a terminal on the Agent Deck host itself | `agent-deck run …` and the poll subcommands below | Installation checks, diagnostics, and recovery |
 
 The caller's shell is not the Agent Deck host. A delegating agent never runs
