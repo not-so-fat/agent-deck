@@ -174,6 +174,17 @@ describe('NOT-540 agent-deck-run skill contract', () => {
     expect(skill).toContain('`DECK_NOT_APPROVED`');
   });
 
+  it('NOT-879: bootstrap passes a named worker deck to start_run and reserves switch_deck for moving the caller', () => {
+    const skill = readSkill();
+    const bootstrap = skill.slice(skill.indexOf('## 0. Bootstrap'), skill.indexOf('## 1. Write the brief'));
+    expect(bootstrap).toContain('do not switch your session. Pass that exact name as `deck` on `start_run`');
+    expect(bootstrap).toContain('only when the user explicitly asks to move this session itself, call `switch_deck`');
+    expect(skill).toContain('"deck": "planner"');
+    // The pre-NOT-879 unconditional switch instruction must not return anywhere.
+    expect(skill).not.toMatch(/If the user wants the run on another deck, call/);
+    expect(skill).not.toContain("on your session's current deck. You drive it");
+  });
+
   it('polls get_run with its event cursor on a ~30-second cadence to a terminal state', () => {
     const skill = readSkill();
     expect(skill).toContain('every 30 seconds');

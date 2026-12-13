@@ -5,11 +5,14 @@ description: "Use when delegating a task to another coding session on a deck: br
 
 # Agent Deck run (orchestrator)
 
-You are the caller of a session, not the session. The run executes on the Agent Deck host, in the workspace your session was launched for, on your session's current deck. You drive it only through Agent Deck MCP tools: `get_session_context`, optional `switch_deck`, `start_run`, `get_run`, and `cancel_run`. Your own shell is not the Agent Deck host.
+You are the caller of a session, not the session. The run executes on the Agent Deck host, in the workspace your session was launched for. By default it inherits your session's current deck; when the user names an owner-approved worker deck, it runs there while your session stays on its own deck. You drive it only through Agent Deck MCP tools: `get_session_context`, `start_run`, `get_run`, `cancel_run`, and `switch_deck` only when your own session must move. Your own shell is not the Agent Deck host.
 
 ## 0. Bootstrap
 
-Call `get_session_context`. It names the effective deck. If the user wants the run on another deck, call `switch_deck` with the deck the user named and wait for human approval, then call `get_session_context` again and confirm the new deck. Use "This session only" unless the user asks to change the workspace default.
+Call `get_session_context`. It names your session's effective deck, which the run inherits by default.
+
+- Worker on another deck: when the user or brief names a deck for the worker, do not switch your session. Pass that exact name as `deck` on `start_run` (step 2); the owner approves worker decks once per calling deck, so no per-run approval is needed. Your session stays on its deck.
+- Moving your own session: only when the user explicitly asks to move this session itself, call `switch_deck` with the deck the user named and wait for human approval, then call `get_session_context` again and confirm the new deck. Use "This session only" unless the user asks to change the workspace default.
 
 Leave the user's uncommitted changes alone.
 
@@ -25,10 +28,16 @@ The user names the deck; the brief owner picks the tool profile: `readonly` for 
 start_run { "client": "claude", "prompt": "<brief>", "tools": "readonly" }
 ```
 
+For a worker on an owner-approved deck the user named (your session stays put):
+
+```json
+start_run { "client": "claude", "prompt": "<brief>", "tools": "readonly", "deck": "planner" }
+```
+
 - `client`: `claude`, `codex`, `cursor`, or `muse`.
 - `prepareFinalization: true` only with `tools: "edit"` when the brief owner wants a finalization-ready edit run (clean Git worktree required).
 - `playbookVersion: { "playbookId": "pb_…", "versionId": "…" }` only when the user asks to pin one playbook version (for example a baseline evaluation).
-- `start_run` takes no `deckId` and no cwd: the deck is the session's current deck and the cwd is the launch workspace.
+- `start_run` takes no `deckId` and no cwd: without `deck` the run inherits the session's current deck, and the cwd is the launch workspace.
 - `deck: "<name>"` runs the worker on another deck without switching yours, but only when the owner approved that deck for your deck. Pass it only when the user or brief names that deck. `DECK_NOT_APPROVED` lists the approved decks (or says none): report it and stop; do not guess another name. A resume without `deck` stays on the worker's deck, and `get_run` / `cancel_run` keep working from your deck.
 
 It returns `{ runId, state }`.
@@ -85,6 +94,6 @@ Report the `runId`, `sessionId`, tool profile, terminal state, and the result (o
 ## Hard rules
 
 - Delegate only through Agent Deck MCP. Never run the Agent Deck command-line tool, call the host's loopback ports, inspect host processes, or install a second Agent Deck copy as a fallback. If MCP cannot do it, report and stop.
-- Never pick or change the deck on your own; the user names it, and a switch needs human approval. A worker `deck` must be one the owner approved for your deck.
+- Never pick or change the deck on your own; the user names it. A worker on another deck goes through `start_run` `deck`, which must be one the owner approved for your deck; a `switch_deck` of your own session needs human approval and is only for an explicit request to move it.
 - Never raise the tool profile from `readonly` to `edit` on your own; only the brief owner does.
 - No secrets in briefs, prompts, or reports.
