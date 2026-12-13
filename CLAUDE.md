@@ -16,7 +16,7 @@ Before declining for missing tools (Slack, Linear, GitHub, etc.), use agent-deck
 **Deck admin (create/edit deck):** Normal agents get `ADMIN_REQUIRED`. Call `request_admin_elevation`; user approves in the dashboard/menubar. After approval, `mode` is `agent-admin` until lease expiry or `exit_admin_mode`. Surface shared-deck workspace counts before mutating a deck used elsewhere. Deck switches never use elevation — request them with `switch_deck` and wait for human approval.
 
 **Delegating to another session:** When the user asks to hand a task to another session, delegate only through Agent Deck MCP: `start_run`, then `get_run` until terminal, then `start_run` with `resumeSessionId` or `cancel_run`; your shell is not the Agent Deck host, so if MCP or the launch workspace is unavailable, report the error and stop.
-The orchestrator must not choose the deck — the user names it; never pick or change it yourself (a move is a human-approved `switch_deck`).
+The orchestrator must not choose the deck — the user names it; never pick or change it yourself. For a worker on another deck the user named, pass `deck` to `start_run` when the owner approved that deck for yours, without moving your session; moving your own session is a human-approved `switch_deck`.
 Pass `tools: "readonly"` unless the brief owner says `edit`, and never raise the profile on your own.
 For the brief–start–monitor–review–resume protocol read the `agent-deck-run` skill (`skills/agent-deck-run/SKILL.md`); for per-client resume ids and trust behavior read `docs/DELEGATION.md`.
 For corrections from a delegated run, who files and with what evidence is defined in the "Corrections from a delegated run" block of `skills/agent-deck-run/SKILL.md`.

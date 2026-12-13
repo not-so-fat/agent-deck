@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  approvedWorkerDeckIds,
   readDefaultDeck,
   resolveDefaultDeckPath,
   writeDefaultDeck,
@@ -14,6 +15,7 @@ import {
   runDefault,
   type DefaultDeps,
 } from './default-deck';
+import { formatWorkerDecksResult, parseWorkerDecksArgs, runWorkerDecks } from './worker-decks';
 
 const DECKS = [
   { id: '11111111-1111-4111-8111-111111111111', name: 'alpha' },
@@ -46,6 +48,29 @@ describe('agent-deck default (NOT-600)', () => {
       process.env.AGENT_DECK_HOME = previousHome;
     }
     fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  it('NOT-879: worker-decks approves, shows, and clears worker decks for one calling deck only', async () => {
+    const parsed = parseWorkerDecksArgs(['alpha', 'beta']);
+    if ('error' in parsed) throw new Error(parsed.error);
+    const set = await runWorkerDecks(parsed, { ...deps, homeDir: tempHome });
+    if ('error' in set) throw new Error(set.error);
+    expect(formatWorkerDecksResult(set)).toBe('Worker decks for alpha set to: beta');
+    expect(approvedWorkerDeckIds(tempHome, DECKS[0].id)).toEqual([DECKS[1].id]);
+    expect(approvedWorkerDeckIds(tempHome, DECKS[1].id)).toEqual([]);
+
+    expect(await runWorkerDecks({ callerRef: 'alpha', workerRefs: ['alpha'], clear: false }, { ...deps, homeDir: tempHome })).toEqual({
+      error: 'A deck cannot be its own worker deck: alpha',
+    });
+    expect(await runWorkerDecks({ callerRef: 'alpha', workerRefs: ['nope'], clear: false }, { ...deps, homeDir: tempHome })).toEqual({
+      error: 'Deck not found: nope',
+    });
+    expect(approvedWorkerDeckIds(tempHome, DECKS[0].id)).toEqual([DECKS[1].id]);
+
+    const cleared = await runWorkerDecks({ callerRef: 'alpha', workerRefs: [], clear: true }, { ...deps, homeDir: tempHome });
+    if ('error' in cleared) throw new Error(cleared.error);
+    expect(formatWorkerDecksResult(cleared)).toBe('Worker decks cleared for alpha.');
+    expect(approvedWorkerDeckIds(tempHome, DECKS[0].id)).toEqual([]);
   });
 
   it('bare shows none when no default is set', async () => {

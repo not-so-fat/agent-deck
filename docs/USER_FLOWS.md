@@ -133,7 +133,7 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 
 ## F7. Delegate a task to another agent
 
-- **Actor / goal:** Orchestrator hands a bounded task to a signed-in agent on the same deck and workspace, then reviews the result.
+- **Actor / goal:** Orchestrator hands a bounded task to a signed-in agent in the same workspace, on the same deck or on an owner-approved worker deck passed as `deck` to `start_run` (the orchestrator does not switch), then reviews the result.
 - **Trigger:** The user asks one session to hand work to another.
 
 | # | Orchestrator does | Observable result |

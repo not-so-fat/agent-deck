@@ -74,6 +74,7 @@ export const RunWakeTargetSchema = z
  * NOT-539: trusted-session MCP start (`start_run`). The deck is the live
  * runtime-session deck and the cwd is the session's launch-bound workspace,
  * so neither is accepted here — an extra `deckId` or `cwd` is rejected.
+ * NOT-879: the optional `deck` names an owner-approved worker deck instead.
  */
 export const StartSessionAgentRunRequestSchema = z
   .object({
@@ -100,6 +101,12 @@ export const StartSessionAgentRunRequestSchema = z
     wakeTarget: RunWakeTargetSchema.optional(),
     /** NOT-767: worker model override (client-specific allowlist; resume rules apply). */
     model: AgentRunModelRequestSchema,
+    /**
+     * NOT-879: exact name of an owner-approved worker deck for the calling
+     * session's deck. Omitted: the run inherits the session's live deck
+     * (a resume of a worker session keeps that worker's deck).
+     */
+    deck: z.string().min(1).max(200).optional(),
   })
   .strict();
 
@@ -373,6 +380,8 @@ export const AgentRunErrorCodeSchema = z.enum([
   // NOT-767: worker model allowlist / resume override.
   'MODEL_UNSUPPORTED',
   'MODEL_RESUME_REJECTED',
+  // NOT-879: start_run named a deck the owner has not approved for the caller's deck.
+  'DECK_NOT_APPROVED',
 ]);
 
 /**

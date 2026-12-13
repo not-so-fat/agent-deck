@@ -26,6 +26,7 @@ import {
   FinalizeAgentRunRequestSchema,
   FinalizeAgentRunResponseSchema,
   agentRunError,
+  approvedWorkerDeckIds,
   httpStatusForTrustedError,
   trustedSessionError,
   type AgentRunErrorCode,
@@ -41,6 +42,7 @@ import {
   createRunWakeDispatcher,
   evaluateRunWakeClaimCleanup,
   EMPTY_RUN_WAKE_DISPATCHER_SNAPSHOT,
+  findResumeOrigin,
   type RunWakeDispatcher,
   type RunWakeDispatcherOptions,
   type AgentRunRejectionCode,
@@ -1165,6 +1167,9 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
     // row when the launcher connected — never a header or body field, and
     // never the folder's `.agent-deck/use.json`. Reads and cancel reach only
     // runs whose captured deck and canonical cwd match the caller's session.
+    // NOT-879: `start_run({ deck })` may instead name an owner-approved
+    // worker deck; such a run records the launching deck (`launcherDeckId`),
+    // which keeps reads, cancel, and resume in the launching deck's scope.
     const sessionCaller = (request: FastifyRequest, reply: FastifyReply): SessionCaller | null => {
       const principal = request.requestPrincipal;
       if (principal?.kind !== 'agent') {
@@ -1236,7 +1241,10 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
           options.allowStarter === true &&
           typeof record.startedBySessionId === 'string' &&
           record.startedBySessionId === caller.sessionId;
-        if (!isStarter) {
+        // NOT-879: a worker launched onto an approved worker deck stays in
+        // the launching deck's scope for reads and cancel.
+        const isLauncherDeck = record.launcherDeckId === caller.deckId;
+        if (!isStarter && !isLauncherDeck) {
           return outOfScope("Run was started on another deck than this session's");
         }
       }
@@ -1244,6 +1252,58 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         return outOfScope("Run was started in another workspace than this session's");
       }
       return { caller, record };
+    };
+
+    /**
+     * NOT-879: the deck a `start_run` launches on. `deck` must exactly name
+     * a deck the owner approved for the caller's deck (naming the caller's
+     * own deck is not special-cased — omit `deck` to inherit); a resume with
+     * no `deck` keeps the worker deck its session started on when this deck
+     * launched it and the approval still stands. Otherwise the run inherits
+     * the session's live deck, as before.
+     */
+    const resolveRunDeck = async (
+      caller: SessionCaller,
+      body: { deck?: string; resumeSessionId?: string },
+    ): Promise<{ ok: true; deckId: string } | { ok: false; error: ErrorReply }> => {
+      const approvedIds = approvedWorkerDeckIds(service.homeDir, caller.deckId);
+      if (body.deck === undefined) {
+        if (body.resumeSessionId !== undefined) {
+          const origin = findResumeOrigin(service.homeDir, body.resumeSessionId);
+          if (
+            origin &&
+            origin.deck !== caller.deckId &&
+            origin.launcherDeckId === caller.deckId &&
+            approvedIds.includes(origin.deck)
+          ) {
+            return { ok: true, deckId: origin.deck };
+          }
+        }
+        return { ok: true, deckId: caller.deckId };
+      }
+      const own = await fastify.db.getDeck(caller.deckId);
+      const approved = (await Promise.all(approvedIds.map((id) => fastify.db.getDeck(id)))).filter(
+        (deck): deck is NonNullable<typeof deck> => deck !== null && deck !== undefined,
+      );
+      const match = approved.find((deck) => deck.name === body.deck);
+      if (match) {
+        return { ok: true, deckId: match.id };
+      }
+      const callerName = own ? `"${own.name}"` : 'this session\'s deck';
+      const allowed = approved.map((deck) => `"${deck.name}"`).join(', ');
+      return {
+        ok: false,
+        error: {
+          status: 403,
+          code: 'DECK_NOT_APPROVED',
+          message:
+            `Deck ${JSON.stringify(body.deck)} is not an approved worker deck for ${callerName}. ` +
+            (allowed
+              ? `Approved worker decks: ${allowed}. Omit deck to run on ${callerName}.`
+              : `No worker decks are approved for ${callerName}; the owner must approve one. Omit deck to run on ${callerName}.`),
+          reason: 'resource_out_of_scope',
+        },
+      };
     };
 
     const sessionStatus = (record: RunMeta) =>
@@ -1294,6 +1354,13 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
           });
         }
 
+        // NOT-879: resolve (and refuse) the worker deck before any allocation or launch.
+        const runDeck = await resolveRunDeck(caller, body);
+        if (!runDeck.ok) {
+          return deny(runDeck.error);
+        }
+        const runDeckId = runDeck.deckId;
+
         const { runId } = service.allocate();
         if (!admission.admit(runId)) {
           return deny(RUNS_DRAINING_ERROR);
@@ -1303,7 +1370,7 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         try {
           outcome = await service.launch(
             {
-              deckRef: caller.deckId,
+              deckRef: runDeckId,
               client: body.client,
               cwd: caller.workspace,
               prompt: body.prompt,
@@ -1311,8 +1378,9 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
           ...(body.resumeSessionId ? { resumeId: body.resumeSessionId } : {}),
           ...(body.playbookVersion ? { playbookPin: body.playbookVersion } : {}),
           ...(body.model !== undefined ? { model: body.model } : {}),
-          trustedBinding: { deckId: caller.deckId },
+          trustedBinding: { deckId: runDeckId },
               startedBySessionId: caller.sessionId,
+              ...(runDeckId !== caller.deckId ? { launcherDeckId: caller.deckId } : {}),
               // NOT-750: stored privately with the run; scope stays the session's.
               ...(body.wakeTarget ? { wakeTarget: body.wakeTarget } : {}),
             },
