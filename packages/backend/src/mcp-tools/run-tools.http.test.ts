@@ -23,6 +23,7 @@ import {
   AGENT_DECK_SESSION_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   generateId,
+  writeWorkerDeckApprovals,
 } from '@agent-deck/shared';
 
 import type { AdapterStartArgs, ClientAdapter, NormalizedEvent, RunClient } from '../agent-run';
@@ -345,7 +346,7 @@ describe('MCP agent run tools (NOT-539)', () => {
     );
     expect(shapes).toEqual({
       start_run: {
-        properties: ['client', 'model', 'playbookVersion', 'prepareFinalization', 'prompt', 'resumeSessionId', 'tools', 'wakeTarget'],
+        properties: ['client', 'deck', 'model', 'playbookVersion', 'prepareFinalization', 'prompt', 'resumeSessionId', 'tools', 'wakeTarget'],
         required: ['client', 'prompt'],
         additionalProperties: false,
       },
@@ -1021,6 +1022,102 @@ exit 0
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(wakes(ctx.home)).toEqual([`2 ${WAKE_TARGET} ${opted}`]);
     expect(pendingWakes(ctx.home)).toEqual([]);
+  });
+
+  it('NOT-879: an approved worker deck runs the worker there; the leader stays and keeps get_run, cancel_run, resume, and its wake', async () => {
+    const gate = deferred();
+    let held = false;
+    const ctx = await setup({
+      wake: { intervalMs: 20 },
+      steps: () =>
+        held
+          ? [{ event: { kind: 'text', text: 'working', sessionId: 'ses_held' } }, { event: { kind: 'text', text: 'never' }, gate: gate.promise }]
+          : successSteps(),
+    });
+    installWakeHook(ctx.home);
+    await ctx.db.updateDeck(ctx.deckB.id, { operatingInstructions: 'Planner rules apply.\n' });
+    writeWorkerDeckApprovals(ctx.home, ctx.deckA.id, [ctx.deckB.id]);
+    const wt = worktree();
+    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+    const runtimeSessionId = ctx.store.findActiveRuntimeSessionByMcpSessionId(leader.id)?.sessionId;
+
+    const runId = await startRun(ctx, leader, { deck: 'beta', wakeTarget: WAKE_TARGET });
+    expect(ctx.launch.mock.calls[0][0]).toEqual({
+      deckRef: ctx.deckB.id,
+      client: 'claude',
+      cwd: wt,
+      prompt: 'do the thing',
+      tools: 'readonly',
+      trustedBinding: { deckId: ctx.deckB.id },
+      startedBySessionId: runtimeSessionId,
+      launcherDeckId: ctx.deckA.id,
+      wakeTarget: WAKE_TARGET,
+    });
+    // The worker's own MCP connection binds the worker deck and sees its instructions.
+    expect(ctx.starts[0].launchDeckId).toBe(ctx.deckB.id);
+    const worker = await open(ctx, dealerHeaders(ctx.starts[0].launchDeckId as string, wt));
+    const workerContext = await call(ctx, worker, 'get_session_context', {});
+    expect(workerContext.data).toMatchObject({ effective_deck_id: ctx.deckB.id, operatingInstructions: 'Planner rules apply.\n' });
+    // The leader never moved.
+    const leaderContext = await call(ctx, leader, 'get_session_context', {});
+    expect(leaderContext.data.effective_deck_id).toBe(ctx.deckA.id);
+
+    expect(await untilTerminal(ctx, leader, runId)).toMatchObject({ runId, deckId: ctx.deckB.id, state: 'ended' });
+    await eventually(() => wakes(ctx.home).length === 1);
+    expect(wakes(ctx.home)).toEqual([`2 ${WAKE_TARGET} ${runId}`]);
+    // A reconnected leader-deck session in the same workspace still reaches the worker run.
+    const reconnected = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+    expect((await call(ctx, reconnected, 'get_run', { runId })).data).toMatchObject({ runId, deckId: ctx.deckB.id });
+
+    // Resume without deck keeps the worker deck.
+    const resumed = await startRun(ctx, leader, { resumeSessionId: 'ses_1' });
+    expect(ctx.launch.mock.calls[1][0]).toMatchObject({
+      deckRef: ctx.deckB.id,
+      resumeId: 'ses_1',
+      trustedBinding: { deckId: ctx.deckB.id },
+      launcherDeckId: ctx.deckA.id,
+    });
+    expect(await untilTerminal(ctx, leader, resumed)).toMatchObject({ deckId: ctx.deckB.id, state: 'ended' });
+
+    // The leader cancels a live worker run.
+    held = true;
+    const live = await startRun(ctx, leader, { deck: 'beta' });
+    for (let i = 0; i < 200; i += 1) {
+      if ((await call(ctx, leader, 'get_run', { runId: live })).data.state === 'running') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const canceled = await call(ctx, leader, 'cancel_run', { runId: live });
+    expect(canceled.isError, JSON.stringify(canceled.data)).toBe(false);
+    expect(canceled.data).toMatchObject({ runId: live, deckId: ctx.deckB.id, state: 'canceled' });
+    gate.release();
+  });
+
+  it('NOT-879: refuses an unknown or unapproved deck before launch, listing the approved decks; another deck\'s approval grants nothing', async () => {
+    const ctx = await setup();
+    const gamma = await ctx.db.createDeck({ name: 'gamma' });
+    const wt = worktree();
+    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
+    const refused = async (deck: string) => {
+      const result = await call(ctx, leader, 'start_run', { client: 'claude', prompt: 'p', deck });
+      expect(result.isError, deck).toBe(true);
+      expect(result.data.error_code).toBe('DECK_NOT_APPROVED');
+      return String(result.data.message);
+    };
+
+    // Nothing approved for alpha; an approval held by beta does not apply here.
+    writeWorkerDeckApprovals(ctx.home, ctx.deckB.id, [gamma.id]);
+    for (const deck of ['beta', 'gamma']) {
+      expect(await refused(deck)).toContain('No worker decks are approved for "alpha"');
+    }
+
+    writeWorkerDeckApprovals(ctx.home, ctx.deckA.id, [ctx.deckB.id]);
+    for (const deck of ['gamma', 'no-such-deck', 'Beta']) {
+      const message = await refused(deck);
+      expect(message).toContain(`Deck ${JSON.stringify(deck)} is not an approved worker deck for "alpha"`);
+      expect(message).toContain('Approved worker decks: "beta"');
+    }
+    expect(ctx.launch).not.toHaveBeenCalled();
+    expect(ctx.createAdapter).not.toHaveBeenCalled();
   });
 
   it('NOT-750: abrupt daemon loss — an opted-in running record wakes exactly once as died and get_run keeps the resume id', async () => {

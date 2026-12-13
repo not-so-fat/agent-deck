@@ -236,6 +236,12 @@ export type AgentRunRequest = {
    */
   startedBySessionId?: string;
   /**
+   * NOT-879: the starting session's deck when it launched the run onto an
+   * owner-approved worker deck. Recorded so sessions on the launching deck
+   * keep get/cancel/resume access; absent on same-deck runs.
+   */
+  launcherDeckId?: string;
+  /**
    * NOT-750: opaque per-leader wake target. The run records it privately and
    * a durable pending wake is written before the worker starts; the
    * daemon's wake dispatcher delivers it once the record is terminal. Only
@@ -843,6 +849,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         ...(resumedFrom ? { resumedFrom } : {}),
         ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
         ...(request.startedBySessionId ? { startedBySessionId: request.startedBySessionId } : {}),
+        ...(request.launcherDeckId ? { launcherDeckId: request.launcherDeckId } : {}),
         // NOT-750: a resume already names its provider session, so a run that
         // dies before its first event still reports it for an explicit resume.
         ...(request.resumeId ? { sessionId: request.resumeId } : {}),

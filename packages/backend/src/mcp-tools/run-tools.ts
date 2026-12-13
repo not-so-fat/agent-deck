@@ -22,6 +22,12 @@ import type { McpToolHost } from './register';
  * or `cwd` is rejected before launch. `get_run` and `cancel_run` reach only
  * runs captured on this session's current deck and workspace.
  *
+ * NOT-879: the optional `deck` names an owner-approved worker deck for the
+ * session's deck (exact name; `$AGENT_DECK_HOME/worker-decks.json`, set with
+ * `agent-deck worker-decks`). The worker runs there while this session stays
+ * put, and runs launched that way stay in this deck's get/cancel/resume
+ * scope. The backend resolves and enforces the approval.
+ *
  * The backend is the authority: it reads the workspace frozen on the runtime
  * session row at launch and ignores anything the caller sends. The local
  * check below only fails fast with the same `WORKSPACE_REQUIRED` code.
@@ -62,7 +68,7 @@ export function registerRunTools(host: McpToolHost): void {
   r('start_run', {
     title: 'Start Agent Run',
     description:
-      'Start (or resume with resumeSessionId) one coding-agent run on the Agent Deck host, in the workspace this session was launched for and on this session\'s current deck. Takes no deck or cwd. tools defaults to "readonly"; prepareFinalization needs tools "edit"; playbookVersion pins one playbook version for the run; wakeTarget (64 lowercase hex, host-provisioned) opts into a host wake when the run reaches a terminal state. ' +
+      'Start (or resume with resumeSessionId) one coding-agent run on the Agent Deck host, in the workspace this session was launched for and on this session\'s current deck. Takes no deckId or cwd. Optional deck (exact deck name) launches the worker on an owner-approved worker deck for this session\'s deck instead, without switching this session; an unapproved name is rejected listing the approved decks. A resume without deck keeps the worker\'s deck. tools defaults to "readonly"; prepareFinalization needs tools "edit"; playbookVersion pins one playbook version for the run; wakeTarget (64 lowercase hex, host-provisioned) opts into a host wake when the run reaches a terminal state. ' +
       modelDoc +
       ' The worker gets a private TMPDIR that is deleted when the run ends, so deliverables belong in the workspace, not $TMPDIR. Returns { runId, state } — follow with get_run.',
     inputSchema: StartSessionAgentRunRequestSchema,

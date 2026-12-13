@@ -118,6 +118,12 @@ export type RunMeta = {
    */
   startedBySessionId?: string;
   /**
+   * NOT-879: deck of the session that launched this run onto an
+   * owner-approved worker deck (`start_run({ deck })`). Sessions on that
+   * deck keep status, cancel, and resume access to the worker run.
+   */
+  launcherDeckId?: string;
+  /**
    * NOT-669: SHA-256 hex of the run's unguessable worker token, minted at
    * launch/resume. The plaintext token is passed to the adapter only and
    * never appears in the record, the log, or status reads.

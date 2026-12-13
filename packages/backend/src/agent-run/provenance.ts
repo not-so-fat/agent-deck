@@ -81,6 +81,14 @@ function isUnmarkedResume(homeDir: string, meta: RunMeta): boolean {
 }
 
 /**
+ * NOT-879: the run record that started `sessionId` (the resume origin), or
+ * null when no Agent Deck run on this host started it.
+ */
+export function findResumeOrigin(homeDir: string, sessionId: string): RunMeta | null {
+  return recordsForSession(homeDir, sessionId).find((meta) => !meta.resumedFrom && !isUnmarkedResume(homeDir, meta)) ?? null;
+}
+
+/**
  * Resolve and check the origin of a resume. A detached starter's
  * pre-written record carries no session id, so it never matches.
  */
@@ -90,8 +98,7 @@ export function resolveResumeProvenance(
   deck: { id: string; name: string },
 ): ResumeProvenance {
   const { resumeId } = request;
-  const records = recordsForSession(homeDir, resumeId);
-  const origin = records.find((meta) => !meta.resumedFrom && !isUnmarkedResume(homeDir, meta));
+  const origin = findResumeOrigin(homeDir, resumeId);
   if (!origin) {
     const because =
       request.client === 'codex'
