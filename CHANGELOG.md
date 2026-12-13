@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.11.0 — 2026-12-13
+
+start_run accepts an owner-approved worker deck (NOT-879)
+
+- NOT-879 Agent Deck: let leaders launch workers on an owner-approved deck with start_run (#309)
+
 ## 2.10.1 — 2026-12-12
 
 Contain worker memory so a single worker OOM cannot restart Agent Deck
