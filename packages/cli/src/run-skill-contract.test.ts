@@ -167,7 +167,11 @@ describe('NOT-540 agent-deck-run skill contract', () => {
     expect(skill).toContain('`resumeSessionId`');
     expect(skill).toContain('`prepareFinalization: true`');
     expect(skill).toContain('`playbookVersion:');
-    expect(skill).toContain('takes no deck and no cwd');
+    expect(skill).toContain('takes no `deckId` and no cwd');
+    // NOT-879: an optional owner-approved worker deck, rejected otherwise.
+    expect(skill).toContain('`deck: "<name>"`');
+    expect(skill).toContain('only when the owner approved that deck for your deck');
+    expect(skill).toContain('`DECK_NOT_APPROVED`');
   });
 
   it('polls get_run with its event cursor on a ~30-second cadence to a terminal state', () => {
