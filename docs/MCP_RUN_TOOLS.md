@@ -87,8 +87,9 @@ keeps them). There is no MCP tool to change them. Then:
   its first `get_session_context` reports `planner` with `planner`'s
   playbooks and operating instructions. Playbooks stay on their owning deck.
 - `deck` matches **exactly** (case-sensitive) against the live names of the
-  decks approved for the caller's **current** deck; naming the caller's own
-  deck is the same as omitting it. An unknown or unapproved name fails with
+  decks approved for the caller's **current** deck. The caller's own deck is
+  never implicitly approved (a deck cannot approve itself), so naming it
+  fails too — omit `deck` to inherit. An unknown or unapproved name fails with
   `DECK_NOT_APPROVED` before anything is allocated or launched; the message
   lists the approved decks or says none are approved. Approvals on another
   deck grant nothing.

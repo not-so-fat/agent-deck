@@ -1256,7 +1256,8 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
 
     /**
      * NOT-879: the deck a `start_run` launches on. `deck` must exactly name
-     * the caller's own deck or one the owner approved for it; a resume with
+     * a deck the owner approved for the caller's deck (naming the caller's
+     * own deck is not special-cased — omit `deck` to inherit); a resume with
      * no `deck` keeps the worker deck its session started on when this deck
      * launched it and the approval still stands. Otherwise the run inherits
      * the session's live deck, as before.
@@ -1281,9 +1282,6 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
         return { ok: true, deckId: caller.deckId };
       }
       const own = await fastify.db.getDeck(caller.deckId);
-      if (own && own.name === body.deck) {
-        return { ok: true, deckId: caller.deckId };
-      }
       const approved = (await Promise.all(approvedIds.map((id) => fastify.db.getDeck(id)))).filter(
         (deck): deck is NonNullable<typeof deck> => deck !== null && deck !== undefined,
       );

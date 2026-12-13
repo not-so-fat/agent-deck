@@ -31,6 +31,7 @@ import { createBackendAgentRunService } from '../agent-run-api/host';
 import { AuditStore } from '../audit/store';
 import type { AgentDeckMCPServer } from '../mcp-server';
 import { DatabaseManager } from '../models/database';
+import { PlaybookManager } from '../playbooks/playbook-manager';
 import { LiveDisplayRegistry } from '../scope/live-display-registry';
 import { registerAgentRunRoutes } from '../routes/agent-runs';
 import { registerCredentialRoutes } from '../routes/credentials';
@@ -223,9 +224,11 @@ describe('MCP agent run tools (NOT-539)', () => {
       isCredentialOnDeck: async () => false,
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
+    const playbooks = new PlaybookManager(db);
     fastify.decorate('playbookManager', {
       getWithDependencies: async () => null,
-      listSummariesForDeck: async () => [],
+      // NOT-879: real deck-scoped summaries so a worker's context shows its deck's playbooks.
+      listSummariesForDeck: (deckId: string) => playbooks.listSummariesForDeck(deckId),
       listForDeck: async () => [],
       isPlaybookOnDeck: async () => false,
     });
@@ -1036,6 +1039,10 @@ exit 0
     });
     installWakeHook(ctx.home);
     await ctx.db.updateDeck(ctx.deckB.id, { operatingInstructions: 'Planner rules apply.\n' });
+    const leaderPlaybook = await ctx.db.createPlaybook({ id: 'pb_leader_only', title: 'Leader', body: 'b', triggers: ['x'] });
+    await ctx.db.addPlaybookToDeck({ deckId: ctx.deckA.id, playbookId: leaderPlaybook.id, position: 0 });
+    const plannerPlaybook = await ctx.db.createPlaybook({ id: 'pb_planner_only', title: 'Planner', body: 'b', triggers: ['y'] });
+    await ctx.db.addPlaybookToDeck({ deckId: ctx.deckB.id, playbookId: plannerPlaybook.id, position: 0 });
     writeWorkerDeckApprovals(ctx.home, ctx.deckA.id, [ctx.deckB.id]);
     const wt = worktree();
     const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
@@ -1058,9 +1065,13 @@ exit 0
     const worker = await open(ctx, dealerHeaders(ctx.starts[0].launchDeckId as string, wt));
     const workerContext = await call(ctx, worker, 'get_session_context', {});
     expect(workerContext.data).toMatchObject({ effective_deck_id: ctx.deckB.id, operatingInstructions: 'Planner rules apply.\n' });
-    // The leader never moved.
+    const playbookIds = (data: Record<string, unknown>) =>
+      (data.playbooks as Array<{ id: string }>).map((playbook) => playbook.id);
+    expect(playbookIds(workerContext.data)).toEqual(['pb_planner_only']);
+    // The leader never moved, and its playbooks stay on its own deck.
     const leaderContext = await call(ctx, leader, 'get_session_context', {});
     expect(leaderContext.data.effective_deck_id).toBe(ctx.deckA.id);
+    expect(playbookIds(leaderContext.data)).toEqual(['pb_leader_only']);
 
     expect(await untilTerminal(ctx, leader, runId)).toMatchObject({ runId, deckId: ctx.deckB.id, state: 'ended' });
     await eventually(() => wakes(ctx.home).length === 1);
@@ -1111,7 +1122,8 @@ exit 0
     }
 
     writeWorkerDeckApprovals(ctx.home, ctx.deckA.id, [ctx.deckB.id]);
-    for (const deck of ['gamma', 'no-such-deck', 'Beta']) {
+    // The caller's own name is not implicitly approved (omit deck to inherit).
+    for (const deck of ['gamma', 'no-such-deck', 'Beta', 'alpha']) {
       const message = await refused(deck);
       expect(message).toContain(`Deck ${JSON.stringify(deck)} is not an approved worker deck for "alpha"`);
       expect(message).toContain('Approved worker decks: "beta"');
