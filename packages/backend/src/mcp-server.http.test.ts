@@ -17,13 +17,17 @@ import {
   DEFAULT_LIVE_TOUCH_KEEPALIVE_MS,
   DEFAULT_TRANSPORT_IDLE_TTL_MS,
   DEFAULT_TRANSPORT_SWEEP_INTERVAL_MS,
+  DEFAULT_UNPULSED_TRANSPORT_IDLE_TTL_MS,
   DEFAULT_UNREGISTER_CONCURRENCY,
   LIVE_TOUCH_KEEPALIVE_ENV_VAR,
   MCP_INITIALIZE_RATE_LIMIT,
   MCP_INITIALIZE_RATE_WINDOW_MS,
   MCP_REQUIRE_BEARER_ENV_VAR,
+  UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR,
   resolveLiveTouchKeepAliveMs,
+  resolveUnpulsedTransportIdleTtlMs,
 } from './mcp-server';
+import { dashboardAuthHeaders } from './test/auth-fixtures';
 import type { McpSessionBindingStore } from './mcp-session-binding';
 import {
   callToolMcpResult,
@@ -37,6 +41,7 @@ import { DatabaseManager } from './models/database';
 import { PatchManager } from './playbooks/patch-manager';
 import { PlaybookManager } from './playbooks/playbook-manager';
 import { registerPlaybookPatchRoutes } from './routes/playbook-patches';
+import { registerDefaultDeckRoutes } from './routes/default-deck';
 import { registerPlaybookRoutes } from './routes/playbooks';
 import { registerScopeRoutes } from './routes/scope';
 import { registerTrustedSessionRoutes } from './routes/trusted-session';
@@ -1203,6 +1208,11 @@ describe('transport session lifecycle without sockets (NOT-191)', () => {
 
       releaseTool();
       await inFlight;
+      // NOT-959: completion is client activity — idle time restarts there.
+      await internals.sweepIdleTransports();
+      expect(internals.sessions.has('s1')).toBe(true);
+
+      clock.now += 1_000;
       await internals.sweepIdleTransports();
       expect(internals.sessions.has('s1')).toBe(false);
     } finally {
@@ -2807,5 +2817,584 @@ describe('stale session recovery (NOT-569)', () => {
     expect(
       recoveryWarnings(warnSpy).filter((call) => String(call[0]).includes(staleId)),
     ).toHaveLength(2);
+  });
+});
+
+const HOUR_MS = 60 * 60_000;
+
+type UnpulsedInternals = LifecycleInternals & {
+  shortTtlProtectedSessions: Set<string>;
+  idleExpiredRebinds: Map<string, { deckId: string; workspaceRoot: string | undefined }>;
+  recoveredSessionAlias: Map<string, Map<string, string>>;
+  invokeToolWithWorkerEnforcement: (
+    id: string,
+    name: string,
+    handler: (...args: unknown[]) => Promise<unknown>,
+    args: unknown[],
+  ) => Promise<unknown>;
+};
+
+/**
+ * NOT-959: a server on production TTL defaults (24h retention; the short
+ * unpulsed TTL from the env var or its 2h default) with a fake clock and
+ * no timers. `unpulsedTtlMs` pins the short TTL explicitly when given.
+ */
+function unpulsedServer(clock: { now: number }, options?: { unpulsedTtlMs?: number }) {
+  const server = new AgentDeckMCPServer(0, 'http://127.0.0.1:1', undefined, '127.0.0.1', {
+    now: () => clock.now,
+    transportSweepIntervalMs: 0,
+    unregisterTimeoutMs: 50,
+    liveTouchKeepAliveMs: 0,
+    ...(options?.unpulsedTtlMs !== undefined ? { unpulsedTransportIdleTtlMs: options.unpulsedTtlMs } : {}),
+  });
+  return { server, internals: server as unknown as UnpulsedInternals };
+}
+
+/** A session bound from an explicit launch deck header (the eligible shape). */
+function addHeaderLaunchSession(
+  internals: UnpulsedInternals,
+  id: string,
+  at: number,
+  binding: { deckId?: string; workspaceRoot?: string } = {},
+): void {
+  internals.sessions.set(id, { transport: fakeTransport() });
+  internals.sessionBinding.setLaunchSession(id, {
+    runtimeSessionId: `runtime-${id}`,
+    deckId: binding.deckId ?? 'deck-launch',
+    workspaceRoot: binding.workspaceRoot ?? '/tmp/not959-workspace',
+  });
+  internals.sessionBinding.captureHeaderRebind(id);
+  internals.lastClientActivityAtMs.set(id, at);
+}
+
+function withUnpulsedTtlEnv<T>(value: string | undefined, fn: () => T): T {
+  const previous = process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR];
+  if (value === undefined) {
+    delete process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR];
+  } else {
+    process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR] = value;
+  }
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) {
+      delete process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR];
+    } else {
+      process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR] = previous;
+    }
+  }
+}
+
+describe('short idle TTL for unpulsed sessions (NOT-959)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('pins the 2h default and resolves the env override (0 disables, junk keeps the default)', () => {
+    expect(DEFAULT_UNPULSED_TRANSPORT_IDLE_TTL_MS).toBe(2 * HOUR_MS);
+    expect(UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR).toBe('AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS');
+    expect(resolveUnpulsedTransportIdleTtlMs(undefined)).toBe(2 * HOUR_MS);
+    expect(resolveUnpulsedTransportIdleTtlMs('  ')).toBe(2 * HOUR_MS);
+    expect(resolveUnpulsedTransportIdleTtlMs('600000')).toBe(600_000);
+    expect(resolveUnpulsedTransportIdleTtlMs('0')).toBe(0);
+    expect(resolveUnpulsedTransportIdleTtlMs('-5')).toBe(2 * HOUR_MS);
+    expect(resolveUnpulsedTransportIdleTtlMs('soon')).toBe(2 * HOUR_MS);
+  });
+
+  it('eligible unpulsed sessions expire at 2h; heartbeat and headerless sessions keep 24h', async () => {
+    const clock = { now: 50_000_000 };
+    const { internals } = withUnpulsedTtlEnv(undefined, () => unpulsedServer(clock));
+    const calls: RecordedBackendCall[] = [];
+    vi.stubGlobal('fetch', okBackend(calls));
+    const start = clock.now;
+
+    addHeaderLaunchSession(internals, 'eligible', start);
+    // Same header binding, but the bridge owns a heartbeat: existing policy.
+    addHeaderLaunchSession(internals, 'bridge', start);
+    internals.noteClientActivity('bridge', {
+      headers: { [AGENT_DECK_BRIDGE_LIVENESS_HEADER]: AGENT_DECK_BRIDGE_LIVENESS_V1 },
+    });
+    internals.lastClientActivityAtMs.set('bridge', start);
+    // Headerless leader chat: bound by bind_workspace, no launch header.
+    internals.sessions.set('headerless', { transport: fakeTransport() });
+    internals.sessionBinding.setWorkspace('headerless', '/tmp/not959-leader');
+    internals.sessionBinding.setDeckId('headerless', 'deck-leader');
+    internals.lastClientActivityAtMs.set('headerless', start);
+
+    clock.now = start + 2 * HOUR_MS - 1;
+    await internals.sweepIdleTransports();
+    expect([...internals.sessions.keys()].sort()).toEqual(['bridge', 'eligible', 'headerless']);
+
+    clock.now = start + 2 * HOUR_MS;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has('eligible')).toBe(false);
+    expect(internals.idleExpiredRebinds.get('eligible')).toEqual({
+      deckId: 'deck-launch',
+      workspaceRoot: path.resolve('/tmp/not959-workspace'),
+    });
+    expect(internals.sessions.has('bridge')).toBe(true);
+    expect(internals.sessions.has('headerless')).toBe(true);
+
+    clock.now = start + DEFAULT_TRANSPORT_IDLE_TTL_MS - 1;
+    await internals.sweepIdleTransports();
+    expect([...internals.sessions.keys()].sort()).toEqual(['bridge', 'headerless']);
+
+    clock.now = start + DEFAULT_TRANSPORT_IDLE_TTL_MS;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.size).toBe(0);
+    // Headerless sessions have no header binding to rebuild — never remembered.
+    expect(internals.idleExpiredRebinds.has('headerless')).toBe(false);
+  });
+
+  it('AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS overrides the short TTL (and 0 disables it)', async () => {
+    vi.stubGlobal('fetch', okBackend([]));
+    const clock = { now: 60_000_000 };
+    const tenMinutes = withUnpulsedTtlEnv('600000', () => unpulsedServer(clock));
+    const start = clock.now;
+    addHeaderLaunchSession(tenMinutes.internals, 'eligible', start);
+    addHeaderLaunchSession(tenMinutes.internals, 'bridge', start);
+    tenMinutes.internals.heartbeatCapableSessions.add('bridge');
+
+    clock.now = start + 600_000 - 1;
+    await tenMinutes.internals.sweepIdleTransports();
+    expect(tenMinutes.internals.sessions.has('eligible')).toBe(true);
+    clock.now = start + 600_000;
+    await tenMinutes.internals.sweepIdleTransports();
+    expect(tenMinutes.internals.sessions.has('eligible')).toBe(false);
+    expect(tenMinutes.internals.sessions.has('bridge')).toBe(true);
+
+    const disabled = withUnpulsedTtlEnv('0', () => unpulsedServer(clock));
+    const disabledStart = clock.now;
+    addHeaderLaunchSession(disabled.internals, 'eligible', disabledStart);
+    clock.now = disabledStart + 3 * HOUR_MS;
+    await disabled.internals.sweepIdleTransports();
+    expect(disabled.internals.sessions.has('eligible')).toBe(true);
+    clock.now = disabledStart + DEFAULT_TRANSPORT_IDLE_TTL_MS;
+    await disabled.internals.sweepIdleTransports();
+    expect(disabled.internals.sessions.has('eligible')).toBe(false);
+  });
+
+  it('protects every binding headers cannot rebuild, without touching the backend (no lease extension)', async () => {
+    const clock = { now: 70_000_000 };
+    const { internals } = unpulsedServer(clock, { unpulsedTtlMs: 2 * HOUR_MS });
+    const calls: RecordedBackendCall[] = [];
+    vi.stubGlobal('fetch', okBackend(calls));
+    const start = clock.now;
+    const binding = internals.sessionBinding;
+    const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'not959-runs-'));
+    try {
+      // Session-only switch already applied by a runtime refresh.
+      addHeaderLaunchSession(internals, 'switched', start);
+      binding.setTrustedSession('switched', { runtimeSessionId: 'runtime-switched', deckId: 'deck-other' });
+      binding.setApprovedSessionOverride('switched', true);
+      // switch_deck called, approval not yet observed by this process.
+      addHeaderLaunchSession(internals, 'switch-pending', start);
+      // Admin lease (standing or requested): mode agent-admin.
+      addHeaderLaunchSession(internals, 'admin', start);
+      binding.setSessionMode('admin', 'agent-admin');
+      // Elevation requested; approval may land after the call returned.
+      addHeaderLaunchSession(internals, 'elevation-requested', start);
+      // A leader following its runs.
+      addHeaderLaunchSession(internals, 'run-leader', start);
+      // bind_workspace moved the session to another folder.
+      addHeaderLaunchSession(internals, 'rebound-folder', start);
+      binding.setWorkspace('rebound-folder', '/tmp/not959-elsewhere');
+      // Folder pin and user-default sessions would rebind from a mutable file.
+      addHeaderLaunchSession(internals, 'pinned', start);
+      binding.markUseManifestSession('pinned');
+      addHeaderLaunchSession(internals, 'default', start);
+      binding.markDefaultDeckSession('default');
+      // Worker whose run is still running vs. one whose run ended.
+      const runningMeta = path.join(runsDir, 'running.json');
+      const endedMeta = path.join(runsDir, 'ended.json');
+      const meta = { runId: 'run-x', deck: 'deck-launch', client: 'claude', startedAt: new Date(start).toISOString() };
+      fs.writeFileSync(runningMeta, JSON.stringify({ ...meta, state: 'running' }));
+      fs.writeFileSync(endedMeta, JSON.stringify({ ...meta, state: 'ended' }));
+      addHeaderLaunchSession(internals, 'worker-running', start);
+      binding.setWorkerSession('worker-running', { runId: 'run-a', profile: 'readonly', client: 'claude', metaPath: runningMeta });
+      addHeaderLaunchSession(internals, 'worker-ended', start);
+      binding.setWorkerSession('worker-ended', { runId: 'run-b', profile: 'readonly', client: 'claude', metaPath: endedMeta });
+
+      const noop = async () => ({});
+      await internals.invokeToolWithWorkerEnforcement('switch-pending', 'switch_deck', noop, [{}]);
+      await internals.invokeToolWithWorkerEnforcement('elevation-requested', 'request_admin_elevation', noop, [{}]);
+      await internals.invokeToolWithWorkerEnforcement('run-leader', 'start_run', noop, [{}]);
+      expect([...internals.shortTtlProtectedSessions].sort()).toEqual([
+        'elevation-requested',
+        'run-leader',
+        'switch-pending',
+      ]);
+
+      // Repeated sweeps well past the short TTL.
+      for (const offset of [2 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS]) {
+        clock.now = start + offset;
+        await internals.sweepIdleTransports();
+      }
+      expect([...internals.sessions.keys()].sort()).toEqual([
+        'admin',
+        'default',
+        'elevation-requested',
+        'pinned',
+        'rebound-folder',
+        'run-leader',
+        'switch-pending',
+        'switched',
+        'worker-running',
+      ]);
+      // The ended worker's token is dead; it was safe to reclaim.
+      expect(internals.sessions.has('worker-ended')).toBe(false);
+      // Protected bindings are untouched: deck, override, and admin mode stay.
+      expect(binding.getBinding('switched').deckId).toBe('deck-other');
+      expect(binding.hasApprovedSessionOverride('switched')).toBe(true);
+      expect(binding.getMode('admin')).toBe('agent-admin');
+      // The sweep never refreshed a runtime session, so no lease was extended.
+      const leaseTouching = calls.filter(
+        (call) => call.url.includes('/runtime-session') || call.url.includes('/touch'),
+      );
+      expect(leaseTouching).toEqual([]);
+      // The only backend calls belong to the one expired worker's cleanup.
+      expect(calls.every((call) => call.url.includes('worker-ended') || call.body?.includes('worker-ended'))).toBe(true);
+
+      // They still keep the 24h retention.
+      clock.now = start + DEFAULT_TRANSPORT_IDLE_TTL_MS;
+      await internals.sweepIdleTransports();
+      expect(internals.sessions.size).toBe(0);
+      expect(internals.shortTtlProtectedSessions.size).toBe(0);
+    } finally {
+      fs.rmSync(runsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('never sweeps in-flight calls; cleanup waits for idle expiry after the last one lands', async () => {
+    const clock = { now: 80_000_000 };
+    const { internals } = unpulsedServer(clock, { unpulsedTtlMs: 2 * HOUR_MS });
+    vi.stubGlobal('fetch', okBackend([]));
+    const start = clock.now;
+    let releaseFirst: () => void = () => {};
+    let releaseLast: () => void = () => {};
+    const gates = [
+      new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      }),
+      new Promise<void>((resolve) => {
+        releaseLast = resolve;
+      }),
+    ];
+    const served: string[] = [];
+    addHeaderLaunchSession(internals, 's1', start);
+    internals.sessions.set('s1', {
+      transport: fakeTransport({
+        handleRequest: async (req: unknown) => {
+          const which = (req as { which: number }).which;
+          await gates[which];
+          served.push(which === 0 ? 'first' : 'last');
+        },
+      }),
+    });
+
+    const first = internals.handleTransportPost('s1', { which: 0 }, {});
+    const last = internals.handleTransportPost('s1', { which: 1 }, {});
+    for (const offset of [2 * HOUR_MS, DEFAULT_TRANSPORT_IDLE_TTL_MS, 2 * DEFAULT_TRANSPORT_IDLE_TTL_MS]) {
+      clock.now = start + offset;
+      await internals.sweepIdleTransports();
+      expect(internals.sessions.has('s1')).toBe(true);
+    }
+
+    releaseFirst();
+    await first;
+    clock.now += 3 * HOUR_MS;
+    await internals.sweepIdleTransports();
+    // One call is still open: the session stays regardless of idle time.
+    expect(internals.sessions.has('s1')).toBe(true);
+
+    releaseLast();
+    await last;
+    expect(served).toEqual(['first', 'last']);
+    const landedAt = clock.now;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has('s1')).toBe(true);
+
+    clock.now = landedAt + 2 * HOUR_MS - 1;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has('s1')).toBe(true);
+    clock.now = landedAt + 2 * HOUR_MS;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has('s1')).toBe(false);
+  });
+});
+
+describe('idle-expiry continuity over HTTP (NOT-959)', () => {
+  const servers: Array<Awaited<ReturnType<typeof Fastify>>> = [];
+  const dirs: string[] = [];
+  let mcpServer: AgentDeckMCPServer | undefined;
+  const savedEnv: Record<string, string | undefined> = {};
+  const ENV_KEYS = [
+    'AGENT_DECK_MCP_SKIP_DECK_HEADER',
+    'AGENT_DECK_MCP_SKIP_ADMIN_CHECK',
+    'AGENT_DECK_STUB_SYNC',
+    MCP_REQUIRE_BEARER_ENV_VAR,
+    'AGENT_DECK_HOSTED_MODE',
+    'AGENT_DECK_HOME',
+    UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR,
+  ];
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) {
+      savedEnv[key] = process.env[key];
+    }
+    process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER = '0';
+    process.env.AGENT_DECK_MCP_SKIP_ADMIN_CHECK = '0';
+    process.env.AGENT_DECK_STUB_SYNC = 'off';
+    delete process.env[MCP_REQUIRE_BEARER_ENV_VAR];
+    delete process.env.AGENT_DECK_HOSTED_MODE;
+    delete process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR];
+    process.env.AGENT_DECK_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'not959-home-'));
+    dirs.push(process.env.AGENT_DECK_HOME);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    if (mcpServer) {
+      await mcpServer.stop();
+      mcpServer = undefined;
+    }
+    while (servers.length) {
+      await servers.pop()?.close();
+    }
+    while (dirs.length) {
+      fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+    }
+    vi.restoreAllMocks();
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedEnv[key];
+      }
+    }
+  });
+
+  async function setup() {
+    const db = new DatabaseManager(':memory:');
+    const deckA = await db.createDeck({ name: 'alpha' });
+    const deckB = await db.createDeck({ name: 'beta' });
+    const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const fastify = Fastify();
+    fastify.decorate('db', db);
+    fastify.decorate('trustedSessionStore', store);
+    fastify.decorate('credentialManager', {
+      applySecretStatus: async (credentials: unknown[]) => credentials,
+    });
+    fastify.decorate('playbookManager', new PlaybookManager(db));
+    registerHttpPolicyHook(fastify);
+    await fastify.register(registerPlaybookRoutes, { prefix: '/api/playbooks' });
+    await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
+    await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
+    await fastify.register(registerDefaultDeckRoutes, { prefix: '/api' });
+    await fastify.listen({ port: 0, host: '127.0.0.1' });
+    servers.push(fastify);
+    const address = fastify.server.address();
+    const backendPort = typeof address === 'object' && address && 'port' in address ? address.port : 0;
+    const backendUrl = `http://127.0.0.1:${backendPort}`;
+
+    const clock = { now: Date.now() };
+    const started = await startMcpServer(backendUrl, 'standard', {
+      now: () => clock.now,
+      transportSweepIntervalMs: 0,
+      liveTouchKeepAliveMs: 0,
+    });
+    mcpServer = started.server;
+    const internals = started.server as unknown as UnpulsedInternals;
+    return { backendUrl, db, deckA, deckB, store, clock, port: started.port, internals };
+  }
+
+  async function setDefaultDeck(backendUrl: string, store: TrustedSessionStore, deckId: string) {
+    const response = await fetch(`${backendUrl}/api/default-deck`, {
+      method: 'PUT',
+      headers: { ...dashboardAuthHeaders(store), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deckId }),
+    });
+    expect(response.status).toBe(200);
+  }
+
+  function makeWorkspace(pin?: { deckId: string; deckName: string }): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'not959-ws-'));
+    dirs.push(dir);
+    if (pin) {
+      fs.mkdirSync(path.join(dir, '.agent-deck'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.agent-deck', 'use.json'), JSON.stringify({ version: 3, ...pin }));
+    }
+    return dir;
+  }
+
+  async function postMcp(port: number, payload: unknown, headers: Record<string, string>) {
+    const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+      body: JSON.stringify(payload),
+    });
+    const body = (await response.json().catch(() => null)) as any;
+    return { status: response.status, sessionHeader: response.headers.get('mcp-session-id'), body };
+  }
+
+  function binding(body: any): Record<string, unknown> {
+    const text = body?.result?.content?.[0]?.text;
+    if (typeof text !== 'string') {
+      throw new Error(`Unexpected tools/call result: ${JSON.stringify(body)}`);
+    }
+    return JSON.parse(text) as Record<string, unknown>;
+  }
+
+  function getBindingCall(id: number) {
+    return { jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'get_session_binding', arguments: {} } };
+  }
+
+  async function expireAfter(ctx: { clock: { now: number }; internals: UnpulsedInternals }, ms: number) {
+    ctx.clock.now += ms;
+    await ctx.internals.sweepIdleTransports();
+  }
+
+  it('the first call after a 2h expiry resumes the original non-default deck and workspace without re-initializing', async () => {
+    const ctx = await setup();
+    const { deckA, deckB, port, internals, store } = ctx;
+    // The folder pins alpha; this session was launched on beta by header.
+    const workspace = makeWorkspace({ deckId: deckA.id, deckName: deckA.name });
+    const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const sessionId = await openSession(port, 1, headers);
+    const before = binding((await postMcp(port, getBindingCall(2), { 'mcp-session-id': sessionId, ...headers })).body);
+    expect(before.effective_deck_id).toBe(deckB.id);
+    const originalRuntime = store.findActiveRuntimeSessionByMcpSessionId(sessionId)?.sessionId;
+    expect(originalRuntime).toBeTruthy();
+
+    await expireAfter(ctx, 2 * HOUR_MS);
+    expect(internals.sessions.has(sessionId)).toBe(false);
+    expect(store.findActiveRuntimeSessionByMcpSessionId(sessionId)).toBeFalsy();
+
+    // Very next call, same id, no initialize: served on the original binding.
+    const resumed = await postMcp(port, getBindingCall(3), { 'mcp-session-id': sessionId, ...headers });
+    expect(resumed.status).toBe(200);
+    expect(resumed.sessionHeader).toBe(sessionId);
+    const after = binding(resumed.body);
+    expect(after.effective_deck_id).toBe(deckB.id);
+    expect(after.effective_deck_name).toBe('beta');
+    expect(after.workspaceRoot).toBe(before.workspaceRoot);
+    // Run ownership is deck + workspace, so it carries over; the replacement
+    // runtime session is fresh and starts in normal mode (nothing revived).
+    const liveId = [...(internals.recoveredSessionAlias.get(sessionId)?.values() ?? [])][0];
+    expect(liveId).toBeTruthy();
+    expect(internals.sessionBinding.getMode(liveId!)).toBe('normal');
+    expect(internals.sessionBinding.getRuntimeSessionId(liveId!)).not.toBe(originalRuntime);
+
+    // Later calls keep the same binding through the alias.
+    const again = await postMcp(port, getBindingCall(4), { 'mcp-session-id': sessionId, ...headers });
+    expect(again.status).toBe(200);
+    expect(binding(again.body).effective_deck_id).toBe(deckB.id);
+  });
+
+  it('an idle-expired id never falls back to a pin, default, other headers, or a second client', async () => {
+    const ctx = await setup();
+    const { deckA, deckB, port } = ctx;
+    const workspace = makeWorkspace({ deckId: deckA.id, deckName: deckA.name });
+    const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const sessionId = await openSession(port, 1, headers);
+    // A user default deck exists too — it must never be used for this id.
+    await setDefaultDeck(ctx.backendUrl, ctx.store, deckA.id);
+    const headerlessProbe = await openSession(port, 30);
+    expect(ctx.internals.sessionBinding.isDefaultDeckSession(headerlessProbe)).toBe(true);
+
+    await expireAfter(ctx, 2 * HOUR_MS);
+
+    const refusals: Array<[string, Record<string, string>]> = [
+      ['no headers (user default)', {}],
+      ['workspace pin only', { [AGENT_DECK_WORKSPACE_HEADER]: workspace }],
+      ['another deck header', { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckA.id }],
+      ['same deck, another workspace (second client)', {
+        [AGENT_DECK_WORKSPACE_HEADER]: makeWorkspace(),
+        [AGENT_DECK_DECK_ID_HEADER]: deckB.id,
+      }],
+    ];
+    for (const [label, refusedHeaders] of refusals) {
+      const refused = await postMcp(port, getBindingCall(10), { 'mcp-session-id': sessionId, ...refusedHeaders });
+      expect(refused.status, label).toBe(404);
+    }
+    // Refusals do not consume the rebind: the original client still resumes.
+    const resumed = await postMcp(port, getBindingCall(11), { 'mcp-session-id': sessionId, ...headers });
+    expect(resumed.status).toBe(200);
+    expect(binding(resumed.body).effective_deck_id).toBe(deckB.id);
+
+    // A session the client itself closed with DELETE stays closed.
+    const closedId = await openSession(port, 20, headers);
+    const deleted = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'DELETE',
+      headers: { Accept: MCP_ACCEPT, 'mcp-session-id': closedId, ...headers },
+    });
+    expect(deleted.status).toBe(200);
+    await deleted.arrayBuffer();
+    await waitForGone(() => !ctx.internals.sessions.has(closedId));
+    const afterDelete = await postMcp(port, getBindingCall(21), { 'mcp-session-id': closedId, ...headers });
+    expect(afterDelete.status).toBe(404);
+  });
+
+  it('a "this session only" switch keeps the session out of the short sweep and on the switched deck', async () => {
+    const ctx = await setup();
+    const { backendUrl, deckA, deckB, port, internals, store } = ctx;
+    const headers = { [AGENT_DECK_DECK_ID_HEADER]: deckA.id };
+    const sessionId = await openSession(port, 1, headers);
+
+    const requested = await callToolMcpResult(port, sessionId, 'switch_deck', { target: 'beta' }, 2, headers);
+    expect(requested.isError).toBe(false);
+    expect(requested.data.status).toBe('pending');
+    const runtimeSessionId = store.findActiveRuntimeSessionByMcpSessionId(sessionId)?.sessionId;
+    const resolve = await fetch(
+      `${backendUrl}/api/trusted-session/deck-switch/${requested.data.requestId}/resolve`,
+      {
+        method: 'POST',
+        headers: { ...dashboardAuthHeaders(store), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runtimeSessionId, decision: 'session' }),
+      },
+    );
+    expect(resolve.status).toBe(200);
+    const switched = await callToolMcpResult(port, sessionId, 'get_session_binding', {}, 3, headers);
+    expect(switched.data.effective_deck_id).toBe(deckB.id);
+
+    for (const offset of [2 * HOUR_MS, 4 * HOUR_MS, 4 * HOUR_MS]) {
+      await expireAfter(ctx, offset);
+    }
+    // 10h idle: retained, same transport, same runtime session, switched deck.
+    expect(internals.sessions.has(sessionId)).toBe(true);
+    const resumed = await callToolMcpResult(port, sessionId, 'get_session_binding', {}, 4, headers);
+    expect(resumed.data.effective_deck_id).toBe(deckB.id);
+    expect(store.findActiveRuntimeSessionByMcpSessionId(sessionId)?.sessionId).toBe(runtimeSessionId);
+
+    // Past 24h the session is reclaimed; its id is never silently rebound
+    // to the launch header's deck.
+    await expireAfter(ctx, DEFAULT_TRANSPORT_IDLE_TTL_MS);
+    expect(internals.sessions.has(sessionId)).toBe(false);
+    const late = await postMcp(port, getBindingCall(5), { 'mcp-session-id': sessionId, ...headers });
+    expect(late.status).not.toBe(200);
+  });
+
+  it('a headerless leader chat (global entry, no deck header) keeps its session past the short TTL', async () => {
+    const ctx = await setup();
+    const { deckB, port, internals, store } = ctx;
+    // The global headerless entry sends no deck or workspace header; the
+    // session binds from the user default deck. A re-initialize could not
+    // rebuild it from headers, so it never takes the short TTL.
+    await setDefaultDeck(ctx.backendUrl, store, deckB.id);
+    const sessionId = await openSession(port, 1);
+    expect(internals.sessionBinding.isDefaultDeckSession(sessionId)).toBe(true);
+    const runtimeSessionId = store.findActiveRuntimeSessionByMcpSessionId(sessionId)?.sessionId;
+    expect(runtimeSessionId).toBeTruthy();
+
+    await expireAfter(ctx, 6 * HOUR_MS);
+    expect(internals.sessions.has(sessionId)).toBe(true);
+    // The 6h-idle leader's very next call succeeds on its own session.
+    const next = await callToolMcpResult(port, sessionId, 'get_session_binding', {}, 3);
+    expect(next.isError).toBe(false);
+    expect(next.data.effective_deck_id).toBe(deckB.id);
+    expect(store.findActiveRuntimeSessionByMcpSessionId(sessionId)?.sessionId).toBe(runtimeSessionId);
+
+    await expireAfter(ctx, DEFAULT_TRANSPORT_IDLE_TTL_MS);
+    expect(internals.sessions.has(sessionId)).toBe(false);
   });
 });
