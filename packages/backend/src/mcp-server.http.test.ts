@@ -3340,6 +3340,126 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(afterDelete.status).toBe(404);
   });
 
+  it('after recovery, the alias refuses a second client (other deck/workspace/pin/default) and never moves the binding', async () => {
+    const ctx = await setup();
+    const { backendUrl, deckA, deckB, port, internals, store } = ctx;
+    const workspace = makeWorkspace({ deckId: deckA.id, deckName: deckA.name });
+    const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const sessionId = await openSession(port, 1, headers);
+    await setDefaultDeck(backendUrl, store, deckA.id);
+
+    await expireAfter(ctx, 2 * HOUR_MS);
+    const resumed = await postMcp(port, getBindingCall(2), { 'mcp-session-id': sessionId, ...headers });
+    expect(resumed.status).toBe(200);
+    const original = binding(resumed.body);
+    expect(original.effective_deck_id).toBe(deckB.id);
+    const liveId = [...(internals.recoveredSessionAlias.get(sessionId)?.values() ?? [])][0];
+    expect(liveId).toBeTruthy();
+
+    // The alias is now installed. Every mismatched request on the stale id
+    // is refused — including a second local client with the same deck
+    // header and another workspace — and none of them touch the binding.
+    const otherWorkspace = makeWorkspace();
+    const refusals: Array<[string, Record<string, string>]> = [
+      ['no headers (user default)', {}],
+      ['workspace pin only', { [AGENT_DECK_WORKSPACE_HEADER]: workspace }],
+      ['another deck header', { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckA.id }],
+      ['same deck, another workspace (second client)', {
+        [AGENT_DECK_WORKSPACE_HEADER]: otherWorkspace,
+        [AGENT_DECK_DECK_ID_HEADER]: deckB.id,
+      }],
+      ['same deck, no workspace', { [AGENT_DECK_DECK_ID_HEADER]: deckB.id }],
+    ];
+    for (const [label, refusedHeaders] of refusals) {
+      const refused = await postMcp(port, getBindingCall(10), { 'mcp-session-id': sessionId, ...refusedHeaders });
+      expect(refused.status, label).toBe(404);
+      const stream = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: 'DELETE',
+        headers: { Accept: MCP_ACCEPT, 'mcp-session-id': sessionId, ...refusedHeaders },
+      });
+      await stream.arrayBuffer();
+      expect(stream.status, `${label} (DELETE)`).toBe(404);
+      expect(internals.sessions.has(liveId!), label).toBe(true);
+      expect(internals.sessionBinding.getBinding(liveId!).workspaceRoot, label).toBe(original.workspaceRoot);
+      expect(internals.sessionBinding.getBinding(liveId!).deckId, label).toBe(deckB.id);
+    }
+    // Exactly one live session serves the stale id; no second one was minted.
+    expect([...(internals.recoveredSessionAlias.get(sessionId)?.values() ?? [])]).toEqual([liveId]);
+
+    // The original client keeps its binding through the alias.
+    const again = await postMcp(port, getBindingCall(11), { 'mcp-session-id': sessionId, ...headers });
+    expect(again.status).toBe(200);
+    expect(binding(again.body).effective_deck_id).toBe(deckB.id);
+    expect(binding(again.body).workspaceRoot).toBe(original.workspaceRoot);
+  });
+
+  it('a session-only switch on the recovered session survives through the alias', async () => {
+    const ctx = await setup();
+    const { backendUrl, deckA, deckB, port, internals, store } = ctx;
+    const headers = { [AGENT_DECK_DECK_ID_HEADER]: deckA.id };
+    const sessionId = await openSession(port, 1, headers);
+    await expireAfter(ctx, 2 * HOUR_MS);
+    const resumed = await postMcp(port, getBindingCall(2), { 'mcp-session-id': sessionId, ...headers });
+    expect(resumed.status).toBe(200);
+    const liveId = [...(internals.recoveredSessionAlias.get(sessionId)?.values() ?? [])][0]!;
+
+    // The client keeps presenting its stale id + original headers.
+    const requested = await postMcp(
+      port,
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'switch_deck', arguments: { target: 'beta' } } },
+      { 'mcp-session-id': sessionId, ...headers },
+    );
+    expect(requested.status).toBe(200);
+    const pending = binding(requested.body);
+    expect(pending.status).toBe('pending');
+    const runtimeSessionId = store.findActiveRuntimeSessionByMcpSessionId(liveId)?.sessionId;
+    const resolve = await fetch(`${backendUrl}/api/trusted-session/deck-switch/${pending.requestId}/resolve`, {
+      method: 'POST',
+      headers: { ...dashboardAuthHeaders(store), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runtimeSessionId, decision: 'session' }),
+    });
+    expect(resolve.status).toBe(200);
+    const switched = await postMcp(port, getBindingCall(4), { 'mcp-session-id': sessionId, ...headers });
+    expect(switched.status).toBe(200);
+    expect(binding(switched.body).effective_deck_id).toBe(deckB.id);
+
+    // The switched session is no longer header-rebuildable: it keeps the
+    // 24h window, stays live past the short TTL, and stays on beta.
+    await expireAfter(ctx, 6 * HOUR_MS);
+    expect(internals.sessions.has(liveId)).toBe(true);
+    const later = await postMcp(port, getBindingCall(5), { 'mcp-session-id': sessionId, ...headers });
+    expect(later.status).toBe(200);
+    expect(binding(later.body).effective_deck_id).toBe(deckB.id);
+  });
+
+  it('DELETE through an idle-recovery alias closes the stale id for good', async () => {
+    const ctx = await setup();
+    const { deckB, port, internals } = ctx;
+    const workspace = makeWorkspace();
+    const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const sessionId = await openSession(port, 1, headers);
+    await expireAfter(ctx, 2 * HOUR_MS);
+    const resumed = await postMcp(port, getBindingCall(2), { 'mcp-session-id': sessionId, ...headers });
+    expect(resumed.status).toBe(200);
+    const liveId = [...(internals.recoveredSessionAlias.get(sessionId)?.values() ?? [])][0]!;
+
+    const deleted = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'DELETE',
+      headers: { Accept: MCP_ACCEPT, 'mcp-session-id': sessionId, ...headers },
+    });
+    await deleted.arrayBuffer();
+    expect(deleted.status).toBe(200);
+    await waitForGone(() => !internals.sessions.has(liveId));
+    expect(internals.idleExpiredRebinds.has(sessionId)).toBe(false);
+    expect(internals.recoveredSessionAlias.has(sessionId)).toBe(false);
+
+    // The same client, same headers: 404, and no new session is minted.
+    const sessionsBefore = internals.sessions.size;
+    const afterDelete = await postMcp(port, getBindingCall(3), { 'mcp-session-id': sessionId, ...headers });
+    expect(afterDelete.status).toBe(404);
+    expect(internals.sessions.size).toBe(sessionsBefore);
+  });
+
   it('a "this session only" switch keeps the session out of the short sweep and on the switched deck', async () => {
     const ctx = await setup();
     const { backendUrl, deckA, deckB, port, internals, store } = ctx;

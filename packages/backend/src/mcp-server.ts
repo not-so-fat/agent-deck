@@ -20,6 +20,7 @@ import {
 } from '@agent-deck/shared';
 import express, { Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { Server as HttpServer } from 'node:http';
 import Database from 'better-sqlite3';
 import { getAgentDeckVersion } from './lib/version';
@@ -1410,6 +1411,38 @@ export class AgentDeckMCPServer {
     this.idleExpiredRebinds.set(sessionId, rebind);
   }
 
+  /**
+   * NOT-959: whether `req` presents exactly the header binding `sessionId`
+   * idle-expired with — the same explicit deck header and the workspace a
+   * launch bind would resolve from these headers (header, else the process
+   * workspace env, as `authenticateLaunchDeck` does for a fresh session).
+   * Ids that were not idle-expired always match (restart recovery keeps its
+   * NOT-569 rules).
+   */
+  private idleExpiredHeadersMatch(req: Request, sessionId: string): boolean {
+    const expired = this.idleExpiredRebinds.get(sessionId);
+    if (!expired) {
+      return true;
+    }
+    // Resolved like `SessionBinding.setWorkspace`, so `/w/` and `/w` match.
+    const workspaceRoot =
+      readWorkspaceRootHeader(req) ?? (process.env.AGENT_DECK_WORKSPACE?.trim() || undefined);
+    const resolved = workspaceRoot ? path.resolve(workspaceRoot) : undefined;
+    return readLaunchDeckHeader(req) === expired.deckId && resolved === expired.workspaceRoot;
+  }
+
+  /**
+   * NOT-959: the client ended an idle-expired id (DELETE via its recovery
+   * alias). Consume the recovery record and every alias of that id, so the
+   * id stays closed like any other client-deleted session instead of being
+   * rebuilt by the next matching request.
+   */
+  private forgetIdleExpired(sessionId: string): void {
+    this.idleExpiredRebinds.delete(sessionId);
+    this.recoveredSessionAlias.delete(sessionId);
+    this.rememberClosedSession(sessionId);
+  }
+
   /** NOT-959: cap on remembered idle-expired header bindings (~100 bytes each). */
   private static readonly IDLE_EXPIRED_REBIND_LIMIT = 10_000;
 
@@ -2239,6 +2272,15 @@ export class AgentDeckMCPServer {
    * a dead alias of this principal is dropped so the caller re-recovers.
    */
   private lookupRecoveryAlias(req: Request, staleSessionId: string): string | undefined {
+    // NOT-959: an idle-expired id serves only requests presenting the exact
+    // header binding it expired with — on every request, not just the one
+    // that rebuilt it. Another local client holding the same stale id (all
+    // bearer-free requests share the `local` owner) with a different deck or
+    // workspace must never reach — or re-point — the recovered session. The
+    // alias itself is kept for the original client.
+    if (!this.idleExpiredHeadersMatch(req, staleSessionId)) {
+      return undefined;
+    }
     const owner = this.recoveryAliasOwner(req);
     const byOwner = owner ? this.recoveredSessionAlias.get(staleSessionId) : undefined;
     const aliased = owner ? byOwner?.get(owner) : undefined;
@@ -3437,6 +3479,10 @@ export class AgentDeckMCPServer {
     if (this.closedSessionIds.has(staleSessionId) && !idleExpired) {
       return false;
     }
+    // NOT-959: refuse a mismatched deck/workspace before binding anything.
+    if (idleExpired && !this.idleExpiredHeadersMatch(req, staleSessionId)) {
+      return false;
+    }
     // Bearer / hosted requests: header-based recovery stays local
     // bearer-free only (grant clients re-initialize). NOT-634 adds one
     // narrow case — an authenticated grant whose presented id carries an
@@ -3651,6 +3697,11 @@ export class AgentDeckMCPServer {
     // handshake above — the check and the set below run with no await
     // between them, so exactly one winner installs the alias.
     // Only a winner of this same principal is adopted (NOT-634).
+    if (cause === 'idle-expiry' && !this.idleExpiredRebinds.has(staleSessionId)) {
+      // NOT-959: the client DELETEd this id while the rebuild handshook.
+      await this.startCleanupSession(freshSessionId, { closeTransport: true });
+      return false;
+    }
     const lateWinner = this.lookupRecoveryAlias(req, staleSessionId);
     if (lateWinner) {
       await this.startCleanupSession(freshSessionId, { closeTransport: true });
@@ -3919,6 +3970,12 @@ export class AgentDeckMCPServer {
     // NOT-513: adopt-once, so a header that arrives only on later requests
     // (or a re-register after bind_workspace) still lands on the entry.
     this.adoptHostSessionId(sessionId, req);
+    if (req.method === 'DELETE' && presentedSessionId && this.idleExpiredRebinds.has(presentedSessionId)) {
+      // NOT-959: the client ended the id it holds. Consume its idle-expiry
+      // recovery record now (deferred close or not), so the stale wire id
+      // stays closed instead of being rebuilt by the next matching POST.
+      this.forgetIdleExpired(presentedSessionId);
+    }
     if (req.method === 'DELETE' && (this.inFlightRequests.get(sessionId) ?? 0) > 0) {
       // NOT-191: never delete a session under running work. The close is
       // deferred and runs when the last in-flight request lands (or on the
