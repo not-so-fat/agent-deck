@@ -13,7 +13,11 @@ import {
   AGENT_DECK_WORKSPACE_HEADER,
   generateId,
 } from '@agent-deck/shared';
+import type { ClientAdapter, NormalizedEvent } from './agent-run';
 import { hashRunToken, mintRunToken, runPaths, writeRunTokenPointer } from './agent-run/records';
+import { listRunWakes, runWakeHookFile } from './agent-run/wake';
+import { createBackendAgentRunService } from './agent-run-api/host';
+import { registerAgentRunRoutes } from './routes/agent-runs';
 import {
   AgentDeckMCPServer,
   DEFAULT_LIVE_TOUCH_KEEPALIVE_MS,
@@ -3794,5 +3798,352 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
       const retry = await postMcp(port, getBindingCall(5), { 'mcp-session-id': id, ...launch });
       expect(retry.status).toBe(404);
     }
+  });
+});
+
+/**
+ * NOT-959 follow-up: wake delivery, run ownership, and admin lease
+ * timestamps through repeated MCP idle sweeps. One fake clock drives
+ * the MCP sweep (`now`) and the backend store (`Date` only — real
+ * `setTimeout`/`setInterval` keep HTTP and the wake dispatcher running).
+ * The worker is the in-process fixture adapter (no model, no child
+ * process) and the wake sink is a local `/bin/sh` hook that appends to a
+ * log under the test home (the agent-run/wake.test.ts harness shape).
+ */
+describe('wake delivery and run ownership through idle sweeps (NOT-959)', () => {
+  const servers: Array<Awaited<ReturnType<typeof Fastify>>> = [];
+  const dirs: string[] = [];
+  let mcpServer: AgentDeckMCPServer | undefined;
+  const savedEnv: Record<string, string | undefined> = {};
+  const ENV_KEYS = [
+    'AGENT_DECK_MCP_SKIP_DECK_HEADER',
+    'AGENT_DECK_MCP_SKIP_ADMIN_CHECK',
+    'AGENT_DECK_STUB_SYNC',
+    MCP_REQUIRE_BEARER_ENV_VAR,
+    'AGENT_DECK_HOSTED_MODE',
+    'AGENT_DECK_HOME',
+    'AGENT_DECK_ADMIN_SECRET',
+    UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR,
+  ];
+  const WAKE_TARGET = 'feed959'.padEnd(64, '0');
+  const WAKE_HOOK = `#!/bin/sh
+printf '%s %s %s\\n' "$#" "$1" "$2" >> "$AGENT_DECK_HOME/wake-sink.log"
+exit 0
+`;
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) {
+      savedEnv[key] = process.env[key];
+    }
+    process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER = '0';
+    process.env.AGENT_DECK_MCP_SKIP_ADMIN_CHECK = '0';
+    process.env.AGENT_DECK_STUB_SYNC = 'off';
+    delete process.env[MCP_REQUIRE_BEARER_ENV_VAR];
+    delete process.env.AGENT_DECK_HOSTED_MODE;
+    delete process.env.AGENT_DECK_ADMIN_SECRET;
+    delete process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR];
+    process.env.AGENT_DECK_HOME = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'not959-wake-home-')));
+    dirs.push(process.env.AGENT_DECK_HOME);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    // Only Date is faked; it keeps advancing with real time between jumps.
+    vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
+  });
+
+  afterEach(async () => {
+    vi.useRealTimers();
+    if (mcpServer) {
+      await mcpServer.stop();
+      mcpServer = undefined;
+    }
+    while (servers.length) {
+      await servers.pop()?.close();
+    }
+    while (dirs.length) {
+      fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+    }
+    vi.restoreAllMocks();
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = savedEnv[key];
+      }
+    }
+  });
+
+  function makeDir(prefix: string): string {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+    dirs.push(dir);
+    return dir;
+  }
+
+  async function setup() {
+    const db = new DatabaseManager(':memory:');
+    const deckA = await db.createDeck({ name: 'alpha' });
+    const deckB = await db.createDeck({ name: 'beta' });
+    const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const home = process.env.AGENT_DECK_HOME!;
+
+    // The fake wake sink: a hook that only appends its argv to a local log.
+    const hookPath = path.join(makeDir('not959-wake-hook-'), 'wake hook');
+    fs.writeFileSync(hookPath, WAKE_HOOK, { mode: 0o755 });
+    fs.mkdirSync(path.dirname(runWakeHookFile(home)), { recursive: true });
+    fs.writeFileSync(runWakeHookFile(home), `${hookPath}\n`);
+
+    // Fixture worker: one event, then held until the test completes it.
+    let releaseRun: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+    const adapter: ClientAdapter = {
+      id: 'claude',
+      async preflight() {
+        return { ok: true };
+      },
+      planStart() {
+        return { ok: true, trustOverride: false };
+      },
+      profileEnforcement() {
+        return { ok: true };
+      },
+      async *start() {
+        yield { kind: 'text', text: 'working', sessionId: 'ses_not959' } as NormalizedEvent;
+        await held;
+        yield { kind: 'result', subtype: 'success', result: 'done', sessionId: 'ses_not959' } as NormalizedEvent;
+      },
+    };
+    const service = createBackendAgentRunService(db, home, {
+      createAdapter: () => adapter,
+      claudeProbe: async () => ({ ok: true }),
+    });
+
+    const fastify = Fastify();
+    fastify.decorate('db', db);
+    fastify.decorate('trustedSessionStore', store);
+    fastify.decorate('auditStore', new AuditStore(db.getSqliteDatabase()));
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
+    fastify.decorate('credentialManager', {
+      applySecretStatus: async (credentials: unknown[]) => credentials,
+    });
+    fastify.decorate('playbookManager', new PlaybookManager(db));
+    registerHttpPolicyHook(fastify);
+    await fastify.register(registerPlaybookRoutes, { prefix: '/api/playbooks' });
+    await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
+    await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
+    await fastify.register(registerDefaultDeckRoutes, { prefix: '/api' });
+    await fastify.register(registerDeckRoutes, { prefix: '/api/decks', storeWriter: { writeDeck: async () => {} } });
+    await fastify.register(registerAgentRunRoutes, {
+      prefix: '/api',
+      service,
+      wake: { intervalMs: 20, log: () => {} },
+    });
+    await fastify.listen({ port: 0, host: '127.0.0.1' });
+    servers.push(fastify);
+    const address = fastify.server.address();
+    const backendPort = typeof address === 'object' && address && 'port' in address ? address.port : 0;
+    const backendUrl = `http://127.0.0.1:${backendPort}`;
+
+    const started = await startMcpServer(backendUrl, 'standard', {
+      now: () => Date.now(),
+      transportSweepIntervalMs: 0,
+      liveTouchKeepAliveMs: 0,
+      homeDir: home,
+    });
+    mcpServer = started.server;
+    const internals = started.server as unknown as UnpulsedInternals;
+    return { backendUrl, db, deckA, deckB, store, home, port: started.port, internals, releaseRun };
+  }
+
+  type Ctx = Awaited<ReturnType<typeof setup>>;
+  type Session = { id: string; headers: Record<string, string> };
+
+  let rpcId = 9_000;
+  async function open(ctx: Ctx, deckId: string, workspace: string): Promise<Session> {
+    rpcId += 1;
+    const headers = { [AGENT_DECK_DECK_ID_HEADER]: deckId, [AGENT_DECK_WORKSPACE_HEADER]: workspace };
+    return { id: await openSession(ctx.port, rpcId, headers), headers };
+  }
+
+  async function call(ctx: Ctx, session: Session, name: string, args: unknown = {}) {
+    rpcId += 1;
+    return callToolMcpResult(ctx.port, session.id, name, args, rpcId, session.headers);
+  }
+
+  function runtimeRow(ctx: Ctx, session: Session) {
+    const runtimeSessionId = ctx.store.findActiveRuntimeSessionByMcpSessionId(session.id)?.sessionId;
+    expect(runtimeSessionId).toBeTruthy();
+    return ctx.store.getRuntimeSessionRow(runtimeSessionId!)!;
+  }
+
+  async function approveSessionSwitch(ctx: Ctx, session: Session, target: string) {
+    const requested = await call(ctx, session, 'switch_deck', { target });
+    expect(requested.data.status).toBe('pending');
+    const resolve = await fetch(
+      `${ctx.backendUrl}/api/trusted-session/deck-switch/${requested.data.requestId}/resolve`,
+      {
+        method: 'POST',
+        headers: { ...dashboardAuthHeaders(ctx.store), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runtimeSessionId: runtimeRow(ctx, session).id, decision: 'session' }),
+      },
+    );
+    expect(resolve.status).toBe(200);
+  }
+
+  /** request_admin_elevation from the session, approved by the owner dashboard. */
+  async function elevate(ctx: Ctx, session: Session) {
+    const requested = await call(ctx, session, 'request_admin_elevation');
+    expect(requested.isError, JSON.stringify(requested.data)).toBe(false);
+    const approve = await fetch(`${ctx.backendUrl}/api/trusted-session/admin/approve`, {
+      method: 'POST',
+      headers: { ...dashboardAuthHeaders(ctx.store), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: requested.data.challengeId, runtimeSessionId: runtimeRow(ctx, session).id }),
+    });
+    expect(approve.status).toBe(200);
+  }
+
+  function wakeSink(home: string): string[] {
+    try {
+      return fs.readFileSync(path.join(home, 'wake-sink.log'), 'utf8').trim().split('\n').filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Bounded by attempts, not Date.now(), because Date is faked here. */
+  async function eventually(done: () => boolean | Promise<boolean>, label: string): Promise<void> {
+    for (let attempt = 0; attempt < 500; attempt += 1) {
+      if (await done()) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Timed out waiting for ${label}`);
+  }
+
+  async function sweepTo(ctx: Ctx, at: number) {
+    vi.setSystemTime(at);
+    await ctx.internals.sweepIdleTransports();
+  }
+
+  it('a session-only switched leader reads its run after 6h of sweeps; mismatched scope is refused; one wake; admin leases are neither extended nor revived', async () => {
+    const ctx = await setup();
+    const { deckA, deckB, internals } = ctx;
+    const workspace = makeDir('not959-leader-ws-');
+
+    // Leader: launched on alpha by header, then switched to beta for this session only.
+    const leader = await open(ctx, deckA.id, workspace);
+    await approveSessionSwitch(ctx, leader, 'beta');
+    const switched = await call(ctx, leader, 'get_session_binding');
+    expect(switched.data.effective_deck_id).toBe(deckB.id);
+    const leaderRuntime = runtimeRow(ctx, leader).id;
+
+    // Controlled run with a test wake target; it stays running until released.
+    const started = await call(ctx, leader, 'start_run', { client: 'claude', prompt: 'not959', wakeTarget: WAKE_TARGET });
+    expect(started.isError, JSON.stringify(started.data)).toBe(false);
+    const runId = started.data.runId as string;
+    await eventually(async () => (await call(ctx, leader, 'get_run', { runId })).data.state === 'running', 'run to start');
+    const meta = JSON.parse(fs.readFileSync(path.join(ctx.home, 'runs', runId, 'meta.json'), 'utf8'));
+    expect(meta).toMatchObject({ runId, deck: deckB.id, cwd: workspace, state: 'running', wakeTarget: WAKE_TARGET });
+    expect(meta).not.toHaveProperty('launcherDeckId');
+    expect(listRunWakes(ctx.home)).toEqual([runId]);
+
+    // Admin sessions on their own folders: one lease granted now (expires
+    // inside the idle window), one granted shortly before the 6h boundary.
+    const adminEarly = await open(ctx, deckA.id, makeDir('not959-admin-early-'));
+    await elevate(ctx, adminEarly);
+    // The late session asks at once (that request is never approved), so it
+    // takes the protected 24h window like any session awaiting elevation.
+    const adminLate = await open(ctx, deckA.id, makeDir('not959-admin-late-'));
+    const staleChallenge = await call(ctx, adminLate, 'request_admin_elevation');
+    expect(staleChallenge.isError, JSON.stringify(staleChallenge.data)).toBe(false);
+    const t0 = Date.now();
+    const earlyRow = runtimeRow(ctx, adminEarly);
+    expect(earlyRow.mode).toBe('agent-admin');
+    expect(Date.parse(earlyRow.admin_expires_at!)).toBeGreaterThan(t0);
+    expect(Date.parse(earlyRow.admin_expires_at!)).toBeLessThanOrEqual(t0 + 30 * 60_000);
+
+    // Repeated sweeps to 5h45m idle.
+    for (const offset of [30 * 60_000, 2 * HOUR_MS, 2 * HOUR_MS + 1, 4 * HOUR_MS, 5 * HOUR_MS + 45 * 60_000]) {
+      await sweepTo(ctx, t0 + offset);
+    }
+    // The idle-window challenge expired: approving it now cannot elevate.
+    const staleApprove = await fetch(`${ctx.backendUrl}/api/trusted-session/admin/approve`, {
+      method: 'POST',
+      headers: { ...dashboardAuthHeaders(ctx.store), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challengeId: staleChallenge.data.challengeId, runtimeSessionId: runtimeRow(ctx, adminLate).id }),
+    });
+    expect(staleApprove.status).not.toBe(200);
+    expect(runtimeRow(ctx, adminLate)).toMatchObject({ mode: 'normal', admin_expires_at: null });
+    await elevate(ctx, adminLate);
+    const lateRow = runtimeRow(ctx, adminLate);
+    expect(lateRow.mode).toBe('agent-admin');
+    const sixHours = t0 + 6 * HOUR_MS;
+    expect(Date.parse(lateRow.admin_expires_at!)).toBeGreaterThan(sixHours);
+
+    // Repeated sweeps through six idle hours for the leader.
+    const leaderRowBefore = runtimeRow(ctx, leader);
+    for (const offset of [5 * HOUR_MS + 50 * 60_000, 6 * HOUR_MS - 1, 6 * HOUR_MS]) {
+      await sweepTo(ctx, t0 + offset);
+    }
+    for (const session of [leader, adminEarly, adminLate]) {
+      expect(internals.sessions.has(session.id)).toBe(true);
+      expect(internals.idleExpiredRebinds.has(session.id)).toBe(false);
+    }
+    // Sweeps neither extended nor revived any lease: rows are byte-identical.
+    expect(runtimeRow(ctx, leader)).toEqual(leaderRowBefore);
+    expect(runtimeRow(ctx, adminEarly)).toEqual(earlyRow);
+    expect(runtimeRow(ctx, adminLate)).toEqual(lateRow);
+    // At the boundary: the late lease is still valid; the early one expired.
+    expect(Date.parse(runtimeRow(ctx, adminLate).admin_expires_at!)).toBeGreaterThan(Date.now());
+    expect(Date.parse(runtimeRow(ctx, adminEarly).admin_expires_at!)).toBeLessThanOrEqual(Date.now());
+    // The run is still live and its wake still queued, undelivered.
+    expect(wakeSink(ctx.home)).toEqual([]);
+    expect(listRunWakes(ctx.home)).toEqual([runId]);
+
+    // The leader's first call after six idle hours is get_run, and it succeeds.
+    const first = await call(ctx, leader, 'get_run', { runId });
+    expect(first.isError, JSON.stringify(first.data)).toBe(false);
+    expect(first.data).toMatchObject({ runId, deckId: deckB.id, state: 'running' });
+    const after = await call(ctx, leader, 'get_session_binding');
+    expect(after.data.effective_deck_id).toBe(deckB.id);
+    expect(after.data.workspaceRoot).toBe(workspace);
+    expect(runtimeRow(ctx, leader).id).toBe(leaderRuntime);
+
+    // Admin leases at the boundary: still-valid stays admin; expired is not revived.
+    await call(ctx, adminLate, 'get_session_binding');
+    expect(internals.sessionBinding.getMode(adminLate.id)).toBe('agent-admin');
+    expect(runtimeRow(ctx, adminLate).mode).toBe('agent-admin');
+    await call(ctx, adminEarly, 'get_session_binding');
+    expect(internals.sessionBinding.getMode(adminEarly.id)).toBe('normal');
+    expect(runtimeRow(ctx, adminEarly)).toMatchObject({ mode: 'normal', admin_expires_at: null });
+
+    // Mismatched deck (alpha, same folder) or workspace (beta, other folder):
+    // neither can read nor cancel the run.
+    const otherDeck = await open(ctx, deckA.id, workspace);
+    const otherWorkspace = await open(ctx, deckB.id, makeDir('not959-other-ws-'));
+    for (const [label, session] of [['other deck', otherDeck], ['other workspace', otherWorkspace]] as const) {
+      for (const tool of ['get_run', 'cancel_run']) {
+        const denied = await call(ctx, session, tool, { runId });
+        expect(denied.isError, `${label} ${tool}`).toBe(true);
+        expect(denied.data.error_code, `${label} ${tool}`).toBe('RESOURCE_OUT_OF_SCOPE');
+      }
+    }
+    expect((await call(ctx, leader, 'get_run', { runId })).data.state).toBe('running');
+
+    // Complete the run: exactly one delivery to the original wake sink.
+    ctx.releaseRun();
+    let terminal: Record<string, unknown> = {};
+    await eventually(async () => {
+      terminal = (await call(ctx, leader, 'get_run', { runId, limit: 1000 })).data;
+      return terminal.state === 'ended';
+    }, 'run to end');
+    expect(terminal).toMatchObject({ runId, deckId: deckB.id, state: 'ended' });
+    await eventually(() => wakeSink(ctx.home).length >= 1 && listRunWakes(ctx.home).length === 0, 'wake delivery');
+    // More dispatcher ticks and sweeps never deliver it again.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await sweepTo(ctx, Date.now() + HOUR_MS);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(wakeSink(ctx.home)).toEqual([`2 ${WAKE_TARGET} ${runId}`]);
+    expect(listRunWakes(ctx.home)).toEqual([]);
   });
 });
