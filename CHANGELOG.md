@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.11.1 — 2026-12-14
+
+Sessions without a heartbeat get a short idle TTL while long-idle chats still resume
+
+- test(NOT-912): don't pin CLI_VERSION to 2.11.0 in local-source recovery tests (#314)
+- NOT-959: prove wake delivery, run ownership, and admin leases through MCP idle sweeps (#313)
+- NOT-959: Short idle TTL for sessions without a heartbeat — preserve long-idle chats (#312)
+- NOT-912: Fix Codex plugin upgrade guidance for local and release-pinned Agent Deck marketplaces (#311)
+
 ## 2.11.0 — 2026-12-13
 
 start_run accepts an owner-approved worker deck (NOT-879)
