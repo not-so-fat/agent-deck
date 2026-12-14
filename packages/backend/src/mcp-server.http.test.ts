@@ -2827,6 +2827,10 @@ describe('stale session recovery (NOT-569)', () => {
 const HOUR_MS = 60 * 60_000;
 
 type UnpulsedInternals = LifecycleInternals & {
+  rememberIdleExpired: (id: string, binding: { deckId: string; workspaceRoot: string | undefined }) => void;
+  rememberRecoveryAlias: (req: { headers: object }, stale: string, live: string) => void;
+  rememberClosedSession: (id: string) => void;
+  blockGenericRecovery: (...ids: string[]) => boolean;
   shortTtlProtectedSessions: Set<string>;
   idleExpiredRebinds: Map<string, { deckId: string; workspaceRoot: string | undefined }>;
   recoveredSessionAlias: Map<string, Map<string, string>>;
@@ -3446,6 +3450,25 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(binding(again.body).workspaceRoot).toBe(original.workspaceRoot);
   });
 
+  it('fails closed after both the idle binding and recent close records roll over', async () => {
+    const ctx = await setup();
+    const { port, deckA, deckB, internals } = ctx;
+    const id = await openSession(port, 1, { [AGENT_DECK_DECK_ID_HEADER]: deckA.id });
+    await expireAfter(ctx, 2 * HOUR_MS);
+    for (let i = 0; i < 10_001; i++) {
+      internals.rememberIdleExpired(`idle-${i}`, { deckId: deckA.id, workspaceRoot: undefined });
+      internals.rememberClosedSession(`idle-${i}`);
+    }
+    expect(internals.closedSessionIds.has(id)).toBe(false);
+    expect(internals.idleExpiredRebinds.has(id)).toBe(false);
+    for (const deck of [deckB, deckA]) {
+      const result = await postMcp(port, getBindingCall(2), {
+        'mcp-session-id': id, [AGENT_DECK_DECK_ID_HEADER]: deck.id,
+      });
+      expect(result.status).toBe(404);
+    }
+  });
+
   it('a session-only switch on the recovered session survives through the alias', async () => {
     const ctx = await setup();
     const { backendUrl, deckA, deckB, port, internals, store } = ctx;
@@ -3476,6 +3499,13 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(switched.status).toBe(200);
     expect(binding(switched.body).effective_deck_id).toBe(deckB.id);
 
+    for (let i = 0; i < 10_001; i++) {
+      internals.rememberIdleExpired(`idle-${i}`, { deckId: deckB.id, workspaceRoot: undefined });
+      if (i < 201) internals.rememberRecoveryAlias({ headers: {} }, `restart-${i}`, `live-${i}`);
+    }
+    expect(internals.idleExpiredRebinds.has(sessionId)).toBe(true);
+    expect(internals.recoveredSessionAlias.has(sessionId)).toBe(true);
+
     // The switched session is no longer header-rebuildable: it keeps the
     // 24h window, stays live past the short TTL, and stays on beta.
     await expireAfter(ctx, 6 * HOUR_MS);
@@ -3483,6 +3513,12 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     const later = await postMcp(port, getBindingCall(5), { 'mcp-session-id': sessionId, ...headers });
     expect(later.status).toBe(200);
     expect(binding(later.body).effective_deck_id).toBe(deckB.id);
+
+    await expireAfter(ctx, 24 * HOUR_MS);
+    expect(internals.sessions.has(liveId)).toBe(false);
+    expect(internals.idleExpiredRebinds.has(sessionId)).toBe(false);
+    const terminal = await postMcp(port, getBindingCall(6), { 'mcp-session-id': sessionId, ...headers });
+    expect(terminal.status).toBe(404);
   });
 
   it('DELETE through an idle-recovery alias closes the stale id for good', async () => {
@@ -3550,6 +3586,26 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(internals.sessions.has(sessionId)).toBe(false);
     const late = await postMcp(port, getBindingCall(5), { 'mcp-session-id': sessionId, ...headers });
     expect(late.status).not.toBe(200);
+  });
+
+  it('protects interactive clients with explicit launch headers until real-client recovery is proven', async () => {
+    const ctx = await setup();
+    const { port, deckB, internals } = ctx;
+    const headers = { [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const ids: string[] = [];
+    for (const name of ['claude-code', 'codex', 'Cursor', 'Muse']) {
+      const init = initializePayload();
+      init.params.clientInfo.name = name;
+      const response = await postMcp(port, init, headers);
+      expect(response.status).toBe(200);
+      ids.push(response.sessionHeader!);
+    }
+    await expireAfter(ctx, 6 * HOUR_MS);
+    for (const id of ids) {
+      expect(internals.sessions.has(id)).toBe(true);
+      const result = await postMcp(port, getBindingCall(2), { 'mcp-session-id': id, ...headers });
+      expect(binding(result.body).effective_deck_id).toBe(deckB.id);
+    }
   });
 
   it('a headerless leader chat (global entry, no deck header) keeps its session past the short TTL', async () => {
@@ -3682,6 +3738,10 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(internals.idleExpiredRebinds.has(workerId)).toBe(false);
 
     const sessionsBefore = internals.sessions.size;
+    const retired = Array.from({ length: 10_001 }, (_, i) => `worker-${i}`);
+    expect(internals.blockGenericRecovery(...retired)).toBe(true);
+    for (const id of retired) internals.rememberClosedSession(id);
+    expect(internals.closedSessionIds.has(workerId)).toBe(false);
     const omitted = await postMcp(port, getBindingCall(3), { 'mcp-session-id': workerId, ...launch });
     expect(omitted.status).toBe(404);
     const expiredToken = await postMcp(port, getBindingCall(4), { 'mcp-session-id': workerId, ...workerHeaders });
