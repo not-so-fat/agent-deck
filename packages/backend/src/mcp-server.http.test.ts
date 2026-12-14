@@ -9,9 +9,11 @@ import {
   AGENT_DECK_BRIDGE_LIVENESS_V1,
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_PLAYBOOK_PIN_HEADER,
+  AGENT_DECK_RUN_TOKEN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   generateId,
 } from '@agent-deck/shared';
+import { hashRunToken, mintRunToken, runPaths, writeRunTokenPointer } from './agent-run/records';
 import {
   AgentDeckMCPServer,
   DEFAULT_LIVE_TOUCH_KEEPALIVE_MS,
@@ -3176,12 +3178,25 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     }
   });
 
+  /**
+   * Holds backend follow-up authentication (the runtime-session refresh a
+   * launch follow-up awaits) open while `hold` is set, so a test can run
+   * sweeps while a routed request is mid-authentication.
+   */
+  type AuthGate = { hold: boolean; held: Array<() => void> };
+
   async function setup() {
     const db = new DatabaseManager(':memory:');
     const deckA = await db.createDeck({ name: 'alpha' });
     const deckB = await db.createDeck({ name: 'beta' });
     const store = new TrustedSessionStore(db.getSqliteDatabase());
     const fastify = Fastify();
+    const authGate: AuthGate = { hold: false, held: [] };
+    fastify.addHook('onRequest', async (request) => {
+      if (authGate.hold && request.url.startsWith('/api/trusted-session/runtime-session')) {
+        await new Promise<void>((resolve) => authGate.held.push(resolve));
+      }
+    });
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
     fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
@@ -3203,14 +3218,52 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     const backendUrl = `http://127.0.0.1:${backendPort}`;
 
     const clock = { now: Date.now() };
+    const homeDir = process.env.AGENT_DECK_HOME!;
     const started = await startMcpServer(backendUrl, 'standard', {
       now: () => clock.now,
       transportSweepIntervalMs: 0,
       liveTouchKeepAliveMs: 0,
+      homeDir,
     });
     mcpServer = started.server;
     const internals = started.server as unknown as UnpulsedInternals;
-    return { backendUrl, db, deckA, deckB, store, clock, port: started.port, internals };
+    return { backendUrl, db, deckA, deckB, store, clock, port: started.port, internals, authGate, homeDir };
+  }
+
+  /** A worker run record whose token the MCP server verifies (NOT-669). */
+  function writeWorkerRun(homeDir: string, runId: string, deckId: string, cwd: string) {
+    const token = mintRunToken();
+    const { dir, metaPath } = runPaths(homeDir, runId);
+    fs.mkdirSync(dir, { recursive: true });
+    const write = (state: 'running' | 'ended') =>
+      fs.writeFileSync(
+        metaPath,
+        `${JSON.stringify({
+          runId,
+          deck: deckId,
+          client: 'claude',
+          tools: 'readonly',
+          cwd,
+          pid: process.pid,
+          startedAt: new Date().toISOString(),
+          state,
+          runTokenHash: hashRunToken(token),
+        })}\n`,
+        'utf8',
+      );
+    write('running');
+    writeRunTokenPointer(homeDir, hashRunToken(token), runId, metaPath);
+    return { token, end: () => write('ended') };
+  }
+
+  async function waitUntil(condition: () => boolean, label: string): Promise<void> {
+    const deadline = Date.now() + 5_000;
+    while (!condition()) {
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for ${label}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
   }
 
   async function setDefaultDeck(backendUrl: string, store: TrustedSessionStore, deckId: string) {
@@ -3554,5 +3607,132 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(resumed.status).toBe(200);
     expect(binding(resumed.body).effective_deck_id).toBe(deckB.id);
     expect(binding(resumed.body).workspaceRoot).toBe(path.resolve(workspace));
+  });
+
+  it('never sweeps a routed follow-up held in backend authentication; cleanup waits for idle expiry after the last lands', async () => {
+    const ctx = await setup();
+    const { deckB, port, internals, authGate } = ctx;
+    const headers = { [AGENT_DECK_WORKSPACE_HEADER]: makeWorkspace(), [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const sessionId = await openSession(port, 1, headers);
+    const start = ctx.clock.now;
+
+    // Two concurrent tool calls, both parked inside follow-up authentication.
+    authGate.hold = true;
+    const first = postMcp(port, getBindingCall(2), { 'mcp-session-id': sessionId, ...headers });
+    await waitUntil(() => authGate.held.length === 1, 'first auth to park');
+    const last = postMcp(port, getBindingCall(3), { 'mcp-session-id': sessionId, ...headers });
+    await waitUntil(() => authGate.held.length === 2, 'second auth to park');
+
+    // Repeated sweeps past both TTLs: neither request is swept.
+    for (const offset of [2 * HOUR_MS, DEFAULT_TRANSPORT_IDLE_TTL_MS, 2 * DEFAULT_TRANSPORT_IDLE_TTL_MS]) {
+      ctx.clock.now = start + offset;
+      await internals.sweepIdleTransports();
+      expect(internals.sessions.has(sessionId), `after +${offset}ms`).toBe(true);
+    }
+    expect(internals.idleExpiredRebinds.has(sessionId)).toBe(false);
+
+    // Complete one: it succeeds on the original session and binding.
+    authGate.hold = false;
+    authGate.held.shift()!();
+    const firstResult = await first;
+    expect(firstResult.status).toBe(200);
+    expect(firstResult.sessionHeader).toBe(sessionId);
+    expect(binding(firstResult.body).effective_deck_id).toBe(deckB.id);
+
+    // The other is still authenticating: more idle time never sweeps it.
+    ctx.clock.now += 3 * HOUR_MS;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has(sessionId)).toBe(true);
+
+    // Then the last.
+    authGate.held.shift()!();
+    const lastResult = await last;
+    expect(lastResult.status).toBe(200);
+    expect(binding(lastResult.body).effective_deck_id).toBe(deckB.id);
+    expect(internals.inFlightRequests.has(sessionId)).toBe(false);
+
+    // Cleanup waits for a fresh idle window from the last completion.
+    const landedAt = ctx.clock.now;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has(sessionId)).toBe(true);
+    ctx.clock.now = landedAt + 2 * HOUR_MS - 1;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has(sessionId)).toBe(true);
+    ctx.clock.now = landedAt + 2 * HOUR_MS;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.has(sessionId)).toBe(false);
+  });
+
+  it('an idle-expired worker id never recovers — not with the token omitted, nor with its expired token', async () => {
+    const ctx = await setup();
+    const { deckB, port, internals, homeDir } = ctx;
+    const workspace = makeWorkspace();
+    const launch = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const run = writeWorkerRun(homeDir, 'run-not959-worker', deckB.id, workspace);
+    const workerHeaders = { ...launch, [AGENT_DECK_RUN_TOKEN_HEADER]: run.token };
+    const workerId = await openSession(port, 1, workerHeaders);
+    expect(internals.sessionBinding.getWorkerSession(workerId)).toBeTruthy();
+    const served = await postMcp(port, getBindingCall(2), { 'mcp-session-id': workerId, ...workerHeaders });
+    expect(served.status).toBe(200);
+
+    // The run ends; the worker session takes the short TTL, but closed.
+    run.end();
+    await expireAfter(ctx, 2 * HOUR_MS);
+    expect(internals.sessions.has(workerId)).toBe(false);
+    expect(internals.idleExpiredRebinds.has(workerId)).toBe(false);
+
+    const sessionsBefore = internals.sessions.size;
+    const omitted = await postMcp(port, getBindingCall(3), { 'mcp-session-id': workerId, ...launch });
+    expect(omitted.status).toBe(404);
+    const expiredToken = await postMcp(port, getBindingCall(4), { 'mcp-session-id': workerId, ...workerHeaders });
+    expect(expiredToken.status).not.toBe(200);
+    expect([401, 404]).toContain(expiredToken.status);
+    // Nothing was minted for the stale worker id.
+    expect(internals.sessions.size).toBe(sessionsBefore);
+    expect(internals.recoveredSessionAlias.has(workerId)).toBe(false);
+  });
+
+  it('a recovered id that adopted a worker identity never recovers again as a leader', async () => {
+    const ctx = await setup();
+    const { deckB, port, internals, homeDir } = ctx;
+    const workspace = makeWorkspace();
+    const launch = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    // A leader session idle-expires with a recovery record...
+    const staleId = await openSession(port, 1, launch);
+    await expireAfter(ctx, 2 * HOUR_MS);
+    expect(internals.idleExpiredRebinds.has(staleId)).toBe(true);
+
+    // ...then returns carrying a worker token: the recovered session adopts it.
+    const run = writeWorkerRun(homeDir, 'run-not959-lineage', deckB.id, workspace);
+    const workerHeaders = { ...launch, [AGENT_DECK_RUN_TOKEN_HEADER]: run.token };
+    const resumed = await postMcp(port, getBindingCall(2), { 'mcp-session-id': staleId, ...workerHeaders });
+    expect(resumed.status).toBe(200);
+    const liveId = [...(internals.recoveredSessionAlias.get(staleId)?.values() ?? [])][0]!;
+    expect(internals.sessionBinding.getWorkerSession(liveId)).toBeTruthy();
+    // While live, omitting the token keeps the worker identity (adopt-once).
+    const stillWorker = await postMcp(port, getBindingCall(3), { 'mcp-session-id': staleId, ...launch });
+    expect(stillWorker.status).toBe(200);
+    expect(internals.sessionBinding.getWorkerSession(liveId)).toBeTruthy();
+
+    // The run ends and the recovered worker session idle-expires.
+    run.end();
+    await expireAfter(ctx, 2 * HOUR_MS);
+    expect(internals.sessions.has(liveId)).toBe(false);
+    expect(internals.idleExpiredRebinds.has(staleId)).toBe(false);
+
+    const sessionsBefore = internals.sessions.size;
+    for (const [label, headers] of [
+      ['token omitted', launch],
+      ['expired token', workerHeaders],
+    ] as const) {
+      const retry = await postMcp(port, getBindingCall(4), { 'mcp-session-id': staleId, ...headers });
+      expect(retry.status, label).not.toBe(200);
+      expect([401, 404], label).toContain(retry.status);
+      expect(internals.sessions.size, label).toBe(sessionsBefore);
+    }
+    for (const id of [staleId, liveId]) {
+      const retry = await postMcp(port, getBindingCall(5), { 'mcp-session-id': id, ...launch });
+      expect(retry.status).toBe(404);
+    }
   });
 });
