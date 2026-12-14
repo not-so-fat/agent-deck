@@ -653,8 +653,9 @@ describe('NOT-912 local source and setup recovery', () => {
     process.env.AGENT_DECK_CODEX_TIMEOUT_MS = '5000';
   });
 
-  it('reinstalls from an updated local 2.11.0 source to enabled 2.11.0 without Git refresh', async () => {
-    expect(CLI_VERSION).toBe('2.11.0');
+  it('reinstalls from an updated local source to the enabled CLI version without Git refresh', async () => {
+    // The stale install must differ from the target; never pin the release version here.
+    expect(CLI_VERSION).not.toBe('2.10.1');
     const fake = fakeCodex('2.10.1', { agentDeckSource: 'local' });
     // Operator updated the local checkout to the target before reinstall.
     fake.checkoutVersion = CLI_VERSION;
