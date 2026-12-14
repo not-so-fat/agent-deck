@@ -19,7 +19,9 @@ import {
   resolveAgentDeckHome,
 } from '@agent-deck/shared';
 import express, { Request, Response } from 'express';
-import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { Server as HttpServer } from 'node:http';
 import Database from 'better-sqlite3';
 import { getAgentDeckVersion } from './lib/version';
@@ -37,6 +39,7 @@ import {
   tryAppendRunDenial,
   type RunDenial,
   findRunMetaByTokenHash,
+  readRunMeta,
   hashRunToken,
   isRunTokenFormat,
   mcpToolDenialReason,
@@ -46,6 +49,7 @@ import {
 import {
   McpSessionBindingStore,
   resolveDeckBindingSource,
+  type HeaderRebind,
   type WorkerSessionIdentity,
 } from './mcp-session-binding';
 import { registerMcpTools, type McpToolInputSchema } from './mcp-tools/register';
@@ -333,6 +337,35 @@ export const LIVE_TOUCH_KEEPALIVE_ENV_VAR = 'AGENT_DECK_MCP_LIVE_TOUCH_KEEPALIVE
  * status line reads, the transport is just retained state.
  */
 export const DEFAULT_TRANSPORT_IDLE_TTL_MS = 24 * 60 * 60_000;
+/**
+ * NOT-959: shorter idle retention for sessions that send no heartbeat and
+ * whose whole binding the next request rebuilds from its own headers. The
+ * 24-hour window above kept abandoned one-shot sessions (about 0.5 MB each)
+ * for a day. Only sessions that pass the eligibility check in
+ * `unpulsedIdleExpiry` take this TTL. Everything else keeps the 24-hour
+ * window: bridge sessions with a heartbeat, headerless leader chats (bound
+ * by `bind_workspace`, which a re-initialize would lose), session-only deck
+ * switches, admin sessions, and workers whose run is still live.
+ * `AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS` overrides it (`0` disables the
+ * short expiry). It never exceeds the 24-hour retention.
+ */
+export const DEFAULT_UNPULSED_TRANSPORT_IDLE_TTL_MS = 2 * 60 * 60_000;
+export const UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR = 'AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS';
+/**
+ * NOT-959: tools whose effect lives on the session and that header
+ * recovery cannot rebuild: a session-only deck switch, an admin
+ * lease, or runs the leader follows. A session that ever called one stays
+ * outside the short sweep for its whole life. This is deliberately
+ * conservative: an approval can land after the call returns, so the local
+ * binding cannot prove that nothing changed.
+ */
+const SHORT_TTL_PROTECTING_TOOLS: ReadonlySet<string> = new Set([
+  'switch_deck',
+  'request_admin_elevation',
+  'exit_admin_mode',
+  'start_run',
+  'cancel_run',
+]);
 /** Cadence of the idle-transport sweep. */
 export const DEFAULT_TRANSPORT_SWEEP_INTERVAL_MS = 60_000;
 /**
@@ -353,6 +386,23 @@ export function resolveLiveTouchKeepAliveMs(raw: string | undefined, staleMs: nu
   const parsed = Number(raw.trim());
   if (!Number.isFinite(parsed) || parsed < 0) {
     return fallback;
+  }
+  return Math.floor(parsed);
+}
+
+/**
+ * NOT-959: resolve the short unpulsed idle TTL from
+ * `AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS`. Blank or invalid values keep the
+ * 2-hour default. `0` disables the short expiry, so eligible sessions fall
+ * back to the 24-hour retention.
+ */
+export function resolveUnpulsedTransportIdleTtlMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') {
+    return DEFAULT_UNPULSED_TRANSPORT_IDLE_TTL_MS;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_UNPULSED_TRANSPORT_IDLE_TTL_MS;
   }
   return Math.floor(parsed);
 }
@@ -413,6 +463,21 @@ export class AgentDeckMCPServer {
   private readonly nowFn: () => number;
   /** NOT-191: idle bound for transport retention (24h default; `0` disables). */
   private readonly transportIdleTtlMs: number;
+  /** NOT-959: short idle bound for eligible unpulsed sessions (`0` disables). */
+  private readonly unpulsedTransportIdleTtlMs: number;
+  /**
+   * NOT-959: sessions that called a tool in {@link SHORT_TTL_PROTECTING_TOOLS}
+   * and so stay outside the short sweep (they keep the 24-hour window).
+   */
+  private shortTtlProtectedSessions = new Set<string>();
+  /**
+   * NOT-959: idle-expired session id → the header binding it had. A later
+   * request on that id may recover only onto exactly this deck and
+   * workspace — never a folder pin, default deck, or other headers. Bounded
+   * oldest-first like the other per-id diagnostics.
+   */
+  private idleExpiredRebinds = new Map<string, HeaderRebind>();
+  private retirementDb?: Database.Database;
   /** NOT-191: cadence of the idle-transport sweep (`0` disables the timer). */
   private readonly transportSweepIntervalMs: number;
   /** NOT-191: bound on concurrent live-display unregisters (sweep + shutdown). */
@@ -434,7 +499,10 @@ export class AgentDeckMCPServer {
   private lastClientActivityAtMs = new Map<string, number>();
   /** NOT-191: sessions whose bridge owns the heartbeat (no server touch needed). */
   private heartbeatCapableSessions = new Set<string>();
-  /** NOT-191: POST requests currently inside `transport.handleRequest` per session. */
+  /**
+   * NOT-191: POST requests currently in flight per session — from the start
+   * of follow-up authentication until the transport answered (NOT-959).
+   */
   private inFlightRequests = new Map<string, number>();
   /**
    * NOT-191: sessions whose `DELETE` arrived while a host request was in
@@ -513,6 +581,11 @@ export class AgentDeckMCPServer {
       now?: () => number;
       /** NOT-191: idle bound for transport retention (`0` disables TTL expiry). */
       transportIdleTtlMs?: number;
+      /**
+       * NOT-959: short idle bound for eligible unpulsed sessions (overrides
+       * `AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS`; `0` disables).
+       */
+      unpulsedTransportIdleTtlMs?: number;
       /** NOT-191: idle-sweep cadence (`0` disables the timer). */
       transportSweepIntervalMs?: number;
       /** NOT-191: bound on concurrent live-display unregisters. */
@@ -539,6 +612,9 @@ export class AgentDeckMCPServer {
     this.initializeLimiter = new RequestLimiter(MCP_INITIALIZE_RATE_WINDOW_MS, options?.now);
     this.nowFn = options?.now ?? Date.now;
     this.transportIdleTtlMs = options?.transportIdleTtlMs ?? DEFAULT_TRANSPORT_IDLE_TTL_MS;
+    this.unpulsedTransportIdleTtlMs =
+      options?.unpulsedTransportIdleTtlMs ??
+      resolveUnpulsedTransportIdleTtlMs(process.env[UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR]);
     this.transportSweepIntervalMs =
       options?.transportSweepIntervalMs ?? DEFAULT_TRANSPORT_SWEEP_INTERVAL_MS;
     this.unregisterConcurrency = options?.unregisterConcurrency ?? DEFAULT_UNREGISTER_CONCURRENCY;
@@ -885,6 +961,12 @@ export class AgentDeckMCPServer {
       this.sendRunTokenInvalid(res, verified.reason);
       return false;
     }
+    // Persist before adoption, including the wire id of a recovered worker.
+    const wireId = req.headers['mcp-session-id'];
+    if (!this.blockGenericRecovery(sessionId, ...(typeof wireId === 'string' ? [wireId] : []))) {
+      res.status(503).end();
+      return false;
+    }
     this.sessionBinding.setWorkerSession(sessionId, verified.identity);
     return true;
   }
@@ -1001,6 +1083,11 @@ export class AgentDeckMCPServer {
     handler: (...args: any[]) => Promise<any>,
     args: any[],
   ): Promise<any> {
+    // NOT-959: marked before the call runs — an approval can land after it
+    // returns, so the attempt alone moves the session out of the short sweep.
+    if (SHORT_TTL_PROTECTING_TOOLS.has(name) && this.sessions.has(sessionId)) {
+      this.shortTtlProtectedSessions.add(sessionId);
+    }
     const worker = this.sessionBinding.getWorkerSession(sessionId);
     if (!worker) {
       return handler(...args);
@@ -1234,6 +1321,8 @@ export class AgentDeckMCPServer {
     const session = this.sessions.get(sessionId);
     this.sessions.delete(sessionId);
     this.rememberClosedSession(sessionId);
+    // Only another short expiry permits continued use of the original wire id.
+    const canResume = this.idleExpiredRebinds.has(sessionId);
     // NOT-569: drop recovery aliases pointing at the cleaned session, so a
     // later request on a stale id re-recovers from headers instead of
     // resolving to a dead session.
@@ -1241,6 +1330,9 @@ export class AgentDeckMCPServer {
       for (const [owner, liveId] of byOwner) {
         if (liveId === sessionId) {
           byOwner.delete(owner);
+          if (!canResume && this.idleExpiredRebinds.has(staleId)) {
+            this.forgetIdleExpired(staleId);
+          }
         }
       }
       if (byOwner.size === 0) {
@@ -1250,6 +1342,7 @@ export class AgentDeckMCPServer {
     this.pendingSessionClose.delete(sessionId);
     this.lastClientActivityAtMs.delete(sessionId);
     this.heartbeatCapableSessions.delete(sessionId);
+    this.shortTtlProtectedSessions.delete(sessionId);
     this.inFlightRequests.delete(sessionId);
 
     if (opts.closeTransport && session) {
@@ -1289,10 +1382,143 @@ export class AgentDeckMCPServer {
   }
 
   /**
+   * NOT-959: the header binding that lets this session take the short
+   * unpulsed idle TTL, or `undefined` when it must keep the 24-hour window.
+   * A session qualifies only when a later request with the same headers
+   * rebuilds the same binding on the server, without the client
+   * re-initializing:
+   * - it sends no bridge heartbeat (bridges keep their existing policy);
+   * - it never called a tool whose effect lives on the session (session-only
+   *   switch, admin elevation, run start/cancel);
+   * - it was bound from an explicit launch deck header, and its deck,
+   *   workspace, and normal mode still equal that binding. This excludes
+   *   headerless leader chats bound with `bind_workspace`, folder-pin and
+   *   default-deck sessions, grants, and approved session decks;
+   * - a worker session's run is no longer running, so the worker token is
+   *   already dead and no run or wake depends on the transport. A worker
+   *   expires without a recovery record: its id stays closed (404), since a
+   *   rebuilt session would lack the worker identity.
+   */
+  private unpulsedIdleExpiry(sessionId: string): HeaderRebind | undefined {
+    if (this.heartbeatCapableSessions.has(sessionId) || this.shortTtlProtectedSessions.has(sessionId)) {
+      return undefined;
+    }
+    const rebind = this.sessionBinding.getMatchingHeaderRebind(sessionId);
+    if (!rebind) {
+      return undefined;
+    }
+    const worker = this.sessionBinding.getWorkerSession(sessionId);
+    if (worker) {
+      const read = readRunMeta(worker.metaPath);
+      if (!read.ok || read.meta.state === 'running') {
+        return undefined;
+      }
+    }
+    return rebind;
+  }
+
+  /** NOT-959: remember an idle-expired id's header binding (bounded, oldest first). */
+  private rememberIdleExpired(sessionId: string, rebind: HeaderRebind): void {
+    this.idleExpiredRebinds.delete(sessionId);
+    if (this.idleExpiredRebinds.size >= AgentDeckMCPServer.IDLE_EXPIRED_REBIND_LIMIT) {
+      // A live alias still needs its original header guard.
+      const oldest = Array.from(this.idleExpiredRebinds.keys()).find(
+        (id) => !this.recoveredSessionAlias.has(id),
+      );
+      if (oldest !== undefined) {
+        this.idleExpiredRebinds.delete(oldest);
+      }
+    }
+    this.idleExpiredRebinds.set(sessionId, rebind);
+  }
+
+  /**
+   * NOT-959: whether `req` presents exactly the header binding `sessionId`
+   * idle-expired with — the same explicit deck header and the workspace a
+   * launch bind would resolve from these headers (header, else the process
+   * workspace env, as `authenticateLaunchDeck` does for a fresh session).
+   * Ids that were not idle-expired always match (restart recovery keeps its
+   * NOT-569 rules).
+   */
+  private idleExpiredHeadersMatch(req: Request, sessionId: string): boolean {
+    const expired = this.idleExpiredRebinds.get(sessionId);
+    if (!expired) {
+      return true;
+    }
+    // Resolved like `SessionBinding.setWorkspace`, so `/w/` and `/w` match.
+    const workspaceRoot =
+      readWorkspaceRootHeader(req) ?? (process.env.AGENT_DECK_WORKSPACE?.trim() || undefined);
+    const resolved = workspaceRoot ? path.resolve(workspaceRoot) : undefined;
+    return readLaunchDeckHeader(req) === expired.deckId && resolved === expired.workspaceRoot;
+  }
+
+  /**
+   * NOT-959: the client ended an idle-expired id (DELETE via its recovery
+   * alias). Consume the recovery record and every alias of that id, so the
+   * id stays closed like any other client-deleted session instead of being
+   * rebuilt by the next matching request.
+   */
+  private forgetIdleExpired(sessionId: string): void {
+    this.idleExpiredRebinds.delete(sessionId);
+    this.recoveredSessionAlias.delete(sessionId);
+    this.rememberClosedSession(sessionId);
+  }
+
+  // A cache miss cannot distinguish a restart from an evicted worker or
+  // expired launch. Keep only SHA-256 digests on disk, never tokens, deck
+  // ids or paths. A live route or exact idle binding takes precedence.
+  private retirementStore(): Database.Database {
+    if (!this.retirementDb) {
+      const home = this.resolveRunHomeDir();
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      const db = new Database(path.join(home, 'mcp-retired.sqlite'));
+      try {
+        db.exec('CREATE TABLE IF NOT EXISTS retired (digest BLOB PRIMARY KEY) WITHOUT ROWID');
+        this.retirementDb = db;
+      } catch (error) {
+        db.close();
+        throw error;
+      }
+    }
+    return this.retirementDb;
+  }
+
+  private blockGenericRecovery(...ids: string[]): boolean {
+    try {
+      const db = this.retirementStore();
+      const insert = db.prepare('INSERT OR IGNORE INTO retired VALUES (?)');
+      db.transaction(() => {
+        for (const id of ids) insert.run(createHash('sha256').update(id).digest());
+      })();
+      return true;
+    } catch {
+      console.warn('[agent-deck] Cannot persist MCP session retirement.');
+      return false;
+    }
+  }
+
+  private genericRecoveryBlocked(id: string): boolean {
+    if (this.closedSessionIds.has(id)) return true;
+    try {
+      return Boolean(this.retirementStore().prepare('SELECT 1 FROM retired WHERE digest = ?')
+        .get(createHash('sha256').update(id).digest()));
+    } catch {
+      return true;
+    }
+  }
+
+  /** NOT-959: cap on remembered idle-expired header bindings (~100 bytes each). */
+  private static readonly IDLE_EXPIRED_REBIND_LIMIT = 10_000;
+
+  /**
    * NOT-191: close every session that is idle past the transport TTL or has
    * a deferred close pending — unless a host request is in flight, in which
    * case it waits for the next sweep. Unregisters run concurrently under the
    * shared bound and their failures collapse into one summary line.
+   *
+   * NOT-959: eligible unpulsed sessions (see `unpulsedIdleExpiry`) expire at
+   * the short TTL instead, and their header binding is remembered so the
+   * next request on the id recovers onto exactly that binding.
    */
   private async sweepIdleTransports(): Promise<void> {
     if (this.transportSweepRunning) {
@@ -1321,8 +1547,25 @@ export class AgentDeckMCPServer {
           continue;
         }
         // `>=`: a session idle for exactly the TTL is already past retention.
-        if (now - lastActivity >= this.transportIdleTtlMs) {
+        const idleMs = now - lastActivity;
+        if (idleMs >= this.transportIdleTtlMs) {
+          // 24-hour expiry keeps the existing NOT-191 contract: the id stays
+          // closed and the client re-initializes after a 404.
           candidates.push(sessionId);
+          continue;
+        }
+        const shortTtlMs = this.unpulsedTransportIdleTtlMs;
+        if (shortTtlMs > 0 && idleMs >= shortTtlMs) {
+          const rebind = this.unpulsedIdleExpiry(sessionId);
+          if (rebind) {
+            // An ended worker expires closed: no recovery record, so the
+            // id can never come back without its worker identity.
+            if (!this.sessionBinding.getWorkerSession(sessionId)) {
+              if (!this.blockGenericRecovery(sessionId)) continue;
+              this.rememberIdleExpired(sessionId, rebind);
+            }
+            candidates.push(sessionId);
+          }
         }
       }
       if (candidates.length === 0) {
@@ -1367,12 +1610,33 @@ export class AgentDeckMCPServer {
    * session against the TTL forever.)
    */
   private async handleTransportPost(sessionId: string, req: Request, res: Response): Promise<void> {
+    await this.withInFlightRequest(sessionId, async () => {
+      try {
+        const session = this.sessions.get(sessionId);
+        if (session) {
+          await session.transport.handleRequest(req, res, req.body);
+        }
+      } finally {
+        // NOT-959: the reply just reached the client, so idle time restarts
+        // from completion — a call held open past either TTL is never
+        // followed by an immediate expiry on the next sweep.
+        if (this.sessions.has(sessionId) && this.lastClientActivityAtMs.has(sessionId)) {
+          this.lastClientActivityAtMs.set(sessionId, this.nowMs());
+        }
+      }
+    });
+  }
+
+  /**
+   * NOT-191/NOT-959: count `work` as in flight on `sessionId` — the sweep
+   * skips the session and a DELETE defers — and run a deferred close once
+   * the last in-flight request lands. Nests: follow-up authentication and
+   * the transport call each hold one count.
+   */
+  private async withInFlightRequest<T>(sessionId: string, work: () => Promise<T>): Promise<T> {
     this.inFlightRequests.set(sessionId, (this.inFlightRequests.get(sessionId) ?? 0) + 1);
     try {
-      const session = this.sessions.get(sessionId);
-      if (session) {
-        await session.transport.handleRequest(req, res, req.body);
-      }
+      return await work();
     } finally {
       const remaining = (this.inFlightRequests.get(sessionId) ?? 1) - 1;
       if (remaining <= 0) {
@@ -2060,7 +2324,11 @@ export class AgentDeckMCPServer {
       !this.recoveredSessionAlias.has(staleSessionId) &&
       this.recoveredSessionAlias.size >= AgentDeckMCPServer.STALE_SESSION_SAMPLE_LIMIT
     ) {
-      const oldest = this.recoveredSessionAlias.keys().next().value;
+      // Pin live idle recoveries until cleanup. Dropping one could
+      // silently replace a switched session with a new launch binding.
+      const oldest = Array.from(this.recoveredSessionAlias.keys()).find(
+        (id) => !this.idleExpiredRebinds.has(id),
+      );
       if (oldest !== undefined) {
         this.recoveredSessionAlias.delete(oldest);
       }
@@ -2092,6 +2360,15 @@ export class AgentDeckMCPServer {
    * a dead alias of this principal is dropped so the caller re-recovers.
    */
   private lookupRecoveryAlias(req: Request, staleSessionId: string): string | undefined {
+    // NOT-959: an idle-expired id serves only requests presenting the exact
+    // header binding it expired with — on every request, not just the one
+    // that rebuilt it. Another local client holding the same stale id (all
+    // bearer-free requests share the `local` owner) with a different deck or
+    // workspace must never reach — or re-point — the recovered session. The
+    // alias itself is kept for the original client.
+    if (!this.idleExpiredHeadersMatch(req, staleSessionId)) {
+      return undefined;
+    }
     const owner = this.recoveryAliasOwner(req);
     const byOwner = owner ? this.recoveredSessionAlias.get(staleSessionId) : undefined;
     const aliased = owner ? byOwner?.get(owner) : undefined;
@@ -2866,6 +3143,20 @@ export class AgentDeckMCPServer {
     res: Response,
     presentedSessionId?: string,
   ): Promise<void> {
+    // NOT-959: the whole follow-up is in flight — authentication awaits the
+    // backend, and a sweep at either TTL boundary must not expire the
+    // session underneath a request that is already being processed.
+    await this.withInFlightRequest(sessionId, () =>
+      this.serveFollowUpInFlight(sessionId, req, res, presentedSessionId),
+    );
+  }
+
+  private async serveFollowUpInFlight(
+    sessionId: string,
+    req: Request,
+    res: Response,
+    presentedSessionId?: string,
+  ): Promise<void> {
     // NOT-669: worker identity adopts (and a bad token 401s) before any
     // grant/launch check, on every follow-up — grant sessions included, so
     // a worker token can never be laundered through another auth path.
@@ -2890,8 +3181,9 @@ export class AgentDeckMCPServer {
         return;
       }
     }
-    // The auth above awaits, so re-check: a sweep may have expired the
-    // session while it ran, and answering on a dead transport would hang.
+    // The auth above awaits, so re-check: the sweep skips in-flight
+    // sessions, but a transport close (or shutdown) may still have ended it,
+    // and answering on a dead transport would hang.
     const live = this.sessions.get(sessionId);
     if (!live) {
       this.sendSessionNotFound(presentedSessionId ?? sessionId, res);
@@ -3085,7 +3377,7 @@ export class AgentDeckMCPServer {
     // mode — while loopback launcher connections without one keep the
     // existing deck-header path with zero config change.
     const presentedSessionIdForInit =
-      sessionIdHeader && !this.closedSessionIds.has(sessionIdHeader) ? sessionIdHeader : undefined;
+      sessionIdHeader && !this.genericRecoveryBlocked(sessionIdHeader) ? sessionIdHeader : undefined;
     const presentedBearer = readBearerToken(req);
     if (presentedBearer) {
       await this.handleGrantInitialize(req, res, presentedBearer, presentedSessionIdForInit);
@@ -3167,6 +3459,10 @@ export class AgentDeckMCPServer {
           this.sessionBinding.markUseManifestSession(sessionId);
         } else if (defaultDeck && !launchDeck && effectiveDeck === defaultDeck) {
           this.sessionBinding.markDefaultDeckSession(sessionId);
+        } else if (launchDeck && effectiveDeck === launchDeck) {
+          // NOT-959: only an explicit deck header makes the binding
+          // rebuildable from the request alone.
+          this.sessionBinding.captureHeaderRebind(sessionId);
         }
       } catch (error) {
         // NOT-604: a manifest naming a deleted deck falls through to the
@@ -3279,8 +3575,15 @@ export class AgentDeckMCPServer {
     res: Response,
     staleSessionId: string,
   ): Promise<boolean> {
-    // A session this process closed stays closed — never resurrect it.
-    if (this.closedSessionIds.has(staleSessionId)) {
+    // NOT-959: an id this process idle-expired is rebuilt only onto the
+    // exact header binding it had. Any other id this process closed stays
+    // closed, so a client DELETE is never resurrected.
+    const idleExpired = this.idleExpiredRebinds.get(staleSessionId);
+    if (!idleExpired && this.genericRecoveryBlocked(staleSessionId)) {
+      return false;
+    }
+    // NOT-959: refuse a mismatched deck/workspace before binding anything.
+    if (idleExpired && !this.idleExpiredHeadersMatch(req, staleSessionId)) {
       return false;
     }
     // Bearer / hosted requests: header-based recovery stays local
@@ -3326,6 +3629,12 @@ export class AgentDeckMCPServer {
       if (!effectiveDeck) {
         return false;
       }
+      // NOT-959: an idle-expired id needs the same explicit deck header it
+      // was bound from. A folder pin, the user default, or another deck
+      // header would silently move the client, so it gets a 404 instead.
+      if (idleExpired && launchDeck !== idleExpired.deckId) {
+        return false;
+      }
       // A racing recovery may have installed an alias while headers resolved.
       if (await this.serveFromRecoveryAlias(req, res, staleSessionId)) {
         return true;
@@ -3338,8 +3647,28 @@ export class AgentDeckMCPServer {
           this.sessionBinding.markUseManifestSession(freshSessionId);
         } else if (defaultDeck && !launchDeck && effectiveDeck === defaultDeck) {
           this.sessionBinding.markDefaultDeckSession(freshSessionId);
+        } else if (launchDeck && effectiveDeck === launchDeck) {
+          const rebuilt = this.sessionBinding.captureHeaderRebind(freshSessionId);
+          // NOT-959: the rebuilt binding must equal the expired one (deck
+          // and workspace), or the request never reaches the new session.
+          if (
+            idleExpired &&
+            (!rebuilt ||
+              this.sessionBinding.isSessionOverrideRecovery(freshSessionId) ||
+              rebuilt.deckId !== idleExpired.deckId ||
+              rebuilt.workspaceRoot !== idleExpired.workspaceRoot)
+          ) {
+            await this.disconnectTrustedSession(freshSessionId, req).catch(() => {});
+            this.sessionBinding.clearSession(freshSessionId);
+            return false;
+          }
         }
       } catch {
+        if (idleExpired) {
+          // NOT-959: no NOT-604 default-deck fall-through for an expired id.
+          this.sessionBinding.clearSession(freshSessionId);
+          return false;
+        }
         // NOT-604: like initialize, a manifest naming a deleted deck falls
         // through to the user default deck before recovery gives up.
         const canFallThroughToDefault =
@@ -3364,7 +3693,15 @@ export class AgentDeckMCPServer {
     const recoveredFrom = this.sessionBinding.isSessionOverrideRecovery(freshSessionId)
       ? 'its approved session deck'
       : 'headers';
-    return this.installRecoveredSession(req, res, staleSessionId, freshSessionId, recoveredDeck, recoveredFrom);
+    return this.installRecoveredSession(
+      req,
+      res,
+      staleSessionId,
+      freshSessionId,
+      recoveredDeck,
+      recoveredFrom,
+      idleExpired ? 'idle-expiry' : 'restart',
+    );
   }
 
   /**
@@ -3422,6 +3759,8 @@ export class AgentDeckMCPServer {
     freshSessionId: string,
     recoveredDeck: string,
     recoveredFrom: string,
+    /** NOT-959: why the presented id is unknown — a restart, or this process's idle sweep. */
+    cause: 'restart' | 'idle-expiry' = 'restart',
   ): Promise<boolean> {
     // Adopt a concurrent winner instead of minting a second session.
     if (await this.serveFromRecoveryAlias(req, res, staleSessionId)) {
@@ -3461,20 +3800,36 @@ export class AgentDeckMCPServer {
     // handshake above — the check and the set below run with no await
     // between them, so exactly one winner installs the alias.
     // Only a winner of this same principal is adopted (NOT-634).
+    if (cause === 'idle-expiry' && !this.idleExpiredRebinds.has(staleSessionId)) {
+      // NOT-959: the client DELETEd this id while the rebuild handshook.
+      await this.startCleanupSession(freshSessionId, { closeTransport: true });
+      return false;
+    }
     const lateWinner = this.lookupRecoveryAlias(req, staleSessionId);
     if (lateWinner) {
       await this.startCleanupSession(freshSessionId, { closeTransport: true });
       await this.serveFollowUp(lateWinner, req, res, staleSessionId);
       return true;
     }
+    // A pre-restart wire id has no verified original header binding.
+    if (cause !== 'idle-expiry') this.shortTtlProtectedSessions.add(freshSessionId);
     this.rememberRecoveryAlias(req, staleSessionId, freshSessionId);
-    this.markStaleSessionRecoveredById(staleSessionId);
-    // One line per recovered session id, not per request — the host keeps
-    // sending the stale id on every later call.
-    console.warn(
-      `[agent-deck] MCP session ${staleSessionId} recovered from ${recoveredFrom} as ${freshSessionId} ` +
-        `(deck ${recoveredDeck}); the client never re-initialized after the restart.`,
-    );
+    if (cause === 'idle-expiry') {
+      // NOT-959: not a restart — keep the stale-session tally out of it.
+      // Info-level: expected for every returning one-shot launch session.
+      console.log(
+        `[agent-deck] MCP session ${staleSessionId} returned after idle expiry; rebound from ${recoveredFrom} ` +
+          `as ${freshSessionId} (deck ${recoveredDeck}).`,
+      );
+    } else {
+      this.markStaleSessionRecoveredById(staleSessionId);
+      // One line per recovered session id, not per request — the host keeps
+      // sending the stale id on every later call.
+      console.warn(
+        `[agent-deck] MCP session ${staleSessionId} recovered from ${recoveredFrom} as ${freshSessionId} ` +
+          `(deck ${recoveredDeck}); the client never re-initialized after the restart.`,
+      );
+    }
     // NOT-513: adopt the host-side session id before the first live-display
     // register, so the entry carries it from the start.
     this.adoptHostSessionId(freshSessionId, req);
@@ -3598,6 +3953,11 @@ export class AgentDeckMCPServer {
       onsessioninitialized: (initializedSessionId) => {
         sessionEntry = { transport, server };
         this.sessions.set(initializedSessionId, sessionEntry);
+        // Until real-client 404 recovery is verified, protect interactive
+        // hosts even when a launcher supplied an explicit deck header.
+        if (/claude|codex|cursor|muse/i.test(readInitializeClientName(body) ?? '')) {
+          this.shortTtlProtectedSessions.add(initializedSessionId);
+        }
       },
     });
 
@@ -3696,19 +4056,19 @@ export class AgentDeckMCPServer {
       return;
     }
 
-    if (this.sessionBinding.isGrantSession(sessionId)) {
-      if (!(await this.requireGrantFollowUp(sessionId, req, res))) {
-        return;
+    // Protect the authentication wait, but an open SSE listener is not
+    // itself a tool call and must not prevent idle expiry indefinitely.
+    const authorized = await this.withInFlightRequest(sessionId, async () => {
+      if (this.sessionBinding.isGrantSession(sessionId)) {
+        return this.requireGrantFollowUp(sessionId, req, res);
       }
-    } else {
       if (bearerRequired) {
         this.sendGrantRequired(res);
-        return;
+        return false;
       }
-      if (!(await this.requireFollowUpDeckHeader(sessionId, req, res))) {
-        return;
-      }
-    }
+      return this.requireFollowUpDeckHeader(sessionId, req, res);
+    });
+    if (!authorized) return;
 
     // The auth above awaits — same re-check as the POST path.
     const live = this.sessions.get(sessionId);
@@ -3720,6 +4080,12 @@ export class AgentDeckMCPServer {
     // NOT-513: adopt-once, so a header that arrives only on later requests
     // (or a re-register after bind_workspace) still lands on the entry.
     this.adoptHostSessionId(sessionId, req);
+    if (req.method === 'DELETE' && presentedSessionId && this.idleExpiredRebinds.has(presentedSessionId)) {
+      // NOT-959: the client ended the id it holds. Consume its idle-expiry
+      // recovery record now (deferred close or not), so the stale wire id
+      // stays closed instead of being rebuilt by the next matching POST.
+      this.forgetIdleExpired(presentedSessionId);
+    }
     if (req.method === 'DELETE' && (this.inFlightRequests.get(sessionId) ?? 0) > 0) {
       // NOT-191: never delete a session under running work. The close is
       // deferred and runs when the last in-flight request lands (or on the
@@ -3814,6 +4180,8 @@ export class AgentDeckMCPServer {
       // Release the port too, otherwise a restart on the same port races the old
       // listener and the "did it come back?" probe can't tell the two apart.
       await this.closeHttpServer();
+      this.retirementDb?.close();
+      this.retirementDb = undefined;
       this.sharedSecurityDb?.close();
       this.sharedSecurityDb = null;
       this.grantStoreCache = null;

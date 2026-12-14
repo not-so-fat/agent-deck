@@ -67,6 +67,9 @@ export type WorkerSessionIdentity = {
   metaPath: string;
 };
 
+/** NOT-959: deck + normalized workspace an explicit launch deck header bound. */
+export type HeaderRebind = { deckId: string; workspaceRoot: string | undefined };
+
 /** Per-MCP-session workspace + trusted runtime session. */
 export class McpSessionBindingStore {
   private workspaceBySession = new Map<string, string>();
@@ -165,6 +168,13 @@ export class McpSessionBindingStore {
    * fresh session that must present its own valid token.
    */
   private workerByMcp = new Map<string, WorkerSessionIdentity>();
+  /**
+   * NOT-959: the deck (and workspace) an explicit launch deck header bound
+   * this session to. Only these sessions can be rebuilt from their own
+   * request headers after an idle expiry, so only they may take the short
+   * unpulsed idle TTL — and only while the live binding still equals it.
+   */
+  private headerRebindByMcp = new Map<string, HeaderRebind>();
   private readonly defaultWorkspace?: string;
   private readonly defaultDeckId?: string;
 
@@ -521,6 +531,59 @@ export class McpSessionBindingStore {
     return identity ? { ...identity } : undefined;
   }
 
+  /**
+   * NOT-959: snapshot the binding a launch just established from an explicit
+   * deck header (callers never use this for a folder pin, user default,
+   * grant, or recovered session deck). Recorded from the live binding, so it
+   * is exactly what the same headers rebuild. Returns the snapshot, or
+   * `undefined` when the session is not a bound launch session.
+   */
+  captureHeaderRebind(mcpSessionId: string): HeaderRebind | undefined {
+    const deckId = this.deckIdBySession.get(mcpSessionId);
+    if (!deckId || !this.launchByMcp.has(mcpSessionId)) {
+      return undefined;
+    }
+    const record = { deckId, workspaceRoot: this.workspaceBySession.get(mcpSessionId) };
+    this.headerRebindByMcp.set(mcpSessionId, record);
+    return { ...record };
+  }
+
+  /**
+   * NOT-959: the header binding a later request with the same headers would
+   * rebuild — returned only while the live binding still equals it (no
+   * session-only switch, no `bind_workspace` to another folder, no approved
+   * session deck, normal mode, not a grant or unassigned session).
+   * `undefined` means the session's binding cannot be re-established from
+   * headers, so it must never take the short idle TTL.
+   */
+  getMatchingHeaderRebind(mcpSessionId: string): HeaderRebind | undefined {
+    const record = this.headerRebindByMcp.get(mcpSessionId);
+    if (!record) {
+      return undefined;
+    }
+    if (
+      !this.launchByMcp.has(mcpSessionId) ||
+      this.grantByMcp.has(mcpSessionId) ||
+      this.unassignedByMcp.has(mcpSessionId) ||
+      this.useManifestByMcp.has(mcpSessionId) ||
+      this.defaultDeckByMcp.has(mcpSessionId) ||
+      this.sessionOverrideRecoveryByMcp.has(mcpSessionId) ||
+      this.approvedSessionOverrideByMcp.has(mcpSessionId)
+    ) {
+      return undefined;
+    }
+    if ((this.modeByMcp.get(mcpSessionId) ?? 'normal') !== 'normal') {
+      return undefined;
+    }
+    if (this.deckIdBySession.get(mcpSessionId) !== record.deckId) {
+      return undefined;
+    }
+    if (this.workspaceBySession.get(mcpSessionId) !== record.workspaceRoot) {
+      return undefined;
+    }
+    return { ...record };
+  }
+
   isUnassigned(mcpSessionId: string): boolean {
     return this.unassignedByMcp.has(mcpSessionId);
   }
@@ -557,6 +620,7 @@ export class McpSessionBindingStore {
     this.defaultDeckIssueByMcp.delete(sessionId);
     this.sessionOverrideRecoveryByMcp.delete(sessionId);
     this.approvedSessionOverrideByMcp.delete(sessionId);
+    this.headerRebindByMcp.delete(sessionId);
   }
 
   getWorkspace(sessionId: string): string | undefined {
