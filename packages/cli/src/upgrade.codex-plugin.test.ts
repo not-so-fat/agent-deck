@@ -853,7 +853,8 @@ exit 1
 
   it('names the local root, directs update-before-reinstall, and omits Git refresh and cache diagnosis', async () => {
     const { marketplaceRoot, installedCacheRoot } = seedStaleLocalHome();
-    expect(CLI_VERSION).toBe('2.11.0');
+    // The stale local install must differ from the target; never pin the release version here.
+    expect(CLI_VERSION).not.toBe(STALE_LOCAL);
 
     const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION);
     const text = output.join('\n');
