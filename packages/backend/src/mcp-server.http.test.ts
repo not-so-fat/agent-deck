@@ -42,6 +42,8 @@ import { PatchManager } from './playbooks/patch-manager';
 import { PlaybookManager } from './playbooks/playbook-manager';
 import { registerPlaybookPatchRoutes } from './routes/playbook-patches';
 import { registerDefaultDeckRoutes } from './routes/default-deck';
+import { registerDeckRoutes } from './routes/decks';
+import { LiveDisplayRegistry } from './scope/live-display-registry';
 import { registerPlaybookRoutes } from './routes/playbooks';
 import { registerScopeRoutes } from './routes/scope';
 import { registerTrustedSessionRoutes } from './routes/trusted-session';
@@ -1729,7 +1731,7 @@ describe('pinned playbook version over MCP (NOT-537)', () => {
     });
 
     const bound = await callToolMcpResult(started.port, sessionId, 'get_bound_deck', {}, 3, pinnedHeaders);
-    expect(bound.isError).toBe(false);
+    expect(bound.isError, JSON.stringify(bound)).toBe(false);
     const deckPlaybooks = bound.data.playbooks as Array<{ id: string; title: string; triggers: string[] }>;
     expect(deckPlaybooks.find((entry) => entry.id === playbook.id)).toMatchObject({
       id: playbook.id,
@@ -3182,6 +3184,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
@@ -3191,6 +3194,8 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
     await fastify.register(registerDefaultDeckRoutes, { prefix: '/api' });
+    // bind_workspace resolves its deck through GET /api/decks/:id.
+    await fastify.register(registerDeckRoutes, { prefix: '/api/decks', storeWriter: { writeDeck: async () => {} } });
     await fastify.listen({ port: 0, host: '127.0.0.1' });
     servers.push(fastify);
     const address = fastify.server.address();
@@ -3396,5 +3401,38 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
 
     await expireAfter(ctx, DEFAULT_TRANSPORT_IDLE_TTL_MS);
     expect(internals.sessions.has(sessionId)).toBe(false);
+  });
+
+  it('a header launch that re-binds its own folder stays eligible; binding a header-less folder does not', async () => {
+    const ctx = await setup();
+    const { deckB, port, internals } = ctx;
+    // Dealer/worker-style launch: deck + workspace headers, then the
+    // bootstrap bind_workspace onto the same deck and folder. The binding
+    // still equals what the headers rebuild, so it takes the short TTL.
+    const workspace = makeWorkspace();
+    const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const sameFolder = await openSession(port, 1, headers);
+    const bound = await callToolMcpResult(
+      port, sameFolder, 'bind_workspace', { workspaceRoot: `${workspace}/`, deckId: deckB.id }, 2, headers,
+    );
+    expect(bound.isError, JSON.stringify(bound)).toBe(false);
+
+    // Deck header only: bind_workspace supplies a folder the next request's
+    // headers cannot carry, so the session must keep the 24h window.
+    const deckOnlyHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
+    const folderFromTool = await openSession(port, 3, deckOnlyHeaders);
+    const boundFolder = await callToolMcpResult(
+      port, folderFromTool, 'bind_workspace', { workspaceRoot: makeWorkspace(), deckId: deckB.id }, 4, deckOnlyHeaders,
+    );
+    expect(boundFolder.isError).toBe(false);
+
+    await expireAfter(ctx, 2 * HOUR_MS);
+    expect(internals.sessions.has(sameFolder)).toBe(false);
+    expect(internals.sessions.has(folderFromTool)).toBe(true);
+
+    const resumed = await postMcp(port, getBindingCall(5), { 'mcp-session-id': sameFolder, ...headers });
+    expect(resumed.status).toBe(200);
+    expect(binding(resumed.body).effective_deck_id).toBe(deckB.id);
+    expect(binding(resumed.body).workspaceRoot).toBe(path.resolve(workspace));
   });
 });
