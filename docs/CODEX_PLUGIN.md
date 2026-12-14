@@ -142,6 +142,16 @@ Global `agent-deck setup --client codex` registers a missing Agent Deck marketpl
 
 For other Git marketplace sources, Agent Deck uses `codex plugin marketplace upgrade <name>` before reinstalling a stale plugin. If remove/add succeeds but the follow-up scoped listing fails or times out, upgrade prints that command. A failed marketplace listing leaves the plugin unchanged.
 
+For local marketplace sources, Agent Deck never replaces the checkout: update the source at the reported root to the target release tag first — reinstalling alone re-reads the same stale files — then `codex plugin remove agent-deck@agent-deck` and `codex plugin add agent-deck@agent-deck`. `codex plugin marketplace upgrade` does not apply to local markets (Codex exits 1 with “not configured as a Git marketplace”). `agent-deck setup --client codex` leaves a local marketplace registration intact. To switch a local market to the official release instead (explicit opt-in), run `codex plugin marketplace remove agent-deck`, `codex plugin marketplace add https://github.com/not-so-fat/agent-deck.git --ref v<CLI>` and `codex plugin add agent-deck@agent-deck`. A failed `plugin add` prints only the recovery `plugin add` (never a second removal).
+
+Verify installed version and enabled state after any manual sync with the scoped local-only listing:
+
+```bash
+codex plugin list --marketplace agent-deck --json
+```
+
+Unknown or ambiguous sources print `Inspect the configured sources before changing anything` with `codex plugin marketplace list --json` (and the scoped listing when the market name is known) before any remove/add commands, and never suggest the Git-only refresh.
+
 ### 3.4 `.codexignore`
 
 Trim the installed bundle to plugin files only:
