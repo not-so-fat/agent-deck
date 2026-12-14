@@ -905,14 +905,140 @@ function localListHint(marketplaceName?: string): string {
     : 'codex plugin marketplace list --json';
 }
 
-function printManualSyncBlock(selector: string, marketplaceName?: string): void {
-  console.log('To sync the plugin manually, run:');
+export interface CodexRecoverySource {
+  sourceKind?: 'local' | 'git' | 'unknown';
+  marketplaceRoot?: string;
+  expectedVersion?: string;
+}
+
+/**
+ * NOT-912: marketplace plugin version from the local checkout, when the
+ * root is a readable Agent Deck tree (`.codex-plugin/plugin.json`). Used
+ * only to decide whether a stale reinstall is a stale *source* (clearing
+ * cache cannot help) or a sticky versioned cache (marketplace current).
+ * Returns undefined when unreadable — callers fall back to showing cache
+ * recovery for a recognised versioned cache path.
+ */
+function readMarketplacePluginVersion(marketplaceRoot: string): string | undefined {
+  for (const rel of ['.codex-plugin/plugin.json', '.claude-plugin/plugin.json', 'plugin.json']) {
+    try {
+      const raw = fs.readFileSync(path.join(marketplaceRoot, rel), 'utf8');
+      const version = asRecord(JSON.parse(raw))?.version;
+      if (typeof version === 'string' && version.length > 0) {
+        return version;
+      }
+    } catch {
+      // Try the next candidate location.
+    }
+  }
+  return undefined;
+}
+
+function printInspectionBeforeMutation(marketplaceName?: string): void {
+  console.log('Inspect the configured sources before changing anything:');
+  console.log('  codex plugin marketplace list --json');
   if (marketplaceName) {
+    console.log(`  ${localListHint(marketplaceName)}`);
+  }
+}
+
+function printLocalRecoveryBlock(
+  selector: string,
+  marketplaceName: string | undefined,
+  marketplaceRoot: string | undefined,
+  expectedVersion: string | undefined,
+): void {
+  const name = marketplaceName ?? AGENT_DECK_PLUGIN_NAME;
+  const ref = expectedVersion ? `v${expectedVersion}` : undefined;
+  if (marketplaceRoot) {
+    console.log(`Marketplace \`${name}\` is a local source at ${marketplaceRoot}.`);
+  } else {
+    console.log(`Marketplace \`${name}\` is a local source.`);
+  }
+  if (ref) {
+    console.log(`Update that source to ${ref} first — reinstalling alone re-reads the same stale files.`);
+  } else {
+    console.log('Update that source first — reinstalling alone re-reads the same stale files.');
+  }
+  console.log('To sync the plugin manually, run:');
+  for (const command of manualCodexCommands(selector)) {
+    console.log(`  ${command}`);
+  }
+  console.log(`Verify with: ${localListHint(name)}`);
+  console.log('Note: `agent-deck setup --client codex` leaves a local marketplace registration intact.');
+  if (ref) {
+    console.log('Optional: to switch this machine to the official release instead, run:');
+    console.log(`  codex plugin marketplace remove ${name}`);
+    console.log(`  codex plugin marketplace add ${OFFICIAL_MARKETPLACE_URL} --ref ${ref}`);
+    console.log(`  codex plugin add ${selector}`);
+  }
+}
+
+function printPinRecoveryBlock(selector: string, marketplaceName: string, nextRef: string): void {
+  console.log('To sync the plugin manually, run:');
+  console.log(`  codex plugin marketplace remove ${marketplaceName}`);
+  console.log(`  codex plugin marketplace add ${OFFICIAL_MARKETPLACE_URL} --ref ${nextRef}`);
+  for (const command of manualCodexCommands(selector)) {
+    console.log(`  ${command}`);
+  }
+  console.log(`Verify with: ${localListHint(marketplaceName)}`);
+}
+
+/**
+ * NOT-912: source-aware manual recovery. Git sources refresh via
+ * `marketplace upgrade`; local sources stay under user control (update the
+ * checkout before reinstall, never a Git-only refresh); unknown sources
+ * never suggest a Git-only command.
+ */
+function printManualSyncBlock(
+  selector: string,
+  marketplaceName?: string,
+  source?: CodexRecoverySource,
+): void {
+  if (source?.sourceKind === 'local') {
+    printLocalRecoveryBlock(selector, marketplaceName, source.marketplaceRoot, source.expectedVersion);
+    return;
+  }
+  console.log('To sync the plugin manually, run:');
+  if (source?.sourceKind === 'git' && marketplaceName) {
     console.log(`  codex plugin marketplace upgrade ${marketplaceName}`);
   }
   for (const command of manualCodexCommands(selector)) {
     console.log(`  ${command}`);
   }
+}
+
+function printLocalFailedAddBlock(
+  selector: string,
+  marketplaceName: string | undefined,
+  marketplaceRoot: string | undefined,
+  expectedVersion: string,
+  installedRoot: string | undefined,
+): void {
+  const name = marketplaceName ?? AGENT_DECK_PLUGIN_NAME;
+  const ref = `v${expectedVersion}`;
+  if (marketplaceRoot) {
+    console.log(`Marketplace \`${name}\` is a local source at ${marketplaceRoot}.`);
+  } else {
+    console.log(`Marketplace \`${name}\` is a local source.`);
+  }
+  console.log(`Update that source to ${ref} first — reinstalling alone re-reads the same stale files.`);
+  console.log('To restore the plugin manually, run:');
+  // Clearing cache cannot update a stale local source: only offer the
+  // cache path when the marketplace itself looks current (or unreadable).
+  const marketVersion = marketplaceRoot ? readMarketplacePluginVersion(marketplaceRoot) : undefined;
+  const sourceStale = marketVersion !== undefined && marketVersion !== expectedVersion;
+  if (!sourceStale && stickyCacheClearCommands(installedRoot).length > 0) {
+    printStickyCacheBlock(installedRoot, selector);
+  } else {
+    console.log(`  codex plugin add ${selector}`);
+  }
+  console.log(`Verify with: ${localListHint(name)}`);
+  console.log('Note: `agent-deck setup --client codex` leaves a local marketplace registration intact.');
+  console.log('Optional: to switch this machine to the official release instead, run:');
+  console.log(`  codex plugin marketplace remove ${name}`);
+  console.log(`  codex plugin marketplace add ${OFFICIAL_MARKETPLACE_URL} --ref ${ref}`);
+  console.log(`  codex plugin add ${selector}`);
 }
 
 /**
@@ -976,8 +1102,8 @@ export async function reconcileCodexPluginAfterUpgrade(
     console.log(
       `${prefix}; Codex plugin unchanged (multiple sources could supply the installed plugin).`,
     );
-    printManualSyncBlock(selector, state.marketplaceName);
-    console.log(`See: ${localListHint(state.marketplaceName)}`);
+    printInspectionBeforeMutation(state.marketplaceName);
+    printManualSyncBlock(selector, state.marketplaceName, { sourceKind: 'unknown' });
     return 1;
   }
 
@@ -985,8 +1111,8 @@ export async function reconcileCodexPluginAfterUpgrade(
     console.log(
       `${prefix}; Codex plugin unchanged (could not resolve a single marketplace source for the installed plugin).`,
     );
-    printManualSyncBlock(selector, state.marketplaceName);
-    console.log('See: codex plugin marketplace list --json');
+    printInspectionBeforeMutation(state.marketplaceName);
+    printManualSyncBlock(selector, state.marketplaceName, { sourceKind: 'unknown' });
     return 1;
   }
 
@@ -996,20 +1122,30 @@ export async function reconcileCodexPluginAfterUpgrade(
 
   const previousRef = officialMarketplacePin(state.marketplaces.find((entry) => entry.name === marketplaceName));
   const nextRef = `v${expectedVersion}`;
+  let didMovePin = false;
   if (previousRef && previousRef !== nextRef) {
     const error = await moveMarketplacePin(mutate, previousRef, nextRef);
     if (error) {
       console.log(`${prefix}; Codex plugin unchanged (marketplace pin update failed: ${error}).`);
-      printManualSyncBlock(targetSelector, marketplaceName);
+      if (marketplaceName) {
+        printPinRecoveryBlock(targetSelector, marketplaceName, nextRef);
+      } else {
+        printManualSyncBlock(targetSelector, marketplaceName, { sourceKind: 'git' });
+      }
       return 1;
     }
+    didMovePin = true;
   } else if (state.sourceKind === 'git' && marketplaceName) {
     const refreshed = await mutate(['plugin', 'marketplace', 'upgrade', marketplaceName]);
     if (refreshed.code !== 0) {
       console.log(
         `${prefix}; Codex plugin unchanged (marketplace refresh failed: ${describeCodexFailure(refreshed)}).`,
       );
-      printManualSyncBlock(targetSelector, marketplaceName);
+      printManualSyncBlock(targetSelector, marketplaceName, {
+        sourceKind: 'git',
+        expectedVersion,
+      });
+      console.log(`Verify with: ${localListHint(marketplaceName)}`);
       return 1;
     }
   }
@@ -1019,7 +1155,23 @@ export async function reconcileCodexPluginAfterUpgrade(
     console.log(
       `${prefix}; Codex plugin unchanged (remove failed: ${describeCodexFailure(removed)}).`,
     );
-    printManualSyncBlock(targetSelector, marketplaceName);
+    if (didMovePin) {
+      // The marketplace already moved to the target pin: just retry remove/add.
+      console.log('To sync the plugin manually, run:');
+      for (const command of manualCodexCommands(targetSelector)) {
+        console.log(`  ${command}`);
+      }
+      console.log(`Verify with: ${localListHint(marketplaceName)}`);
+    } else {
+      printManualSyncBlock(targetSelector, marketplaceName, {
+        sourceKind: state.sourceKind,
+        marketplaceRoot: state.marketplaceRoot,
+        expectedVersion,
+      });
+      if (state.sourceKind === 'git') {
+        console.log(`Verify with: ${localListHint(marketplaceName)}`);
+      }
+    }
     return 1;
   }
 
@@ -1030,8 +1182,18 @@ export async function reconcileCodexPluginAfterUpgrade(
     console.log(
       `${prefix}; Codex plugin removed but reinstall failed (add failed: ${describeCodexFailure(added)}).`,
     );
+    if (state.sourceKind === 'local') {
+      printLocalFailedAddBlock(
+        targetSelector,
+        marketplaceName,
+        state.marketplaceRoot,
+        expectedVersion,
+        state.installedRoot ?? state.root,
+      );
+      return 1;
+    }
     console.log('To restore the plugin manually, run:');
-    if (state.sourceKind === 'git' && marketplaceName) {
+    if (marketplaceName && !didMovePin) {
       console.log(`  codex plugin marketplace upgrade ${marketplaceName}`);
     }
     // NOT-576: `add` can fail with `Directory not empty` when a sticky
@@ -1044,6 +1206,7 @@ export async function reconcileCodexPluginAfterUpgrade(
     } else {
       console.log(`  codex plugin add ${targetSelector}`);
     }
+    console.log(`Verify with: ${localListHint(marketplaceName)}`);
     return 1;
   }
 
@@ -1062,8 +1225,21 @@ export async function reconcileCodexPluginAfterUpgrade(
     console.log(
       `${prefix}; Codex plugin reinstalled but post-install check failed (${reread.error ?? 'unknown error'}).`,
     );
-    console.log(`Verify manually with: ${localListHint(marketplaceName)}`);
-    printManualSyncBlock(targetSelector, marketplaceName);
+    if (state.sourceKind !== 'local') {
+      console.log(`Verify manually with: ${localListHint(marketplaceName)}`);
+    }
+    if (didMovePin) {
+      console.log('To sync the plugin manually, run:');
+      for (const command of manualCodexCommands(targetSelector)) {
+        console.log(`  ${command}`);
+      }
+    } else {
+      printManualSyncBlock(targetSelector, marketplaceName, {
+        sourceKind: state.sourceKind,
+        marketplaceRoot: state.marketplaceRoot,
+        expectedVersion,
+      });
+    }
     return 1;
   }
 
@@ -1074,8 +1250,36 @@ export async function reconcileCodexPluginAfterUpgrade(
   if (rereadInstalledRoot) {
     console.log(`Installed root: ${rereadInstalledRoot}`);
   }
-  printManualSyncBlock(targetSelector, marketplaceName);
-  printStickyCacheBlock(rereadInstalledRoot, targetSelector);
+  if (didMovePin) {
+    console.log('To sync the plugin manually, run:');
+    for (const command of manualCodexCommands(targetSelector)) {
+      console.log(`  ${command}`);
+    }
+    console.log(`Verify with: ${localListHint(marketplaceName)}`);
+    printStickyCacheBlock(rereadInstalledRoot, targetSelector);
+    return 1;
+  }
+  const rereadKind = reread.sourceKind ?? state.sourceKind;
+  const rereadMarketplaceRoot = reread.marketplaceRoot ?? state.marketplaceRoot;
+  printManualSyncBlock(targetSelector, marketplaceName, {
+    sourceKind: rereadKind,
+    marketplaceRoot: rereadMarketplaceRoot,
+    expectedVersion,
+  });
+  if (rereadKind !== 'local') {
+    console.log(`Verify with: ${localListHint(marketplaceName)}`);
+    printStickyCacheBlock(rereadInstalledRoot, targetSelector);
+    return 1;
+  }
+  // NOT-912: a stale local checkout re-installs the same old files —
+  // clearing cache cannot update the source, so only offer the cache path
+  // when the marketplace itself looks current (or its version is unreadable).
+  const rereadMarketVersion = rereadMarketplaceRoot
+    ? readMarketplacePluginVersion(rereadMarketplaceRoot)
+    : undefined;
+  if (rereadMarketVersion === undefined || rereadMarketVersion === expectedVersion) {
+    printStickyCacheBlock(rereadInstalledRoot, targetSelector);
+  }
   return 1;
 }
 

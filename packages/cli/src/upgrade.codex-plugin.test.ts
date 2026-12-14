@@ -279,6 +279,14 @@ describe('upgrade codex plugin reconciliation (NOT-188)', { timeout: 30_000 }, (
     expect(text).toContain('CLI upgrade complete; Codex plugin unchanged');
     expect(text).toContain(`codex plugin remove ${SELECTOR}`);
     expect(text).toContain(`codex plugin add ${SELECTOR}`);
+    // NOT-912: ambiguous sources prompt inspection before mutation and never
+    // suggest the Git-only refresh.
+    expect(text).not.toContain('marketplace upgrade');
+    expect(text).toContain('Inspect the configured sources before changing anything');
+    expect(text).toContain('codex plugin marketplace list --json');
+    expect(text.indexOf('Inspect the configured sources')).toBeLessThan(
+      text.indexOf(`codex plugin remove ${SELECTOR}`),
+    );
     expect(hashLiveFixtures(['roots/a', 'roots/b'])).toBe(before);
   });
 
@@ -375,6 +383,15 @@ describe('upgrade codex plugin reconciliation (NOT-188)', { timeout: 30_000 }, (
     expect(text).toContain('could not resolve a single marketplace source');
     expect(text).toContain(`codex plugin remove ${SELECTOR}`);
     expect(text).toContain(`codex plugin add ${SELECTOR}`);
+    // NOT-912: unknown sources prompt inspection before mutation and never
+    // suggest the Git-only refresh.
+    expect(text).not.toContain('marketplace upgrade');
+    expect(text).toContain('Inspect the configured sources before changing anything');
+    expect(text).toContain('codex plugin marketplace list --json');
+    expect(text).toContain('codex plugin list --marketplace agent-deck --json');
+    expect(text.indexOf('Inspect the configured sources')).toBeLessThan(
+      text.indexOf(`codex plugin remove ${SELECTOR}`),
+    );
     expect(hashLiveFixtures()).toBe(before);
   });
 
@@ -713,6 +730,9 @@ exit 1
     expect(text).toContain(`Installed root: ${installedCacheRoot}`);
     expect(text).toContain(`rm -rf "${installedCacheRoot}"`);
     expect(text).toContain(`codex plugin add ${SELECTOR}`);
+    // NOT-912: a local source never suggests the Git-only refresh, even when
+    // the sticky cache diagnosis applies (marketplace current here).
+    expect(text).not.toContain('marketplace upgrade');
     // Safety: Agent Deck never clears the cache itself and never edits
     // Codex state files directly — the stale copy is still on disk.
     expect(fs.existsSync(installedCacheRoot)).toBe(true);
@@ -736,6 +756,192 @@ exit 1
     );
     expect(output.join('\n')).not.toContain('connection:');
     expect(output.join('\n')).not.toContain('Codex plugin: OK (');
+  });
+});
+
+describe('local stale-source recovery (NOT-912)', { timeout: 30_000 }, () => {
+  const STALE_LOCAL = '2.10.1';
+
+  /**
+   * Local marketplace still at 2.10.1: remove/add succeed but reinstall the
+   * same stale files. A versioned cache dir for 2.10.1 exists on disk to
+   * prove the hint suppresses the unsupported cache diagnosis when the
+   * source itself is stale (clearing cache cannot update the source).
+   */
+  function seedStaleLocalHome(): { marketplaceRoot: string; installedCacheRoot: string } {
+    codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-codex-912-stale-'));
+    const marketplaceRoot = path.join(codexHome, 'marketplace', 'agent-deck');
+    fs.mkdirSync(path.join(marketplaceRoot, '.codex-plugin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(marketplaceRoot, '.codex-plugin', 'plugin.json'),
+      `${JSON.stringify({ name: 'agent-deck', version: STALE_LOCAL }, null, 2)}\n`,
+    );
+    fs.writeFileSync(
+      path.join(marketplaceRoot, '.mcp.json'),
+      `${JSON.stringify(NO_SERVER_MCP, null, 2)}\n`,
+    );
+    pluginRoot = marketplaceRoot;
+    const installedCacheRoot = path.join(
+      codexHome,
+      'plugins',
+      'cache',
+      'agent-deck',
+      'agent-deck',
+      STALE_LOCAL,
+    );
+    fs.mkdirSync(installedCacheRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(installedCacheRoot, '.mcp.json'),
+      `${JSON.stringify(NO_SERVER_MCP, null, 2)}\n`,
+    );
+    fs.writeFileSync(
+      path.join(codexHome, 'plugin-list.json'),
+      `${JSON.stringify(
+        {
+          installed: [
+            {
+              pluginId: SELECTOR,
+              name: 'agent-deck',
+              marketplaceName: 'agent-deck',
+              version: STALE_LOCAL,
+              installed: true,
+              enabled: true,
+              source: { source: 'local', path: marketplaceRoot },
+              marketplaceSource: { sourceType: 'local', source: marketplaceRoot },
+            },
+          ],
+          available: [],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    writeMarketplaces([{ name: 'agent-deck', root: marketplaceRoot, source: 'local' }]);
+    const stub = path.join(codexHome, 'codex');
+    fs.writeFileSync(
+      stub,
+      `#!/bin/bash
+if [ "$1" = "--disable" ] && [ "$2" = "remote_plugin" ]; then shift 2; fi
+echo "codex $*" >> "${codexHome}/calls.log"
+if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
+  cat "${codexHome}/plugin-list.json"
+  exit 0
+fi
+if [ "$1" = "plugin" ] && [ "$2" = "marketplace" ] && [ "$3" = "list" ]; then
+  cat "${codexHome}/marketplace-list.json"
+  exit 0
+fi
+if [ "$1" = "plugin" ] && [ "$2" = "marketplace" ] && [ "$3" = "upgrade" ]; then
+  echo "marketplace \`agent-deck\` is not configured as a Git marketplace" >&2
+  exit 1
+fi
+if [ "$1" = "plugin" ] && [ "$2" = "remove" ]; then
+  exit 0
+fi
+if [ "$1" = "plugin" ] && [ "$2" = "add" ]; then
+  exit 0
+fi
+echo "stub codex: unexpected invocation: $*" >&2
+exit 1
+`,
+    );
+    fs.chmodSync(stub, 0o755);
+    process.env.CODEX_HOME = codexHome;
+    process.env.CODEX_BIN = stub;
+    return { marketplaceRoot, installedCacheRoot };
+  }
+
+  it('names the local root, directs update-before-reinstall, and omits Git refresh and cache diagnosis', async () => {
+    const { marketplaceRoot, installedCacheRoot } = seedStaleLocalHome();
+    expect(CLI_VERSION).toBe('2.11.0');
+
+    const code = await reconcileCodexPluginAfterUpgrade(CLI_VERSION);
+    const text = output.join('\n');
+    const calls = readCalls();
+
+    expect(code).toBe(1);
+    expect(calls).toContain(`codex plugin remove ${SELECTOR}`);
+    expect(calls).toContain(`codex plugin add ${SELECTOR}`);
+    expect(calls.some((line) => line.includes('marketplace upgrade'))).toBe(false);
+    expect(text).toContain('still version-mismatch');
+    expect(text).toContain(`installed ${STALE_LOCAL}`);
+    expect(text).toContain(`expected ${CLI_VERSION}`);
+    // Identifies the local root and directs update-before-reinstall.
+    expect(text).toContain(marketplaceRoot);
+    expect(text).toContain('is a local source');
+    expect(text).toContain(`Update that source to v${CLI_VERSION} first`);
+    expect(text).toContain('reinstalling alone re-reads the same stale files');
+    // Never asks a non-Git market to run the Git-only refresh, and never
+    // offers cache deletion when the source itself is stale.
+    expect(text).not.toContain('marketplace upgrade');
+    expect(text).not.toContain('rm -rf');
+    expect(text).not.toContain('sticky versioned cache');
+    // Scoped verification, setup note, and explicit opt-in migration.
+    expect(text).toContain('codex plugin list --marketplace agent-deck --json');
+    expect(text).toContain('agent-deck setup --client codex');
+    expect(text).toContain('leaves a local marketplace registration intact');
+    expect(text).toContain('Optional: to switch this machine to the official release instead');
+    expect(text).toContain(`codex plugin marketplace add https://github.com/not-so-fat/agent-deck.git --ref v${CLI_VERSION}`);
+    // The stale cache is still on disk: Agent Deck never deletes it.
+    expect(fs.existsSync(installedCacheRoot)).toBe(true);
+  });
+
+  it('failed add on a local source gives a usable add without a second removal', async () => {
+    seedUpgradeHome();
+    // Local 2.10.1 install, skills-only manifest, marketplace checkout stale.
+    fs.writeFileSync(path.join(pluginRoot, '.mcp.json'), `${JSON.stringify(NO_SERVER_MCP, null, 2)}\n`);
+    fs.mkdirSync(path.join(pluginRoot, '.codex-plugin'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginRoot, '.codex-plugin', 'plugin.json'),
+      `${JSON.stringify({ name: 'agent-deck', version: STALE_LOCAL }, null, 2)}\n`,
+    );
+    fs.writeFileSync(
+      path.join(codexHome, 'plugin-list.json'),
+      `${JSON.stringify(
+        {
+          installed: [
+            {
+              pluginId: SELECTOR,
+              name: 'agent-deck',
+              marketplaceName: 'agent-deck',
+              version: STALE_LOCAL,
+              installed: true,
+              enabled: true,
+              source: { source: 'local', path: pluginRoot },
+              marketplaceSource: { sourceType: 'local', source: pluginRoot },
+            },
+          ],
+          available: [],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    writeMarketplaces([{ name: 'agent-deck', root: pluginRoot, source: 'local' }]);
+    writeStub({ failAdd: true });
+
+    const code = await runUpgrade(['--to', CLI_VERSION], {
+      performCliUpgrade: async () => ({ ok: true }),
+    });
+    const text = output.join('\n');
+    const calls = readCalls();
+
+    expect(code).toBe(1);
+    expect(calls).toContain(`codex plugin remove ${SELECTOR}`);
+    expect(calls).toContain(`codex plugin add ${SELECTOR}`);
+    expect(text).toContain('Codex plugin removed but reinstall failed');
+    expect(text).not.toContain('Codex plugin unchanged');
+    // Usable recovery: add only, no second removal, no Git-only refresh.
+    expect(text).toContain('To restore the plugin manually');
+    expect(text).toContain(`codex plugin add ${SELECTOR}`);
+    expect(text).not.toContain(`codex plugin remove ${SELECTOR}`);
+    expect(text).not.toContain('marketplace upgrade');
+    // Local guidance matches the stale-source recovery.
+    expect(text).toContain(pluginRoot);
+    expect(text).toContain('is a local source');
+    expect(text).toContain(`Update that source to v${CLI_VERSION} first`);
+    expect(text).toContain('codex plugin list --marketplace agent-deck --json');
+    expect(text).toContain('leaves a local marketplace registration intact');
   });
 });
 
