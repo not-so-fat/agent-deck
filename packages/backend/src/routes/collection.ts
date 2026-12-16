@@ -15,7 +15,7 @@ export async function registerCollectionRoutes(fastify: FastifyInstance) {
       ]);
       // NOT-1114: flag host-skipped services so no OAuth probe is scheduled for them.
       const services = rawServices.map((service) =>
-        fastify.serviceManager.isHostSkipped?.(service.id)
+        fastify.serviceManager?.isHostSkipped?.(service.id)
           ? { ...service, hostSkipped: true }
           : service,
       );

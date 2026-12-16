@@ -1,0 +1,369 @@
+import Fastify from 'fastify';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Service } from '@agent-deck/shared';
+
+import { DatabaseManager } from '../models/database';
+import { PlaybookManager } from '../playbooks/playbook-manager';
+import { registerScopeRoutes } from '../routes/scope';
+import { registerServiceRoutes } from '../routes/services';
+import { agentSessionHeaders, dashboardAuthHeaders } from '../test/auth-fixtures';
+import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
+import { TrustedSessionStore } from '../trusted-session/store';
+vi.mock('./icon-resolver', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./icon-resolver')>();
+  return {
+    ...actual,
+    cacheIconForService: vi.fn().mockResolvedValue({ iconPath: null, source: null, domain: null }),
+    resolveIconForUrl: vi.fn().mockResolvedValue(null),
+    withStagedServiceIcon: vi.fn().mockResolvedValue('/tmp/icon.ico'),
+    serviceIconFileExists: vi.fn().mockResolvedValue(false),
+  };
+});
+
+import { startHealthReprobe } from './health-reprobe';
+import {
+  formatHostSkippedLogLine,
+  hostServicesPath,
+  loadHostServices,
+  resolveKnownSkipped,
+} from './host-services';
+import { startOAuthBackgroundRefresh } from './oauth-background-refresh';
+import { ServiceManager } from './service-manager';
+
+/**
+ * NOT-1114: host-local `host-services.json` selection. A skipped service
+ * stays indexed but this host never probes, re-probes, refreshes, or
+ * discovers it, and calls fail fast naming the file.
+ */
+
+const tmpHomes: string[] = [];
+const databases: DatabaseManager[] = [];
+
+async function tempHome(): Promise<string> {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ad-host-services-'));
+  tmpHomes.push(home);
+  return home;
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const db of databases.splice(0)) {
+    db.close();
+  }
+  await Promise.all(
+    tmpHomes.splice(0).map((home) => fs.rm(home, { recursive: true, force: true })),
+  );
+});
+
+function fakeMcpClient() {
+  return {
+    discoverTools: vi.fn(async () => [
+      { name: 'list_things', description: 'List things', inputSchema: { type: 'object' } },
+    ]),
+    callTool: vi.fn(async () => ({ content: [{ type: 'text', text: 'ok' }] })),
+    invalidateClient: vi.fn(),
+  };
+}
+
+function fakeOAuthManager() {
+  return {
+    discoverOAuth: vi.fn(async () => ({ hasOAuth: false })),
+    getOAuthAuthState: vi.fn(async () => ({ authState: 'ok' as const })),
+  };
+}
+
+async function setupServices() {
+  const db = new DatabaseManager(':memory:');
+  databases.push(db);
+  const docmost = await db.createService({
+    name: 'DocMost',
+    type: 'mcp',
+    url: 'https://docmost.internal.example.com/mcp',
+    cardColor: '#112233',
+  });
+  const linear = await db.createService({
+    name: 'Linear',
+    type: 'mcp',
+    url: 'https://mcp.linear.app/mcp',
+    cardColor: '#445566',
+  });
+  const mcpClient = fakeMcpClient();
+  const makeManager = (skipIds: ReadonlySet<string>) =>
+    new ServiceManager(
+      db,
+      mcpClient as never,
+      fakeOAuthManager() as never,
+      { set: vi.fn(), get: vi.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      skipIds,
+    );
+  return { db, docmost, linear, mcpClient, makeManager };
+}
+
+describe('host-services.json loader (NOT-1114)', () => {
+  it('missing file loads every service; malformed files warn and load every service', async () => {
+    const warn = vi.fn();
+
+    const missingHome = await tempHome();
+    await expect(loadHostServices(missingHome, { warn })).resolves.toEqual({
+      skipIds: new Set(),
+      malformed: false,
+    });
+    expect(warn).not.toHaveBeenCalled();
+
+    const badJsonHome = await tempHome();
+    await fs.writeFile(hostServicesPath(badJsonHome), '{ not json', 'utf8');
+    const badJson = await loadHostServices(badJsonHome, { warn });
+    expect(badJson.skipIds.size).toBe(0);
+    expect(badJson.malformed).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain('host-services.json');
+
+    const badShapeHome = await tempHome();
+    await fs.writeFile(
+      hostServicesPath(badShapeHome),
+      JSON.stringify({ skipServices: 'docmost-id' }),
+      'utf8',
+    );
+    const badShape = await loadHostServices(badShapeHome, { warn });
+    expect(badShape.skipIds.size).toBe(0);
+    expect(badShape.malformed).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(2);
+
+    const goodHome = await tempHome();
+    await fs.writeFile(
+      hostServicesPath(goodHome),
+      JSON.stringify({ skipServices: ['a-id', 'a-id', 'b-id'] }),
+      'utf8',
+    );
+    const good = await loadHostServices(goodHome, { warn });
+    expect(good.malformed).toBe(false);
+    expect([...good.skipIds].sort()).toEqual(['a-id', 'b-id']);
+  });
+
+  it('unknown ids are split out (ignored) and the startup line names known services', () => {
+    const { known, unknown } = resolveKnownSkipped(
+      new Set(['svc-1', 'nope']),
+      [
+        { id: 'svc-1', name: 'DocMost' },
+        { id: 'svc-2', name: 'Linear' },
+      ],
+    );
+    expect(known).toEqual([{ id: 'svc-1', name: 'DocMost' }]);
+    expect(unknown).toEqual(['nope']);
+
+    const line = formatHostSkippedLogLine(known);
+    expect(line).not.toContain('\n');
+    expect(line).toContain('DocMost');
+    expect(line).toContain('svc-1');
+    expect(line).toContain('host-services.json');
+  });
+});
+
+describe('ServiceManager with a host-skipped service (NOT-1114)', () => {
+  it('makes zero probe/discovery/call attempts for the skipped id and normal ones for others', async () => {
+    const { db, docmost, linear, mcpClient, makeManager } = await setupServices();
+    const skippedManager = makeManager(new Set([docmost.id]));
+
+    // Registration-style initial probe + explicit discovery + health check.
+    const probe = (
+      skippedManager as unknown as {
+        probeInitialHealth: (id: string) => void;
+      }
+    ).probeInitialHealth.bind(skippedManager);
+    probe(docmost.id);
+    probe(linear.id);
+    await vi.waitFor(() => {
+      expect(mcpClient.discoverTools).toHaveBeenCalledTimes(1);
+    });
+    expect(mcpClient.discoverTools.mock.calls[0][0].id).toBe(linear.id);
+
+    const discovered = await skippedManager.discoverServiceTools(docmost.id);
+    expect(discovered).toEqual({
+      success: false,
+      error: 'Service "DocMost" is not loaded on this host (host-services.json)',
+    });
+    const health = await skippedManager.checkServiceHealth(docmost.id);
+    expect(health.success).toBe(false);
+    expect(mcpClient.discoverTools).toHaveBeenCalledTimes(1);
+
+    // Background unknown-health refresh probes only the reachable service.
+    // (Reset health: the successful probe above already marked Linear healthy.)
+    await db.updateServiceStatus(docmost.id, false, 'unknown');
+    await db.updateServiceStatus(linear.id, false, 'unknown');
+    mcpClient.discoverTools.mockClear();
+    await skippedManager.refreshUnknownServiceHealth();
+    const probedIds = mcpClient.discoverTools.mock.calls.map(
+      (call) => (call[0] as { id: string }).id,
+    );
+    expect(probedIds).not.toContain(docmost.id);
+    expect(probedIds).toContain(linear.id);
+
+    // Tool calls fail fast without touching the client; other services call.
+    const skippedCall = await skippedManager.callServiceTool({
+      serviceId: docmost.id,
+      toolName: 'list_pages',
+      arguments: {},
+    });
+    expect(skippedCall.success).toBe(false);
+    expect(skippedCall.error).toBe(
+      'Service "DocMost" is not loaded on this host (host-services.json)',
+    );
+    expect(mcpClient.callTool).not.toHaveBeenCalled();
+
+    const okCall = await skippedManager.callServiceTool({
+      serviceId: linear.id,
+      toolName: 'list_issues',
+      arguments: {},
+    });
+    expect(okCall.success).toBe(true);
+    expect(mcpClient.callTool).toHaveBeenCalledTimes(1);
+  });
+
+  it('flags skipped services hostSkipped:true on reads and in GET /api/services', async () => {
+    const { db, docmost, linear, makeManager } = await setupServices();
+    const manager = makeManager(new Set([docmost.id]));
+
+    const all = await manager.getAllServices();
+    expect(all.find((s) => s.id === docmost.id)?.hostSkipped).toBe(true);
+    expect(all.find((s) => s.id === linear.id)?.hostSkipped).toBeUndefined();
+    expect((await manager.getService(docmost.id))?.hostSkipped).toBe(true);
+
+    const deck = await db.createDeck({ name: 'kite-planner' });
+    await db.addServiceToDeck({ deckId: deck.id, serviceId: docmost.id, position: 0 });
+    await db.addServiceToDeck({ deckId: deck.id, serviceId: linear.id, position: 1 });
+
+    const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const fastify = Fastify();
+    fastify.decorate('db', db);
+    fastify.decorate('serviceManager', manager);
+    fastify.decorate('trustedSessionStore', store);
+    fastify.decorate('broadcastServiceUpdate', () => {});
+    fastify.decorate('credentialManager', {
+      applySecretStatus: async (credentials: unknown[]) => credentials,
+    });
+    fastify.decorate('playbookManager', new PlaybookManager(db));
+    fastify.decorate('liveDisplayRegistry', { list: () => [] });
+    registerHttpPolicyHook(fastify);
+    await fastify.register(registerServiceRoutes, { prefix: '/api/services' });
+    await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
+    try {
+      const response = await fastify.inject({
+        method: 'GET',
+        url: '/api/services',
+        headers: dashboardAuthHeaders(store),
+      });
+      expect(response.statusCode).toBe(200);
+      const data = response.json().data as Service[];
+      expect(data.find((s) => s.id === docmost.id)?.hostSkipped).toBe(true);
+      expect(data.find((s) => s.id === linear.id)?.hostSkipped).toBeUndefined();
+
+      // Session-facing deck read omits the skipped service entirely.
+      const scoped = await fastify.inject({
+        method: 'GET',
+        url: '/api/scope/deck',
+        headers: agentSessionHeaders(db, deck.id),
+      });
+      expect(scoped.statusCode).toBe(200);
+      const scopedServiceIds = (
+        scoped.json().data.services as Array<{ id: string }>
+      ).map((s) => s.id);
+      expect(scopedServiceIds).toEqual([linear.id]);
+    } finally {
+      await fastify.close();
+    }
+  });
+});
+
+function makeUnhealthyService(overrides: Partial<Service> & { id: string }): Service {
+  return {
+    name: overrides.id,
+    type: 'mcp',
+    url: 'https://example.com/mcp',
+    health: 'unhealthy',
+    cardColor: '#000000',
+    isConnected: false,
+    registeredAt: new Date(0).toISOString(),
+    updatedAt: new Date(0).toISOString(),
+    ...overrides,
+  };
+}
+
+describe('background loops skip host-skipped services (NOT-1114)', () => {
+  it('health re-probe never calls checkHealth for the skipped id', async () => {
+    const skipped = makeUnhealthyService({ id: 'svc-skip', hostSkipped: true });
+    const normal = makeUnhealthyService({ id: 'svc-ok' });
+    let tickCallback: (() => Promise<void>) | undefined;
+    const clock = {
+      now: () => 0,
+      setInterval: (cb: () => void) => {
+        tickCallback = cb as () => Promise<void>;
+        return { unref: vi.fn() };
+      },
+      clearInterval: vi.fn(),
+    };
+    const checkHealth = vi.fn(async () => ({
+      success: true as const,
+      health: 'healthy',
+      isConnected: true,
+    }));
+    const stop = startHealthReprobe(
+      {
+        listServices: async () => [skipped, normal],
+        checkHealth,
+        broadcast: vi.fn(),
+        isHostSkipped: (id) => id === 'svc-skip',
+      },
+      { clock: clock as never },
+    );
+    try {
+      expect(tickCallback).toBeDefined();
+      await tickCallback!();
+      expect(checkHealth.mock.calls.map(([id]) => id)).toEqual(['svc-ok']);
+    } finally {
+      stop();
+    }
+  });
+
+  it('OAuth background refresh never refreshes the skipped id', async () => {
+    const googleUrl = 'https://gmailmcp.googleapis.com/mcp/v1';
+    const skipped = makeUnhealthyService({
+      id: 'svc-skip',
+      name: 'Skipped Gmail',
+      url: googleUrl,
+      hostSkipped: true,
+    });
+    const normal = makeUnhealthyService({
+      id: 'svc-ok',
+      name: 'Gmail',
+      url: googleUrl,
+    });
+    const refresh = vi.fn(async () => ({}));
+    const stop = startOAuthBackgroundRefresh({
+      listServices: async () => [skipped, normal],
+      getTokenBundle: async () => ({
+        refreshToken: 'refresh-1',
+        expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      }),
+      refresh,
+      isRefreshRejected: async () => false,
+      getAuthState: async () => ({ authState: 'ok' as const }),
+      invalidateClient: vi.fn(),
+      onRefreshRejected: vi.fn(),
+      isHostSkipped: (id) => id === 'svc-skip',
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(refresh).toHaveBeenCalledTimes(1);
+      });
+      expect(refresh.mock.calls[0][0]).toBe('svc-ok');
+    } finally {
+      stop();
+    }
+  });
+});

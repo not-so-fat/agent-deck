@@ -62,7 +62,7 @@ export async function registerScopeRoutes(fastify: FastifyInstance) {
       // NOT-1114: services this host skips (host-services.json) stay on the
       // deck and in the shared store, but never reach a session.
       const services = scoped.services.filter(
-        (service) => !fastify.serviceManager.isHostSkipped?.(service.id),
+        (service) => !fastify.serviceManager?.isHostSkipped?.(service.id),
       );
 
       return reply.send({

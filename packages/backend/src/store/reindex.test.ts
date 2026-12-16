@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import Fastify from 'fastify';
 import Database from 'better-sqlite3';
 import { OPERATING_INSTRUCTIONS_MAX_LENGTH } from '@agent-deck/shared';
 import { DatabaseManager, STORE_CONTENT_HASH } from '../models/database';
@@ -12,6 +14,13 @@ import { migrateSqliteToStore } from './migrate';
 import { storePaths } from './paths';
 import { readLastReindex, reindexStoreToSqlite } from './reindex';
 import { FileStoreWriter } from './writer';
+import { ensureStoreReady } from './startup';
+import { loadHostServices } from '../services/host-services';
+import { ServiceManager } from '../services/service-manager';
+import { registerDeckRoutes } from '../routes/decks';
+import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
+import { TrustedSessionStore } from '../trusted-session/store';
+import { dashboardAuthHeaders } from '../test/auth-fixtures';
 
 // Hashing the store tree walks nested directories that the card readers skip, so
 // it can reject on its own (an unreadable directory, a file removed mid-walk).
@@ -677,5 +686,106 @@ describe('reindexStoreToSqlite', () => {
       name: 'Legacy',
       operatingInstructions: '',
     });
+  });
+
+  it('NOT-1114: host-services selection leaves the skipped card and deck files byte-identical', async () => {
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ad-reindex-'));
+    homes.push(home);
+    const database = new DatabaseManager(path.join(home, 'agent_deck.db'));
+    databases.add(database);
+
+    const skipped = await database.createService({
+      name: 'DocMost',
+      type: 'mcp',
+      url: 'https://docmost.internal.example.com/mcp',
+    });
+    const other = await database.createService({
+      name: 'Linear',
+      type: 'mcp',
+      url: 'https://mcp.linear.app/mcp',
+    });
+    const deck = await database.createDeck({ name: 'Development' });
+    await database.addServiceToDeck({
+      deckId: deck.id,
+      serviceId: skipped.id,
+      position: 0,
+    });
+    await migrateSqliteToStore(database, { home });
+
+    const paths = storePaths(home);
+    const skippedFile = path.join(paths.servicesDir, `${skipped.id}.json`);
+    const deckFile = path.join(paths.decksDir, `${deck.id}.md`);
+    const sha = async (file: string) =>
+      createHash('sha256').update(await fs.readFile(file)).digest('hex');
+    const skippedHashBefore = await sha(skippedFile);
+    const deckHashBefore = await sha(deckFile);
+
+    // Host-local selection beside agent_deck.db, outside the synced store.
+    await fs.writeFile(
+      path.join(home, 'host-services.json'),
+      `${JSON.stringify({ skipServices: [skipped.id] })}\n`,
+      'utf8',
+    );
+    const selection = await loadHostServices(home);
+    expect([...selection.skipIds]).toEqual([skipped.id]);
+
+    // Startup + reindex on this host must not rewrite either shared file.
+    await ensureStoreReady(database, { home });
+    const reindexed = await reindexStoreToSqlite(database, { home, force: true });
+    expect(reindexed.ok).toBe(true);
+    await expect(sha(skippedFile)).resolves.toBe(skippedHashBefore);
+    await expect(sha(deckFile)).resolves.toBe(deckHashBefore);
+
+    // Add/remove a *different* card through the API: the skipped card stays
+    // in the deck file and its own JSON is untouched.
+    const writer = new FileStoreWriter(home);
+    const serviceManager = new ServiceManager(
+      database,
+      { discoverTools: vi.fn(), callTool: vi.fn(), invalidateClient: vi.fn() } as never,
+      { discoverOAuth: vi.fn() } as never,
+      { set: vi.fn(), get: vi.fn() } as never,
+      undefined,
+      writer,
+      undefined,
+      selection.skipIds,
+    );
+    const trustedStore = new TrustedSessionStore(database.getSqliteDatabase());
+    const fastify = Fastify();
+    fastify.decorate('db', database);
+    fastify.decorate('serviceManager', serviceManager);
+    fastify.decorate('trustedSessionStore', trustedStore);
+    fastify.decorate('credentialManager', {
+      applySecretStatus: async (credentials: unknown[]) => credentials,
+    });
+    fastify.decorate('serviceHeaderVault', undefined);
+    fastify.decorate('broadcastDeckUpdate', () => {});
+    registerHttpPolicyHook(fastify);
+    await fastify.register(registerDeckRoutes, {
+      prefix: '/api/decks',
+      storeWriter: writer,
+    });
+    try {
+      const headers = dashboardAuthHeaders(trustedStore);
+      const added = await fastify.inject({
+        method: 'POST',
+        url: `/api/decks/${deck.id}/services`,
+        headers,
+        payload: { serviceId: other.id },
+      });
+      expect(added.statusCode).toBe(200);
+      const removed = await fastify.inject({
+        method: 'DELETE',
+        url: `/api/decks/${deck.id}/services`,
+        headers,
+        payload: { serviceId: other.id },
+      });
+      expect(removed.statusCode).toBe(200);
+    } finally {
+      await fastify.close();
+    }
+
+    const deckAfter = parseDeckMarkdown(await fs.readFile(deckFile, 'utf8'));
+    expect(deckAfter.serviceIds).toEqual([skipped.id]);
+    await expect(sha(skippedFile)).resolves.toBe(skippedHashBefore);
   });
 });

@@ -27,6 +27,32 @@ The image fixes `AGENT_DECK_HOME=/data`. The MCP role additionally uses
 `AGENT_DECK_BACKEND_URL=http://backend:8000`; that control hop is service-network-only and
 must not be routed over the public internet.
 
+## Host-local service selection (`host-services.json`, NOT-1114)
+
+The service and deck cards in `/data/services` and `/data/decks` are shared across hosts
+(for example, synced through Git). Some cards are only reachable from one host — a
+VPN-only service, say. A host that cannot reach a card names it in a host-local file,
+`<AGENT_DECK_HOME>/host-services.json` (beside `agent_deck.db`, outside the synced store
+directories):
+
+```json
+{ "skipServices": ["<service id>", "..."] }
+```
+
+The backend reads the file once at startup; restart the backend to apply a change (there
+is no hot reload). A listed service stays parsed and indexed — deck membership, reindex,
+and export are unchanged, and this host never rewrites its card or deck files because of
+the selection — but the host makes no probe, re-probe, OAuth refresh, or tool-discovery
+call to it, sessions never see it in their service lists, and `call_service_tool` on it
+fails fast with a "not loaded on this host" error. `GET /api/services` still returns the
+card, with `hostSkipped: true`, and startup logs one line naming the skipped services.
+
+The file is never synced: keep it only on the host that needs it, and do not commit it to
+the shared store. (It also never enters the store content hash, so editing it does not
+trigger a reindex.) A missing file loads every service. A malformed file, or an unknown
+service id, logs a warning and the backend still starts — a malformed file loads every
+service, and unknown ids are ignored.
+
 ## Docker Compose on a VPS
 
 Install Docker Engine with the Compose plugin, clone this repository, and check out the release
