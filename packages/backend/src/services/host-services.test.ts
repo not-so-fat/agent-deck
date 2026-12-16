@@ -7,6 +7,8 @@ import type { Service } from '@agent-deck/shared';
 
 import { DatabaseManager } from '../models/database';
 import { PlaybookManager } from '../playbooks/playbook-manager';
+import mcpRoutes from '../routes/mcp';
+import { registerOAuthRoutes } from '../routes/oauth';
 import { registerScopeRoutes } from '../routes/scope';
 import { registerServiceRoutes } from '../routes/services';
 import { agentSessionHeaders, dashboardAuthHeaders } from '../test/auth-fixtures';
@@ -135,6 +137,20 @@ describe('host-services.json loader (NOT-1114)', () => {
     expect(badShape.skipIds.size).toBe(0);
     expect(badShape.malformed).toBe(true);
     expect(warn).toHaveBeenCalledTimes(2);
+
+    // NOT-1114 repair: a missing or misspelled `skipServices` key is
+    // malformed (warn + load every service), not a valid empty selection.
+    for (const [label, content] of [
+      ['empty object', {}],
+      ['misspelled key', { skipService: ['a-id'] }],
+    ] as const) {
+      const home = await tempHome();
+      await fs.writeFile(hostServicesPath(home), JSON.stringify(content), 'utf8');
+      const result = await loadHostServices(home, { warn });
+      expect(result.skipIds.size, label).toBe(0);
+      expect(result.malformed, label).toBe(true);
+    }
+    expect(warn).toHaveBeenCalledTimes(4);
 
     const goodHome = await tempHome();
     await fs.writeFile(
@@ -276,6 +292,95 @@ describe('ServiceManager with a host-skipped service (NOT-1114)', () => {
       ).map((s) => s.id);
       expect(scopedServiceIds).toEqual([linear.id]);
     } finally {
+      await fastify.close();
+    }
+  });
+});
+
+describe('ID-aware routes enforce the skip (NOT-1114 repair)', () => {
+  it('status/discover/setup and URL-keyed MCP discovery make no network call for the skipped id', async () => {
+    const { db, docmost, linear, mcpClient } = await setupServices();
+    const oauthManager = {
+      discoverOAuth: vi.fn(async () => ({ hasOAuth: false })),
+      getOAuthAuthState: vi.fn(async () => ({ authState: 'ok' as const })),
+      hasOAuthTokens: vi.fn(async () => true),
+      hasRefreshToken: vi.fn(async () => true),
+      getValidAccessToken: vi.fn(async () => 'token-1'),
+      isTokenExpired: vi.fn(async () => false),
+    };
+    const manager = new ServiceManager(
+      db,
+      mcpClient as never,
+      oauthManager as never,
+      { set: vi.fn(), get: vi.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      new Set([docmost.id]),
+    );
+
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('network must not be called for a host-skipped service');
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const fastify = Fastify();
+    fastify.decorate('db', db);
+    fastify.decorate('serviceManager', manager);
+    fastify.decorate('oauthManager', oauthManager as never);
+    fastify.decorate('oauthClientSecretVault', { set: vi.fn(), get: vi.fn() } as never);
+    fastify.decorate('storeWriter', {} as never);
+    await fastify.register(registerOAuthRoutes, { prefix: '/api/oauth' });
+    await fastify.register(mcpRoutes, { prefix: '/api/mcp' });
+    try {
+      // OAuth status answers from local state without refreshing a token.
+      const status = await fastify.inject({
+        method: 'GET',
+        url: `/api/oauth/${docmost.id}/status`,
+      });
+      expect(status.statusCode).toBe(200);
+      expect(status.json().data.hostSkipped).toBe(true);
+      expect(oauthManager.getValidAccessToken).not.toHaveBeenCalled();
+
+      // OAuth discovery and setup fail fast naming the file.
+      for (const url of [`/api/oauth/${docmost.id}/discover`, `/api/oauth/${docmost.id}/setup`]) {
+        const res = await fastify.inject({ method: 'GET', url });
+        expect(res.statusCode, url).toBe(400);
+        expect(res.json().error).toBe(
+          'Service "DocMost" is not loaded on this host (host-services.json)',
+        );
+      }
+      expect(oauthManager.discoverOAuth).not.toHaveBeenCalled();
+
+      // The URL-keyed MCP discovery route (details modal) also fails fast.
+      const discovered = await fastify.inject({
+        method: 'POST',
+        url: '/api/mcp/discover',
+        payload: { url: docmost.url },
+      });
+      expect(discovered.statusCode).toBe(400);
+      expect(discovered.json().error).toBe(
+        'Service "DocMost" is not loaded on this host (host-services.json)',
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Control: a non-skipped service behaves exactly as before.
+      const okStatus = await fastify.inject({
+        method: 'GET',
+        url: `/api/oauth/${linear.id}/status`,
+      });
+      expect(okStatus.statusCode).toBe(200);
+      expect(okStatus.json().data.hostSkipped).toBeUndefined();
+      expect(oauthManager.getValidAccessToken).toHaveBeenCalledTimes(1);
+
+      const okDiscover = await fastify.inject({
+        method: 'GET',
+        url: `/api/oauth/${linear.id}/discover`,
+      });
+      expect(okDiscover.statusCode).toBe(200);
+      expect(oauthManager.discoverOAuth).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
       await fastify.close();
     }
   });

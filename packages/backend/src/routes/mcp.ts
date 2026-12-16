@@ -4,6 +4,7 @@ import { MCPDiscoveryService } from '../services/mcp-discovery-service';
 import { ApiResponse } from '@agent-deck/shared';
 import { resolveMcpEndpoint } from '../mcp-endpoint';
 import { guardedFetch } from '../lib/destination-guard';
+import { hostSkippedErrorMessage } from '../services/host-services';
 
 // OAuth discovery functions
 async function extractUrlsFromWWWAuthenticate(headerValue: string): Promise<string[]> {
@@ -173,7 +174,23 @@ export default async function mcpRoutes(fastify: FastifyInstance) {
   fastify.post<{ Body: DiscoverMCPRequestType }>('/discover', async (request, reply) => {
     try {
       const { url } = request.body;
-      
+
+      // NOT-1114 repair: this route is URL-keyed (the details modal posts
+      // the open card's URL), so match it against this host's skipped
+      // services and fail fast instead of probing a service this host
+      // cannot reach. Unknown URLs (e.g. add-service flow) proceed as before.
+      const skippedService = (
+        await fastify.serviceManager?.getAllServices()
+      )?.find((service) => service.hostSkipped && service.url === url);
+      if (skippedService) {
+        const skippedResponse: ApiResponse = {
+          success: false,
+          error: hostSkippedErrorMessage(skippedService.name),
+          data: { hostSkipped: true },
+        };
+        return reply.status(400).send(skippedResponse);
+      }
+
       fastify.log.info(`🔍 Discovering MCP server: ${url}`);
       
       // Use the new discovery service

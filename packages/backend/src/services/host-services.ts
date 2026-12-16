@@ -36,7 +36,11 @@ function parseSkipServices(raw: unknown): string[] | null {
   }
   const value = (raw as { skipServices?: unknown }).skipServices;
   if (value === undefined) {
-    return [];
+    // NOT-1114 repair: a missing/misspelled `skipServices` key (`{}` or
+    // `{"skipService": [...]}`) is malformed, not a valid empty selection —
+    // warn and load every service instead of silently probing the services
+    // the operator meant to skip.
+    return null;
   }
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
     return null;
