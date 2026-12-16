@@ -787,5 +787,8 @@ describe('reindexStoreToSqlite', () => {
     const deckAfter = parseDeckMarkdown(await fs.readFile(deckFile, 'utf8'));
     expect(deckAfter.serviceIds).toEqual([skipped.id]);
     await expect(sha(skippedFile)).resolves.toBe(skippedHashBefore);
+    // Adding then removing a different card leaves the deck file byte-identical:
+    // no metadata or serialization churn from this host's skip selection.
+    await expect(sha(deckFile)).resolves.toBe(deckHashBefore);
   });
 });
