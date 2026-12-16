@@ -68,6 +68,8 @@ interface APIService {
   registeredAt: string;
   updatedAt: string;
   headers?: Record<string, any>;
+  /** NOT-1114: host-local skip (host-services.json) — no automatic network queries. */
+  hostSkipped?: boolean;
   localCommand?: string;
   localArgs?: string[];
   localEnv?: Record<string, string>;
@@ -169,6 +171,14 @@ export default function ServiceDetailsModal({
   // Ensure we have a valid service before running queries
   const hasValidService = Boolean(apiService && apiService.id && apiService.url);
 
+  // NOT-1114 repair: a host-skipped card (host-services.json) must not fire
+  // any automatic network query on open — no MCP discovery, no OAuth status
+  // polling (whose backend read refreshes expired tokens), no tool
+  // discovery, no A2A manifest/health probe, and no OAuth connect panel
+  // (which auto-fetches setup on mount). The backend routes enforce the
+  // same skip for direct API callers.
+  const isHostSkipped = apiService?.hostSkipped === true;
+
   // Query for MCP discovery analysis
   const { data: mcpDiscoveryData, isLoading: mcpDiscoveryLoading, error: mcpDiscoveryError, refetch: refetchMcpDiscovery } = useQuery({
     queryKey: ['/api/mcp/discover', apiService?.url],
@@ -187,7 +197,7 @@ export default function ServiceDetailsModal({
         throw error;
       }
     },
-    enabled: hasValidService && apiService.type === 'mcp' && isOpen,
+    enabled: hasValidService && apiService.type === 'mcp' && isOpen && !isHostSkipped,
     staleTime: 0, // Always fetch fresh data for discovery
     gcTime: 2 * 60 * 1000, // 2 minutes cache time
   });
@@ -227,6 +237,7 @@ export default function ServiceDetailsModal({
       hasValidService &&
       apiService.type === 'mcp' &&
       isOpen &&
+      !isHostSkipped &&
       (isGoogleCard || oauthRequired),
     refetchInterval: (query) => {
       const data = query.state.data;
@@ -262,6 +273,11 @@ export default function ServiceDetailsModal({
     status: OAuthUiStatus;
     message: string | null;
   } => {
+    // NOT-1114 repair: a skipped card never drives OAuth UI from a probe or
+    // status read this host must not make.
+    if (isHostSkipped) {
+      return { status: 'not_required', message: null };
+    }
     // Non-Google cards keep the exact pre-NOT-655 probe-gated view: when the
     // probe does not require OAuth there is nothing to show, whatever the
     // vault-backed status fields say.
@@ -404,13 +420,13 @@ export default function ServiceDetailsModal({
         throw error;
       }
     },
-    enabled: hasValidService && (apiService.type === 'mcp' || apiService.type === 'local-mcp') && isOpen && (apiService.type === 'local-mcp' || isOAuthUsable(oauthStatus.status)),
+    enabled: hasValidService && (apiService.type === 'mcp' || apiService.type === 'local-mcp') && isOpen && !isHostSkipped && (apiService.type === 'local-mcp' || isOAuthUsable(oauthStatus.status)),
     staleTime: 0,
     gcTime: 2 * 60 * 1000,
   });
 
   useEffect(() => {
-    if (!isOpen || !apiService?.id) {
+    if (!isOpen || !apiService?.id || isHostSkipped) {
       return;
     }
     if (apiService.type !== 'mcp' && apiService.type !== 'local-mcp') {
@@ -445,10 +461,10 @@ export default function ServiceDetailsModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, apiService?.id, apiService?.type, mcpToolsLoading, mcpToolsError, oauthStatus.status, queryClient]);
+  }, [isOpen, apiService?.id, apiService?.type, mcpToolsLoading, mcpToolsError, oauthStatus.status, queryClient, isHostSkipped]);
 
   useEffect(() => {
-    if (!isOpen || !apiService?.id || apiService.type !== 'a2a') {
+    if (!isOpen || !apiService?.id || apiService.type !== 'a2a' || isHostSkipped) {
       return;
     }
 
@@ -473,7 +489,7 @@ export default function ServiceDetailsModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, apiService?.id, apiService?.type, queryClient]);
+  }, [isOpen, apiService?.id, apiService?.type, queryClient, isHostSkipped]);
 
   console.log('MCP Tools Query Debug:', {
     hasValidService,
@@ -494,7 +510,7 @@ export default function ServiceDetailsModal({
       const responseText = await response.text();
       return JSON.parse(responseText);
     },
-    enabled: hasValidService && apiService.type === 'a2a' && isOpen,
+    enabled: hasValidService && apiService.type === 'a2a' && isOpen && !isHostSkipped,
     staleTime: 0, // Always fetch fresh data for manifest
     gcTime: 2 * 60 * 1000, // 2 minutes cache time
   });
@@ -549,7 +565,7 @@ export default function ServiceDetailsModal({
 
   // Refresh service data after OAuth completes (status query polls until authenticated)
   useEffect(() => {
-    if (!isOpen || !apiService?.id) {
+    if (!isOpen || !apiService?.id || isHostSkipped) {
       oauthCompletionHandled.current = false;
       return;
     }
@@ -591,7 +607,7 @@ export default function ServiceDetailsModal({
     };
 
     void refreshAfterOAuth();
-  }, [oauthStatusData?.authenticated, isOpen, apiService?.id]);
+  }, [oauthStatusData?.authenticated, isOpen, apiService?.id, isHostSkipped]);
 
   const getServiceIcon = () => {
     return service?.type === 'mcp' ? <Database className="w-6 h-6" /> : <Brain className="w-6 h-6" />;
@@ -1268,7 +1284,7 @@ export default function ServiceDetailsModal({
             )}
 
             {/* OAuth not required — still show preset setup guide (e.g. Draw.io) */}
-            {service?.type === 'mcp' && oauthStatus.status === 'not_required' && apiService?.id && (
+            {service?.type === 'mcp' && oauthStatus.status === 'not_required' && apiService?.id && !isHostSkipped && (
               <div
                 ref={connectSectionRef}
                 tabIndex={-1}
@@ -1305,7 +1321,7 @@ export default function ServiceDetailsModal({
                     : 'This MCP server requires OAuth authentication to access its tools. Please authenticate to continue.'
                   }</p>
                   
-                  {apiService?.id && (
+                  {apiService?.id && !isHostSkipped && (
                     <OAuthConnectPanel
                       serviceId={apiService.id}
                       onConnected={() => void refetchOAuthStatus()}
