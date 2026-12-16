@@ -147,7 +147,9 @@ export async function createServer(options: CreateServerOptions = {}) {
     credentialManager,
     storeWriter,
     serviceHeaderVault,
-    hostSelection.skipIds,
+    // Only resolved known ids reach runtime: ids warned as unknown above are
+    // ignored for this process's lifetime, even if such a service appears later.
+    new Set(hostSkippedKnown.map((service) => service.id)),
   );
   void serviceManager.backfillMissingIcons();
   // NOT-653: after the startup reindex, restore Google OAuth client config

@@ -10,6 +10,7 @@ import { PlaybookManager } from '../playbooks/playbook-manager';
 import { registerScopeRoutes } from '../routes/scope';
 import { registerServiceRoutes } from '../routes/services';
 import { agentSessionHeaders, dashboardAuthHeaders } from '../test/auth-fixtures';
+import { createServer } from '../server/index';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 vi.mock('./icon-resolver', async (importOriginal) => {
@@ -364,6 +365,49 @@ describe('background loops skip host-skipped services (NOT-1114)', () => {
       expect(refresh.mock.calls[0][0]).toBe('svc-ok');
     } finally {
       stop();
+    }
+  });
+});
+
+describe('server wiring for unknown ids (NOT-1114)', () => {
+  it('warns an unknown id as ignored and never skips it at runtime, while a known id is skipped', async () => {
+    const home = await tempHome();
+    const originalHome = process.env.AGENT_DECK_HOME;
+    process.env.AGENT_DECK_HOME = home;
+    try {
+      // First boot seeds the default services into this temp home.
+      const seeded = await createServer({ logger: false });
+      const [service] = await seeded.db.getAllServices();
+      expect(service).toBeDefined();
+      await seeded.close();
+
+      await fs.writeFile(
+        hostServicesPath(home),
+        `${JSON.stringify({ skipServices: [service.id, 'unknown-service-id'] })}\n`,
+        'utf8',
+      );
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const app = await createServer({ logger: false });
+      try {
+        // The known id is effective; the warned-as-ignored unknown id is not,
+        // so it would not be skipped if such a service appeared later.
+        expect(app.serviceManager.isHostSkipped(service.id)).toBe(true);
+        expect(app.serviceManager.isHostSkipped('unknown-service-id')).toBe(false);
+        const warned = warn.mock.calls.map((call) => String(call[0]));
+        expect(
+          warned.some(
+            (line) => line.includes('unknown-service-id') && line.includes('ignored'),
+          ),
+        ).toBe(true);
+      } finally {
+        await app.close();
+      }
+    } finally {
+      if (originalHome === undefined) {
+        delete process.env.AGENT_DECK_HOME;
+      } else {
+        process.env.AGENT_DECK_HOME = originalHome;
+      }
     }
   });
 });
