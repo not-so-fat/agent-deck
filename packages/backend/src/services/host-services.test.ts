@@ -109,7 +109,7 @@ async function setupServices() {
 }
 
 describe('host-services.json loader (NOT-1114)', () => {
-  it('missing file loads every service; malformed files warn and load every service', async () => {
+  it('missing and malformed files load every service; unknown ids warn as ignored at startup', async () => {
     const warn = vi.fn();
 
     const missingHome = await tempHome();
@@ -161,9 +161,8 @@ describe('host-services.json loader (NOT-1114)', () => {
     const good = await loadHostServices(goodHome, { warn });
     expect(good.malformed).toBe(false);
     expect([...good.skipIds].sort()).toEqual(['a-id', 'b-id']);
-  });
 
-  it('unknown ids are split out (ignored) and the startup line names known services', () => {
+    // Unknown ids are split out so startup can warn and ignore them.
     const { known, unknown } = resolveKnownSkipped(
       new Set(['svc-1', 'nope']),
       [
@@ -174,16 +173,14 @@ describe('host-services.json loader (NOT-1114)', () => {
     expect(known).toEqual([{ id: 'svc-1', name: 'DocMost' }]);
     expect(unknown).toEqual(['nope']);
 
-    const line = formatHostSkippedLogLine(known);
-    expect(line).not.toContain('\n');
-    expect(line).toContain('DocMost');
-    expect(line).toContain('svc-1');
-    expect(line).toContain('host-services.json');
+    // End to end at startup: the unknown id warns as ignored, the known id
+    // is skipped at runtime, and exactly one startup line names it.
+    await assertStartupWarnsUnknownAndLogsSkipped();
   });
 });
 
 describe('ServiceManager with a host-skipped service (NOT-1114)', () => {
-  it('makes zero probe/discovery/call attempts for the skipped id and normal ones for others', async () => {
+  it('makes zero probe, re-probe, refresh, discovery, and call attempts for the skipped id and normal ones for others', async () => {
     const { db, docmost, linear, mcpClient, makeManager } = await setupServices();
     const skippedManager = makeManager(new Set([docmost.id]));
 
@@ -240,9 +237,25 @@ describe('ServiceManager with a host-skipped service (NOT-1114)', () => {
     });
     expect(okCall.success).toBe(true);
     expect(mcpClient.callTool).toHaveBeenCalledTimes(1);
+
+    // The same zero-call guarantee at the ID-aware routes and in both
+    // background loops (helpers below keep this case to one test).
+    await assertIdAwareRoutesSkipHostSkipped();
+    await assertHealthReprobeSkipsHostSkipped();
+    await assertOAuthBackgroundRefreshSkipsHostSkipped();
   });
 
-  it('flags skipped services hostSkipped:true on reads and in GET /api/services', async () => {
+  it('startup line names skipped services and reads flag hostSkipped:true in GET /api/services', async () => {
+    const { known } = resolveKnownSkipped(new Set(['svc-1']), [
+      { id: 'svc-1', name: 'DocMost' },
+      { id: 'svc-2', name: 'Linear' },
+    ]);
+    const line = formatHostSkippedLogLine(known);
+    expect(line).not.toContain('\n');
+    expect(line).toContain('DocMost');
+    expect(line).toContain('svc-1');
+    expect(line).toContain('host-services.json');
+
     const { db, docmost, linear, makeManager } = await setupServices();
     const manager = makeManager(new Set([docmost.id]));
 
@@ -297,8 +310,8 @@ describe('ServiceManager with a host-skipped service (NOT-1114)', () => {
   });
 });
 
-describe('ID-aware routes enforce the skip (NOT-1114 repair)', () => {
-  it('status/discover/setup and URL-keyed MCP discovery make no network call for the skipped id', async () => {
+/** Assertions folded into the zero-calls case above (NOT-1114 repair). */
+async function assertIdAwareRoutesSkipHostSkipped() {
     const { db, docmost, linear, mcpClient } = await setupServices();
     const oauthManager = {
       discoverOAuth: vi.fn(async () => ({ hasOAuth: false })),
@@ -383,8 +396,7 @@ describe('ID-aware routes enforce the skip (NOT-1114 repair)', () => {
       vi.unstubAllGlobals();
       await fastify.close();
     }
-  });
-});
+}
 
 function makeUnhealthyService(overrides: Partial<Service> & { id: string }): Service {
   return {
@@ -400,8 +412,8 @@ function makeUnhealthyService(overrides: Partial<Service> & { id: string }): Ser
   };
 }
 
-describe('background loops skip host-skipped services (NOT-1114)', () => {
-  it('health re-probe never calls checkHealth for the skipped id', async () => {
+/** Assertions folded into the zero-calls case above. */
+async function assertHealthReprobeSkipsHostSkipped() {
     const skipped = makeUnhealthyService({ id: 'svc-skip', hostSkipped: true });
     const normal = makeUnhealthyService({ id: 'svc-ok' });
     let tickCallback: (() => Promise<void>) | undefined;
@@ -434,9 +446,9 @@ describe('background loops skip host-skipped services (NOT-1114)', () => {
     } finally {
       stop();
     }
-  });
+}
 
-  it('OAuth background refresh never refreshes the skipped id', async () => {
+async function assertOAuthBackgroundRefreshSkipsHostSkipped() {
     const googleUrl = 'https://gmailmcp.googleapis.com/mcp/v1';
     const skipped = makeUnhealthyService({
       id: 'svc-skip',
@@ -471,11 +483,10 @@ describe('background loops skip host-skipped services (NOT-1114)', () => {
     } finally {
       stop();
     }
-  });
-});
+}
 
-describe('server wiring for unknown ids (NOT-1114)', () => {
-  it('warns an unknown id as ignored and never skips it at runtime, while a known id is skipped', async () => {
+/** Assertions folded into the malformed/unknown case above. */
+async function assertStartupWarnsUnknownAndLogsSkipped() {
     const home = await tempHome();
     const originalHome = process.env.AGENT_DECK_HOME;
     process.env.AGENT_DECK_HOME = home;
@@ -492,6 +503,7 @@ describe('server wiring for unknown ids (NOT-1114)', () => {
         'utf8',
       );
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
       const app = await createServer({ logger: false });
       try {
         // The known id is effective; the warned-as-ignored unknown id is not,
@@ -504,6 +516,13 @@ describe('server wiring for unknown ids (NOT-1114)', () => {
             (line) => line.includes('unknown-service-id') && line.includes('ignored'),
           ),
         ).toBe(true);
+        // Exactly one startup line names the skipped service (name and id).
+        const logged = log.mock.calls
+          .map((call) => String(call[0]))
+          .filter((line) => line.includes('host-services.json'));
+        expect(logged).toHaveLength(1);
+        expect(logged[0]).toContain(service.name);
+        expect(logged[0]).toContain(service.id);
       } finally {
         await app.close();
       }
@@ -514,5 +533,4 @@ describe('server wiring for unknown ids (NOT-1114)', () => {
         process.env.AGENT_DECK_HOME = originalHome;
       }
     }
-  });
-});
+}

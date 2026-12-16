@@ -28,6 +28,7 @@ import { OAuthManager } from '../services/oauth-manager';
 import {
   GOOGLE_OAUTH_AUTHORIZATION_URL,
   GOOGLE_OAUTH_TOKEN_URL,
+  healGoogleOAuthConfigForService,
 } from '../services/google-oauth-config';
 
 // Hashing the store tree walks nested directories that the card readers skip, so
@@ -808,6 +809,25 @@ describe('reindexStoreToSqlite', () => {
       oauthAuthorizationUrl: GOOGLE_OAUTH_AUTHORIZATION_URL,
       oauthTokenUrl: GOOGLE_OAUTH_TOKEN_URL,
     });
+
+    // The per-service heal is guarded too, directly and via the manager's
+    // constructor predicate with no call-site options (the startup path in
+    // server/index.ts goes through the manager).
+    const direct = await healGoogleOAuthConfigForService(
+      database,
+      clientSecrets,
+      skippedGoogle.id,
+      { storeWriter: new FileStoreWriter(home), isHostSkipped },
+    );
+    expect(direct.healed).toBe(false);
+    await expect(oauthManager.healMissingGoogleOAuthConfigs()).resolves.toEqual({
+      healed: 0,
+      ids: [],
+    });
+    await expect(sha(skippedGoogleFile)).resolves.toBe(skippedGoogleHashBefore);
+    await expect(clientSecrets.get(skippedGoogle.id)).resolves.toBe(
+      'skipped-own-secret',
+    );
 
     // Add/remove a *different* card through the API: the skipped card stays
     // in the deck file and its own JSON is untouched.
