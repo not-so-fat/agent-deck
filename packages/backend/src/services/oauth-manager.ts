@@ -19,6 +19,7 @@ import {
   healGoogleOAuthConfigForService,
   healMissingGoogleOAuthConfigs,
   isGoogleMcpServiceUrl,
+  type GoogleOAuthHealOptions,
   type GoogleOAuthStoreWriter,
 } from './google-oauth-config';
 import {
@@ -142,6 +143,9 @@ export class OAuthManager {
     private clientSecrets: OAuthClientSecretVault,
     private tokens: OAuthTokenVault,
     private storeWriter?: GoogleOAuthStoreWriter,
+    // NOT-1114: host-skipped services (host-services.json) are never healed
+    // on this host, so startup healing cannot rewrite their shared card.
+    private readonly isHostSkipped?: (serviceId: string) => boolean,
   ) {}
 
   async discoverOAuth(serviceUrl: string): Promise<OAuthDiscoveryResult> {
@@ -353,9 +357,12 @@ export class OAuthManager {
    * NOT-653 startup pass: restore Google OAuth client config wiped by an
    * earlier restart/reindex, before any refresh needs it.
    */
-  async healMissingGoogleOAuthConfigs(): Promise<{ healed: number; ids: string[] }> {
+  async healMissingGoogleOAuthConfigs(
+    opts: Pick<GoogleOAuthHealOptions, 'isHostSkipped'> = {},
+  ): Promise<{ healed: number; ids: string[] }> {
     return healMissingGoogleOAuthConfigs(this.db, this.clientSecrets, {
       storeWriter: this.storeWriter,
+      isHostSkipped: opts.isHostSkipped ?? this.isHostSkipped,
     });
   }
 
@@ -376,7 +383,7 @@ export class OAuthManager {
           this.db,
           this.clientSecrets,
           input.serviceId,
-          { storeWriter: this.storeWriter },
+          { storeWriter: this.storeWriter, isHostSkipped: this.isHostSkipped },
         );
         if (healed.service) {
           service = healed.service;

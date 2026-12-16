@@ -132,8 +132,16 @@ export async function createServer(options: CreateServerOptions = {}) {
   const oauthClientSecretVault = new OAuthClientSecretVault(secretStore, db);
   const oauthTokenVault = new OAuthTokenVault(secretStore, db);
   const serviceHeaderVault = new ServiceHeaderVault(secretStore);
+  const hostSkippedIds = new Set(hostSkippedKnown.map((service) => service.id));
   const storeWriter = new FileStoreWriter();
-  const oauthManager = new OAuthManager(db, oauthClientSecretVault, oauthTokenVault, storeWriter);
+  const oauthManager = new OAuthManager(
+    db,
+    oauthClientSecretVault,
+    oauthTokenVault,
+    storeWriter,
+    // NOT-1114: the startup Google heal must never rewrite a skipped card.
+    (serviceId) => hostSkippedIds.has(serviceId),
+  );
   const credentialManager = new CredentialManager(db, secretStore, undefined, storeWriter);
   const mcpClient = new MCPClientManager(
     (serviceId) => oauthManager.getValidAccessToken(serviceId),
@@ -149,7 +157,7 @@ export async function createServer(options: CreateServerOptions = {}) {
     serviceHeaderVault,
     // Only resolved known ids reach runtime: ids warned as unknown above are
     // ignored for this process's lifetime, even if such a service appears later.
-    new Set(hostSkippedKnown.map((service) => service.id)),
+    hostSkippedIds,
   );
   void serviceManager.backfillMissingIcons();
   // NOT-653: after the startup reindex, restore Google OAuth client config

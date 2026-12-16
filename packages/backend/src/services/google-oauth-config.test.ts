@@ -261,6 +261,79 @@ describe('Google OAuth config self-heal', () => {
     await expect(fs.access(path.join(home, 'services', `${donor.id}.json`))).rejects.toThrow();
   });
 
+  it('NOT-1114: leaves a host-skipped Google card byte-identical while healing siblings', async () => {
+    await seedDonor('docs-own-secret');
+    // Skipped card: stripped like seedStrippedDocsCard, but with its own
+    // unrelated secret — a heal would fill URLs/client ID, rewrite its file,
+    // and copy the donor secret over it. None of that may happen here.
+    const skipped = await db.createService({
+      name: 'Google (personal) (Docs MCP)',
+      type: 'mcp',
+      url: 'https://docsmcp.googleapis.com/mcp/v1',
+    });
+    await clientSecrets.set(skipped.id, 'skipped-own-secret');
+    await tokens.set(skipped.id, 'stale-access', 'docs-refresh-token');
+    const sibling = await db.createService({
+      name: 'Google Calendar (personal)',
+      type: 'mcp',
+      url: 'https://calendarmcp.googleapis.com/mcp/v1',
+    });
+    await clientSecrets.set(sibling.id, 'docs-own-secret');
+
+    // The shared card as synced from another host, byte for byte.
+    await fs.mkdir(path.join(home, 'services'), { recursive: true });
+    const skippedFile = path.join(home, 'services', `${skipped.id}.json`);
+    const originalBytes = `${JSON.stringify(
+      {
+        id: skipped.id,
+        name: skipped.name,
+        type: 'mcp',
+        url: skipped.url,
+      },
+      null,
+      2,
+    )}\n`;
+    await fs.writeFile(skippedFile, originalBytes, 'utf8');
+    const isHostSkipped = (id: string) => id === skipped.id;
+
+    const result = await healMissingGoogleOAuthConfigs(db, clientSecrets, {
+      storeWriter,
+      isHostSkipped,
+    });
+
+    expect(result).toEqual({ healed: 1, ids: [sibling.id] });
+    expect(await fs.readFile(skippedFile, 'utf8')).toBe(originalBytes);
+    expect(await db.getService(skipped.id)).toMatchObject({
+      oauthClientId: null,
+      oauthAuthorizationUrl: null,
+      oauthTokenUrl: null,
+    });
+    expect(await clientSecrets.get(skipped.id)).toBe('skipped-own-secret');
+    // The non-skipped sibling healed as before.
+    expect((await db.getService(sibling.id))?.oauthClientId).toBe('donor-client-id');
+
+    // The per-service heal is guarded too, directly and via OAuthManager
+    // (the startup path in server/index.ts goes through the manager).
+    const direct = await healGoogleOAuthConfigForService(db, clientSecrets, skipped.id, {
+      storeWriter,
+      isHostSkipped,
+    });
+    expect(direct.healed).toBe(false);
+    const managerWithSkip = new OAuthManager(
+      db,
+      clientSecrets,
+      tokens,
+      storeWriter,
+      isHostSkipped,
+    );
+    expect(await managerWithSkip.healMissingGoogleOAuthConfigs()).toEqual({
+      healed: 0,
+      ids: [],
+    });
+    expect(await fs.readFile(skippedFile, 'utf8')).toBe(originalBytes);
+    expect(await clientSecrets.get(skipped.id)).toBe('skipped-own-secret');
+  });
+
   it('still heals the URLs when no sibling donor exists', async () => {
     const docs = await seedStrippedDocsCard();
 
