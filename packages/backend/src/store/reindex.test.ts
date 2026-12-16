@@ -21,6 +21,14 @@ import { registerDeckRoutes } from '../routes/decks';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
+import { MemorySecretStore } from '../vault/secret-store';
+import { OAuthClientSecretVault } from '../vault/oauth-client-secret-vault';
+import { OAuthTokenVault } from '../vault/oauth-token-vault';
+import { OAuthManager } from '../services/oauth-manager';
+import {
+  GOOGLE_OAUTH_AUTHORIZATION_URL,
+  GOOGLE_OAUTH_TOKEN_URL,
+} from '../services/google-oauth-config';
 
 // Hashing the store tree walks nested directories that the card readers skip, so
 // it can reject on its own (an unreadable directory, a file removed mid-walk).
@@ -704,6 +712,29 @@ describe('reindexStoreToSqlite', () => {
       type: 'mcp',
       url: 'https://mcp.linear.app/mcp',
     });
+    // NOT-1114 repair: a stripped Google card (no OAuth URLs/client ID, as
+    // synced from a host where an earlier restart wiped them) is the card
+    // the startup Google heal would rewrite. The skipped one below must
+    // stay byte-identical; its equally stripped sibling must heal, proving
+    // the healer actually ran on this startup path.
+    const skippedGoogle = await database.createService({
+      name: 'Google (personal) (Docs MCP)',
+      type: 'mcp',
+      url: 'https://docsmcp.googleapis.com/mcp/v1',
+    });
+    const donor = await database.createService({
+      name: 'Gmail (personal)',
+      type: 'mcp',
+      url: 'https://gmailmcp.googleapis.com/mcp/v1',
+      oauthClientId: 'donor-client-id',
+      oauthAuthorizationUrl: GOOGLE_OAUTH_AUTHORIZATION_URL,
+      oauthTokenUrl: GOOGLE_OAUTH_TOKEN_URL,
+    });
+    const sibling = await database.createService({
+      name: 'Google Calendar (personal)',
+      type: 'mcp',
+      url: 'https://calendarmcp.googleapis.com/mcp/v1',
+    });
     const deck = await database.createDeck({ name: 'Development' });
     await database.addServiceToDeck({
       deckId: deck.id,
@@ -714,20 +745,24 @@ describe('reindexStoreToSqlite', () => {
 
     const paths = storePaths(home);
     const skippedFile = path.join(paths.servicesDir, `${skipped.id}.json`);
+    const skippedGoogleFile = path.join(paths.servicesDir, `${skippedGoogle.id}.json`);
+    const siblingFile = path.join(paths.servicesDir, `${sibling.id}.json`);
     const deckFile = path.join(paths.decksDir, `${deck.id}.md`);
     const sha = async (file: string) =>
       createHash('sha256').update(await fs.readFile(file)).digest('hex');
     const skippedHashBefore = await sha(skippedFile);
+    const skippedGoogleHashBefore = await sha(skippedGoogleFile);
+    const siblingHashBefore = await sha(siblingFile);
     const deckHashBefore = await sha(deckFile);
 
     // Host-local selection beside agent_deck.db, outside the synced store.
     await fs.writeFile(
       path.join(home, 'host-services.json'),
-      `${JSON.stringify({ skipServices: [skipped.id] })}\n`,
+      `${JSON.stringify({ skipServices: [skipped.id, skippedGoogle.id] })}\n`,
       'utf8',
     );
     const selection = await loadHostServices(home);
-    expect([...selection.skipIds]).toEqual([skipped.id]);
+    expect([...selection.skipIds]).toEqual([skipped.id, skippedGoogle.id]);
 
     // Startup + reindex on this host must not rewrite either shared file.
     await ensureStoreReady(database, { home });
@@ -735,6 +770,44 @@ describe('reindexStoreToSqlite', () => {
     expect(reindexed.ok).toBe(true);
     await expect(sha(skippedFile)).resolves.toBe(skippedHashBefore);
     await expect(sha(deckFile)).resolves.toBe(deckHashBefore);
+
+    // NOT-1114 repair: the startup Google OAuth heal (server/index.ts) must
+    // not rewrite the skipped stripped Google card either, while healing
+    // its equally stripped non-skipped sibling through the same call.
+    const secretStore = new MemorySecretStore();
+    const clientSecrets = new OAuthClientSecretVault(secretStore, database);
+    const tokens = new OAuthTokenVault(secretStore, database);
+    await clientSecrets.set(donor.id, 'shared-google-secret');
+    await clientSecrets.set(sibling.id, 'shared-google-secret');
+    await clientSecrets.set(skippedGoogle.id, 'skipped-own-secret');
+    const isHostSkipped = (id: string) => selection.skipIds.has(id);
+    const oauthManager = new OAuthManager(
+      database,
+      clientSecrets,
+      tokens,
+      new FileStoreWriter(home),
+      isHostSkipped,
+    );
+    const healed = await oauthManager.healMissingGoogleOAuthConfigs({
+      isHostSkipped,
+    });
+    expect(healed).toEqual({ healed: 1, ids: [sibling.id] });
+    await expect(sha(skippedGoogleFile)).resolves.toBe(skippedGoogleHashBefore);
+    await expect(database.getService(skippedGoogle.id)).resolves.toMatchObject({
+      oauthClientId: null,
+      oauthAuthorizationUrl: null,
+      oauthTokenUrl: null,
+    });
+    await expect(clientSecrets.get(skippedGoogle.id)).resolves.toBe(
+      'skipped-own-secret',
+    );
+    // The sibling healed through the same startup pass: its file changed.
+    await expect(sha(siblingFile)).resolves.not.toBe(siblingHashBefore);
+    await expect(database.getService(sibling.id)).resolves.toMatchObject({
+      oauthClientId: 'donor-client-id',
+      oauthAuthorizationUrl: GOOGLE_OAUTH_AUTHORIZATION_URL,
+      oauthTokenUrl: GOOGLE_OAUTH_TOKEN_URL,
+    });
 
     // Add/remove a *different* card through the API: the skipped card stays
     // in the deck file and its own JSON is untouched.

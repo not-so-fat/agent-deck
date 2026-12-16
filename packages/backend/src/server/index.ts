@@ -162,8 +162,15 @@ export async function createServer(options: CreateServerOptions = {}) {
   void serviceManager.backfillMissingIcons();
   // NOT-653: after the startup reindex, restore Google OAuth client config
   // that an earlier restart wiped, so stored refresh tokens can refresh.
+  // NOT-1114: host-skipped cards are excluded explicitly here (and again via
+  // the OAuthManager predicate above) so startup healing can never rewrite
+  // a skipped card's shared service JSON on this host.
   if (!(secretStore instanceof UnavailableSecretStore)) {
-    void oauthManager.healMissingGoogleOAuthConfigs().catch((error) => {
+    void oauthManager
+      .healMissingGoogleOAuthConfigs({
+        isHostSkipped: (serviceId) => hostSkippedIds.has(serviceId),
+      })
+      .catch((error) => {
       fastify.log.warn({ err: error }, 'google OAuth config self-heal failed');
     });
   }
