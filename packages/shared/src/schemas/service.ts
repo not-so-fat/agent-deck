@@ -30,6 +30,8 @@ export const ServiceSchema = z.object({
   oauthHasToken: z.boolean().optional(),
   oauthRefreshRejected: z.boolean().optional(),
   oauthState: z.string().optional(),
+  /** NOT-1114: host-local skip flag (see types/service.ts); stripped from create input below. */
+  hostSkipped: z.boolean().optional(),
   
   // Local MCP server fields
   localCommand: z.string().optional(),
@@ -50,6 +52,7 @@ export const CreateServiceSchema = ServiceSchema.omit({
   oauthTokenExpiresAt: true,
   oauthRefreshRejected: true,
   oauthState: true,
+  hostSkipped: true,
   disabledToolNames: true,
 });
 

@@ -31,6 +31,13 @@ export interface Service {
    */
   oauthRefreshRejected?: boolean;
   oauthState?: string;
+  /**
+   * NOT-1114: true when this service's id is listed in the host-local
+   * `host-services.json` (`skipServices`) and this host therefore does not
+   * probe, discover, or call it. Host-local runtime state computed at
+   * read time by the backend — never stored, exported, or synced.
+   */
+  hostSkipped?: boolean;
   
   // Local MCP server fields
   localCommand?: string;

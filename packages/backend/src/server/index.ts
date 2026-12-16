@@ -41,6 +41,11 @@ import { seedDefaultServicesIfEmpty } from '../data/seed-default-services';
 import { LiveDisplayRegistry } from '../scope/live-display-registry';
 import { startHealthReprobe } from '../services/health-reprobe';
 import { startOAuthBackgroundRefresh } from '../services/oauth-background-refresh';
+import {
+  formatHostSkippedLogLine,
+  loadHostServices,
+  resolveKnownSkipped,
+} from '../services/host-services';
 import { FileStoreWriter } from '../store/writer';
 import { ensureStoreReady } from '../store/startup';
 import { TrustedSessionStore } from '../trusted-session/store';
@@ -92,6 +97,20 @@ export async function createServer(options: CreateServerOptions = {}) {
     console.log(`Seeded ${seededCount} default MCP service cards`);
   }
   await ensureStoreReady(db);
+  // NOT-1114: host-local service selection, read once at startup (restart to
+  // apply). Skipped services stay indexed; this host just never probes them.
+  const hostHome = resolveAgentDeckHome();
+  const hostSelection = await loadHostServices(hostHome);
+  const { known: hostSkippedKnown, unknown: hostSkippedUnknown } =
+    resolveKnownSkipped(hostSelection.skipIds, await db.getAllServices());
+  for (const unknownId of hostSkippedUnknown) {
+    console.warn(
+      `host-services.json: unknown service id "${unknownId}" ignored (no such service on this host)`,
+    );
+  }
+  if (hostSkippedKnown.length > 0) {
+    console.log(formatHostSkippedLogLine(hostSkippedKnown));
+  }
   let secretStore;
   try {
     secretStore = createSecretStore();
@@ -128,6 +147,7 @@ export async function createServer(options: CreateServerOptions = {}) {
     credentialManager,
     storeWriter,
     serviceHeaderVault,
+    hostSelection.skipIds,
   );
   void serviceManager.backfillMissingIcons();
   // NOT-653: after the startup reindex, restore Google OAuth client config
@@ -287,6 +307,7 @@ export async function createServer(options: CreateServerOptions = {}) {
     listServices: () => serviceManager.getAllServices(),
     checkHealth: (serviceId) => serviceManager.checkServiceHealth(serviceId),
     broadcast: (update) => fastify.broadcastServiceUpdate(update),
+    isHostSkipped: (serviceId) => serviceManager.isHostSkipped(serviceId),
   });
 
   // NOT-654: renew Google OAuth access tokens before they expire, even for
@@ -313,6 +334,7 @@ export async function createServer(options: CreateServerOptions = {}) {
     invalidateClient: (serviceId) => mcpClient.invalidateClient(serviceId),
     onRefreshRejected: (serviceId) =>
       serviceManager.markOAuthNeedsReconnect(serviceId),
+    isHostSkipped: (serviceId) => serviceManager.isHostSkipped(serviceId),
   });
 
   return fastify;

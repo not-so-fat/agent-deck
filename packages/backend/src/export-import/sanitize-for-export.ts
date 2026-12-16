@@ -124,6 +124,7 @@ export const FORBIDDEN_EXPORT_SERVICE_KEYS = [
   'oauthState',
   'oauthHasToken',
   'oauthRefreshRejected',
+  'hostSkipped',
   'localEnv',
   'credentialId',
   'health',

@@ -8,11 +8,17 @@ export async function registerCollectionRoutes(fastify: FastifyInstance) {
     try {
       requireDashboardClient(request);
 
-      const [services, credentials, playbooks] = await Promise.all([
+      const [rawServices, credentials, playbooks] = await Promise.all([
         fastify.db.getAllServices(),
         fastify.credentialManager.list(),
         fastify.db.getAllPlaybooks(),
       ]);
+      // NOT-1114: flag host-skipped services so no OAuth probe is scheduled for them.
+      const services = rawServices.map((service) =>
+        fastify.serviceManager.isHostSkipped?.(service.id)
+          ? { ...service, hostSkipped: true }
+          : service,
+      );
 
       const warnings = await fastify.collectionWarningService.summarize(
         services,

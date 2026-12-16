@@ -370,11 +370,22 @@ type AuthorizedBoundDeck = {
   id?: string;
   name?: string;
   operatingInstructions?: unknown;
-  services?: Array<{ type?: string }>;
+  services?: Array<{ type?: string; hostSkipped?: boolean }>;
   credentials?: unknown[];
   playbooks?: unknown[];
   [key: string]: unknown;
 };
+
+/**
+ * NOT-1114: services this host skips (host-services.json) never reach a
+ * session. The backend scope route already filters them; this pass keeps
+ * the invariant at the MCP layer if a backend ever returns the flag.
+ */
+function withoutHostSkipped<T extends { hostSkipped?: boolean }>(
+  services: T[] | undefined | null,
+): T[] {
+  return (services ?? []).filter((service) => !service.hostSkipped);
+}
 
 /**
  * NOT-375: the bound deck's exact operating instructions, represented
@@ -628,7 +639,7 @@ async function handleAssignedGetSessionContext(host: McpToolHost): Promise<unkno
       active_source: activeSource,
       badge,
       display_summary: displaySummary,
-      services: deck?.services ?? [],
+      services: withoutHostSkipped(deck?.services),
       credentials: deck?.credentials ?? [],
       playbooks: toPlaybookSummaries(playbooks),
       operatingInstructions: resolveOperatingInstructions(deck),
@@ -927,6 +938,7 @@ function registerRuntimeTools(host: McpToolHost): void {
       );
       return host.toolResult({
         ...deck,
+        ...(deck ? { services: withoutHostSkipped(deck.services) } : {}),
         playbooks,
         operatingInstructions: resolveOperatingInstructions(deck),
         display_summary: displaySummary,
@@ -1423,7 +1435,7 @@ function registerLegacyTools(host: McpToolHost): void {
   const boundDeckListHandler = async (segment: 'services' | 'credentials' | 'playbooks') => {
     const deck = await host.callBackendAPI('/api/scope/deck');
     if (segment === 'services') {
-      return host.toolResult(deck?.services ?? []);
+      return host.toolResult(withoutHostSkipped(deck?.services));
     }
     if (segment === 'credentials') {
       const credentials = await host.callBackendAPI('/api/credentials');
@@ -1440,7 +1452,11 @@ function registerLegacyTools(host: McpToolHost): void {
   }, async () => {
     try {
       const deck = await host.callBackendAPI('/api/scope/deck');
-      return host.toolResult(deck);
+      return host.toolResult(
+        deck && typeof deck === 'object'
+          ? { ...deck, services: withoutHostSkipped(deck.services) }
+          : deck,
+      );
     } catch (error) {
       return host.toolError(error);
     }

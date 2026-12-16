@@ -61,6 +61,9 @@ export class CollectionWarningService {
   }
 
   private shouldProbeOAuth(service: Service): boolean {
+    if (service.hostSkipped) {
+      return false;
+    }
     if (service.type !== 'mcp') {
       return false;
     }

@@ -59,10 +59,17 @@ export async function registerScopeRoutes(fastify: FastifyInstance) {
       const scoped = applyDeckScope(deckWithSecrets, 'agent', deckId);
       const playbookSummaries = await fastify.playbookManager.listSummariesForDeck(deckId);
 
+      // NOT-1114: services this host skips (host-services.json) stay on the
+      // deck and in the shared store, but never reach a session.
+      const services = scoped.services.filter(
+        (service) => !fastify.serviceManager.isHostSkipped?.(service.id),
+      );
+
       return reply.send({
         success: true,
         data: {
           ...scoped,
+          services,
           playbooks: playbookSummaries,
         },
       } satisfies ApiResponse);
