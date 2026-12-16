@@ -181,14 +181,14 @@ export default function ServiceDetailsModal({
 
   // Query for MCP discovery analysis
   const { data: mcpDiscoveryData, isLoading: mcpDiscoveryLoading, error: mcpDiscoveryError, refetch: refetchMcpDiscovery } = useQuery({
-    queryKey: ['/api/mcp/discover', apiService?.url],
+    queryKey: ['/api/mcp/discover', apiService?.id, apiService?.url],
     queryFn: async () => {
       if (!apiService || apiService.type !== 'mcp') return null;
       
       console.log(`🔍 Attempting MCP discovery for: ${apiService.url}`);
       
       try {
-        const response = await apiRequest('POST', '/api/mcp/discover', { url: apiService.url });
+        const response = await apiRequest('POST', '/api/mcp/discover', { url: apiService.url, serviceId: apiService.id });
         const data = await response.json();
         console.log(`✅ MCP discovery successful for ${apiService.url}:`, data);
         return data;

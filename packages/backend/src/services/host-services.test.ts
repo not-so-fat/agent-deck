@@ -365,17 +365,26 @@ async function assertIdAwareRoutesSkipHostSkipped() {
       }
       expect(oauthManager.discoverOAuth).not.toHaveBeenCalled();
 
-      // The URL-keyed MCP discovery route (details modal) also fails fast.
+      // MCP discovery from the details modal carries the card id and fails fast.
       const discovered = await fastify.inject({
         method: 'POST',
         url: '/api/mcp/discover',
-        payload: { url: docmost.url },
+        payload: { url: docmost.url, serviceId: docmost.id },
       });
       expect(discovered.statusCode).toBe(400);
       expect(discovered.json().error).toBe(
         'Service "DocMost" is not loaded on this host (host-services.json)',
       );
       expect(fetchSpy).not.toHaveBeenCalled();
+
+      // The skip is per id, not per URL: a non-skipped card sharing the
+      // skipped card's endpoint, and URL-only add-service discovery, are
+      // not rejected as host-skipped.
+      for (const payload of [{ url: docmost.url, serviceId: linear.id }, { url: docmost.url }]) {
+        const res = await fastify.inject({ method: 'POST', url: '/api/mcp/discover', payload });
+        expect(res.json().data?.hostSkipped, JSON.stringify(payload)).toBeUndefined();
+        expect(res.json().error ?? '', JSON.stringify(payload)).not.toContain('host-services.json');
+      }
 
       // Control: a non-skipped service behaves exactly as before.
       const okStatus = await fastify.inject({
