@@ -71,6 +71,8 @@ export interface OAuthBackgroundRefreshDeps {
    * service until the card recovers (`ok` again) or is reconnected.
    */
   onRefreshRejected?: (serviceId: string) => void | Promise<void>;
+  /** NOT-1114: host-skipped services (host-services.json) are never refreshed. */
+  isHostSkipped?: (serviceId: string) => boolean;
 }
 
 /**
@@ -221,6 +223,9 @@ export function startOAuthBackgroundRefresh(
     }
     const due: Array<{ service: Service; refreshToken: string }> = [];
     for (const service of services) {
+      if (service.hostSkipped || deps.isHostSkipped?.(service.id)) {
+        continue;
+      }
       if (!isGoogleMcpServiceUrl(service.url)) {
         continue;
       }

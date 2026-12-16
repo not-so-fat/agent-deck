@@ -8,7 +8,7 @@ import Fastify from 'fastify';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AGENT_DECK_DECK_ID_HEADER,
@@ -32,7 +32,7 @@ import { LiveDisplayRegistry } from '../scope/live-display-registry';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
-import type { ServiceManager } from '../services/service-manager';
+import { ServiceManager } from '../services/service-manager';
 import {
   callToolMcpResult,
   listTools,
@@ -660,5 +660,121 @@ describe('MCP session context bootstrap (NOT-189)', () => {
     expect(context.data.error_code).toBe('GRANT_REQUIRED');
     // No delete-time cascade: the file stays and is revalidated per initialize.
     expect(readDefaultDeck()?.deckId).toBe(deckAlpha.id);
+  });
+
+  it('NOT-1114: a host-skipped service is absent from session lists and calls fail fast', async () => {
+    const db = new DatabaseManager(':memory:');
+    const deck = await db.createDeck({ name: 'kite-planner' });
+    const docmost = await db.createService({
+      name: 'DocMost',
+      type: 'mcp',
+      url: 'https://docmost.internal.gokite.ai/mcp',
+    });
+    const linear = await db.createService({
+      name: 'Linear',
+      type: 'mcp',
+      url: 'https://mcp.linear.app/mcp',
+    });
+    await db.addServiceToDeck({ deckId: deck.id, serviceId: docmost.id, position: 0 });
+    await db.addServiceToDeck({ deckId: deck.id, serviceId: linear.id, position: 1 });
+
+    const discoverTools = vi.fn(async () => [
+      { name: 'list_issues', description: 'List issues', inputSchema: { type: 'object' } },
+    ]);
+    const callTool = vi.fn(async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+    const serviceManager = new ServiceManager(
+      db,
+      { discoverTools, callTool, invalidateClient: vi.fn() } as never,
+      {
+        discoverOAuth: vi.fn(async () => ({ hasOAuth: false })),
+        getOAuthAuthState: vi.fn(async () => ({ authState: 'ok' as const })),
+      } as never,
+      { set: vi.fn(), get: vi.fn() } as never,
+      undefined,
+      undefined,
+      undefined,
+      new Set([docmost.id]),
+    );
+
+    const store = new TrustedSessionStore(db.getSqliteDatabase());
+    const playbookManager = new PlaybookManager(db);
+    const fastify = Fastify();
+    fastify.decorate('db', db);
+    fastify.decorate('trustedSessionStore', store);
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
+    fastify.decorate('serviceManager', serviceManager);
+    fastify.decorate('credentialManager', {
+      get: async () => null,
+      listForDeck: async () => [],
+      isCredentialOnDeck: async () => false,
+      applySecretStatus: async (credentials: unknown[]) => credentials,
+      list: async () => [],
+    });
+    fastify.decorate('playbookManager', playbookManager);
+    fastify.decorate('patchManager', new PatchManager(db, playbookManager));
+    fastify.decorate('broadcastServiceUpdate', () => {});
+    fastify.decorate('broadcastDeckUpdate', () => {});
+    fastify.decorate('storeWriter', { writeDeck: async () => {} });
+    registerHttpPolicyHook(fastify);
+    await fastify.register(registerServiceRoutes, { prefix: '/api/services' });
+    await fastify.register(registerPlaybookRoutes, { prefix: '/api/playbooks' });
+    await fastify.register(registerCredentialRoutes, { prefix: '/api/credentials' });
+    await fastify.register(registerDeckRoutes, {
+      prefix: '/api/decks',
+      storeWriter: { writeDeck: async () => {} } as never,
+    });
+    await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
+    await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
+    await fastify.listen({ port: 0, host: '127.0.0.1' });
+    servers.push(fastify);
+    const address = fastify.server.address();
+    const backendPort =
+      typeof address === 'object' && address && 'port' in address ? address.port : 0;
+
+    const started = await startMcpServer(`http://127.0.0.1:${backendPort}`, 'standard');
+    mcpServer = started.server;
+    const deckHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deck.id };
+    const sessionId = await openSession(started.port, 1, deckHeaders);
+
+    const context = await callToolMcpResult(
+      started.port, sessionId, 'get_session_context', {}, 2, deckHeaders,
+    );
+    expect(context.isError).toBe(false);
+    const contextServiceIds = (context.data.services as Array<{ id: string }>).map(
+      (s) => s.id,
+    );
+    expect(contextServiceIds).toEqual([linear.id]);
+
+    const boundDeck = await callToolMcpResult(
+      started.port, sessionId, 'get_bound_deck', {}, 3, deckHeaders,
+    );
+    expect(
+      (boundDeck.data.services as Array<{ id: string }>).map((s) => s.id),
+    ).toEqual([linear.id]);
+
+    const listed = await callToolMcpResult(
+      started.port, sessionId, 'list_service_tools',
+      { serviceId: docmost.id }, 4, deckHeaders,
+    );
+    const listedText = JSON.stringify(listed);
+    expect(listedText).toContain('DocMost');
+    expect(listedText).toContain('not loaded on this host');
+    expect(listedText).toContain('host-services.json');
+    expect(
+      discoverTools.mock.calls.map(
+        (call) => (call[0] as { id: string }).id,
+      ),
+    ).not.toContain(docmost.id);
+
+    const called = await callToolMcpResult(
+      started.port, sessionId, 'call_service_tool',
+      { serviceId: docmost.id, toolName: 'search_pages', arguments: {} },
+      5, deckHeaders,
+    );
+    const calledText = JSON.stringify(called);
+    expect(calledText).toContain('DocMost');
+    expect(calledText).toContain('not loaded on this host');
+    expect(calledText).toContain('host-services.json');
+    expect(callTool).not.toHaveBeenCalled();
   });
 });

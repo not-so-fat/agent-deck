@@ -4,6 +4,7 @@ import { MCPDiscoveryService } from '../services/mcp-discovery-service';
 import { ApiResponse } from '@agent-deck/shared';
 import { resolveMcpEndpoint } from '../mcp-endpoint';
 import { guardedFetch } from '../lib/destination-guard';
+import { hostSkippedErrorMessage } from '../services/host-services';
 
 // OAuth discovery functions
 async function extractUrlsFromWWWAuthenticate(headerValue: string): Promise<string[]> {
@@ -153,6 +154,9 @@ async function discoverOAuthInfo(url: string): Promise<any> {
 // Request schemas
 const DiscoverMCPRequest = z.object({
   url: z.string().url(),
+  // NOT-1114: card-originated discovery carries the card's id so the
+  // host-services.json skip is enforced per service id, not per URL.
+  serviceId: z.string().optional(),
 });
 
 type DiscoverMCPRequestType = z.infer<typeof DiscoverMCPRequest>;
@@ -172,8 +176,24 @@ export default async function mcpRoutes(fastify: FastifyInstance) {
   // Discover and analyze an MCP server
   fastify.post<{ Body: DiscoverMCPRequestType }>('/discover', async (request, reply) => {
     try {
-      const { url } = request.body;
-      
+      const { url, serviceId } = request.body;
+
+      // NOT-1114: host-services.json selects service ids. A card-originated
+      // request (details modal) carries its serviceId; fail fast only when
+      // that id is skipped on this host. URL-only requests (add-service
+      // flow) and other cards sharing the same endpoint proceed as before.
+      const skippedService = serviceId
+        ? await fastify.serviceManager?.getService(serviceId)
+        : undefined;
+      if (skippedService?.hostSkipped) {
+        const skippedResponse: ApiResponse = {
+          success: false,
+          error: hostSkippedErrorMessage(skippedService.name),
+          data: { hostSkipped: true },
+        };
+        return reply.status(400).send(skippedResponse);
+      }
+
       fastify.log.info(`🔍 Discovering MCP server: ${url}`);
       
       // Use the new discovery service

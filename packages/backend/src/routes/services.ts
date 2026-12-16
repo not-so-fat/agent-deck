@@ -109,7 +109,10 @@ export async function registerServiceRoutes(fastify: FastifyInstance) {
         }
         const deckId = await resolveAgentDeckId(request, fastify.db);
         const deck = await fastify.db.getDeck(deckId);
-        const services = deck?.services ?? [];
+        // NOT-1114: host-skipped services are not session-facing.
+        const services = (deck?.services ?? []).filter(
+          (service) => !fastify.serviceManager?.isHostSkipped?.(service.id),
+        );
         return reply.send({
           success: true,
           data: services.map(sanitizeServiceForAgent),

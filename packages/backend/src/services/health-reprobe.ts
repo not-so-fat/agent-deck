@@ -27,6 +27,8 @@ export interface HealthReprobeDeps {
   listServices: () => Promise<Service[]>;
   checkHealth: (serviceId: string) => Promise<HealthProbeResult>;
   broadcast: (update: ServiceStatusUpdate) => void;
+  /** NOT-1114: host-skipped services (host-services.json) are never probed. */
+  isHostSkipped?: (serviceId: string) => boolean;
 }
 
 /**
@@ -70,6 +72,9 @@ export function computeReprobeDelayMs(failures: number): number {
  * `unknown` services are left alone (`unknown` keeps its dashboard path).
  */
 function isReprobeCandidate(service: Service): boolean {
+  if (service.hostSkipped) {
+    return false;
+  }
   if (service.type !== 'mcp' && service.type !== 'local-mcp') {
     return false;
   }
@@ -162,6 +167,9 @@ export function startHealthReprobe(
     }
     const due: Service[] = [];
     for (const service of services) {
+      if (deps.isHostSkipped?.(service.id)) {
+        continue;
+      }
       if (!isReprobeCandidate(service)) {
         continue;
       }

@@ -1,4 +1,4 @@
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, FastifyReply } from 'fastify';
 import { 
   ApiResponse,
   OAuthDiscoveryResult,
@@ -7,6 +7,7 @@ import {
 import { resolveDashboardOrigin } from '../lib/paths';
 import { getOAuthSetupInfo, startOAuthConnect } from '../services/oauth-connect-service';
 import { isGoogleMcpServiceUrl } from '../services/google-oauth-config';
+import { hostSkippedErrorMessage } from '../services/host-services';
 
 interface OAuthFlowRequest {
   Params: { serviceId: string };
@@ -33,6 +34,32 @@ interface OAuthConnectRequest {
 }
 
 export async function registerOAuthRoutes(fastify: FastifyInstance) {
+  // NOT-1114 repair: a host-skipped service (host-services.json) must receive
+  // no network traffic from this host — not even via the dashboard details
+  // modal, which auto-fires discovery and polls OAuth status on open. The
+  // ID-aware routes below fail fast (or answer from local vault state)
+  // instead of discovering/refreshing against the skipped service.
+  const isSkippedService = (service: { id: string; hostSkipped?: boolean }): boolean =>
+    service.hostSkipped === true ||
+    fastify.serviceManager?.isHostSkipped(service.id) === true;
+
+  const rejectIfHostSkipped = async (
+    reply: FastifyReply,
+    serviceId: string,
+  ): Promise<boolean> => {
+    const service = await fastify.db.getService(serviceId);
+    if (!service || !isSkippedService(service)) {
+      return false;
+    }
+    const response: ApiResponse = {
+      success: false,
+      error: hostSkippedErrorMessage(service.name),
+      data: { hostSkipped: true },
+    };
+    reply.status(400).send(response);
+    return true;
+  };
+
   // Discover OAuth configuration for a service
   fastify.get<ServiceIdRequest>('/:serviceId/discover', async (request, reply) => {
     try {
@@ -44,6 +71,15 @@ export async function registerOAuthRoutes(fastify: FastifyInstance) {
         };
         
         return reply.status(404).send(response);
+      }
+
+      if (isSkippedService(service)) {
+        const skippedResponse: ApiResponse = {
+          success: false,
+          error: hostSkippedErrorMessage(service.name),
+          data: { hostSkipped: true },
+        };
+        return reply.status(400).send(skippedResponse);
       }
 
       const discovery = await fastify.oauthManager.discoverOAuth(service.url);
@@ -66,6 +102,9 @@ export async function registerOAuthRoutes(fastify: FastifyInstance) {
 
   // OAuth setup guide + discovery for a service
   fastify.get<ServiceIdRequest>('/:serviceId/setup', async (request, reply) => {
+    if (await rejectIfHostSkipped(reply, request.params.serviceId)) {
+      return reply;
+    }
     try {
       const { guide, discovery, savedOAuthClientId, hasStoredClientSecret, hasSavedCredentials } =
         await getOAuthSetupInfo(fastify.db, request.params.serviceId, fastify.oauthClientSecretVault);
@@ -91,6 +130,9 @@ export async function registerOAuthRoutes(fastify: FastifyInstance) {
 
   // Connect OAuth (auto-register or manual client credentials)
   fastify.post<OAuthConnectRequest>('/:serviceId/connect', async (request, reply) => {
+    if (await rejectIfHostSkipped(reply, request.params.serviceId)) {
+      return reply;
+    }
     try {
       const result = await startOAuthConnect(
         fastify.db,
@@ -134,6 +176,9 @@ export async function registerOAuthRoutes(fastify: FastifyInstance) {
 
   // Auto-register OAuth application and initiate flow (legacy alias)
   fastify.post<OAuthConnectRequest>('/:serviceId/auto-setup', async (request, reply) => {
+    if (await rejectIfHostSkipped(reply, request.params.serviceId)) {
+      return reply;
+    }
     try {
       const result = await startOAuthConnect(
         fastify.db,
@@ -290,6 +335,9 @@ export async function registerOAuthRoutes(fastify: FastifyInstance) {
 
   // Refresh OAuth token
   fastify.post<OAuthRefreshRequest>('/:serviceId/refresh', async (request, reply) => {
+    if (await rejectIfHostSkipped(reply, request.params.serviceId)) {
+      return reply;
+    }
     try {
       const token = await fastify.oauthManager.refreshOAuthToken({
         serviceId: request.params.serviceId,
@@ -327,6 +375,35 @@ export async function registerOAuthRoutes(fastify: FastifyInstance) {
       }
 
       const serviceId = request.params.serviceId;
+
+      if (isSkippedService(service)) {
+        // NOT-1114 repair: answer from local vault/DB state only. The normal
+        // path below calls getValidAccessToken, which refreshes an expired
+        // token over the network — exactly what a skipped host must never do,
+        // and the modal polls this route every 2s while unauthenticated.
+        const skippedHasToken = await fastify.oauthManager.hasOAuthTokens(serviceId);
+        const skippedHasRefreshToken =
+          await fastify.oauthManager.hasRefreshToken(serviceId);
+        const skippedIsExpired = await fastify.oauthManager.isTokenExpired(serviceId);
+        const skippedAuthStatus =
+          await fastify.oauthManager.getOAuthAuthState(serviceId);
+        const skippedResponse: ApiResponse = {
+          success: true,
+          data: {
+            hasToken: skippedHasToken,
+            isExpired: skippedIsExpired,
+            authenticated: skippedHasToken && !skippedIsExpired,
+            hasRefreshToken: skippedHasRefreshToken,
+            refreshFailed: false,
+            expiresAt: service.oauthTokenExpiresAt,
+            authState: skippedAuthStatus.authState,
+            reason: skippedAuthStatus.reason,
+            hostSkipped: true,
+          },
+        };
+        return reply.send(skippedResponse);
+      }
+
       const hasToken = await fastify.oauthManager.hasOAuthTokens(serviceId);
       const hasRefreshToken = await fastify.oauthManager.hasRefreshToken(serviceId);
       let refreshFailed = false;

@@ -49,6 +49,7 @@ import {
   DestinationGuardError,
   guardedFetch,
 } from '../lib/destination-guard';
+import { hostSkippedErrorMessage } from './host-services';
 
 interface A2AManifest {
   endpoints?: Record<string, A2AEndpoint>;
@@ -74,6 +75,9 @@ export class ServiceManager {
     private credentialManager?: CredentialManager,
     private storeWriter?: FileStoreWriter,
     private headerVault?: ServiceHeaderVault,
+    // NOT-1114: ids from <AGENT_DECK_HOME>/host-services.json loaded once at
+    // startup. Empty (the default) preserves today's behavior exactly.
+    private readonly hostSkippedIds: ReadonlySet<string> = new Set(),
   ) {
     this.configManager = new ConfigManager();
     this.iconBackfill = new IconBackfillCoordinator({
@@ -129,6 +133,9 @@ export class ServiceManager {
    * neither churn the row nor rebroadcast.
    */
   async markOAuthNeedsReconnect(serviceId: string): Promise<void> {
+    if (this.isHostSkipped(serviceId)) {
+      return;
+    }
     const current = await this.db.getService(serviceId);
     if (current && current.health === 'unhealthy' && current.isConnected === false) {
       return;
@@ -225,6 +232,18 @@ export class ServiceManager {
     return this.mcpClient;
   }
 
+  /** NOT-1114: whether this host skips the service (host-services.json). */
+  isHostSkipped(serviceId: string): boolean {
+    return this.hostSkippedIds.has(serviceId);
+  }
+
+  /** NOT-1114: overlay `hostSkipped: true` for API reads; the flag is never stored. */
+  private withHostSkipped(service: Service): Service {
+    return this.isHostSkipped(service.id)
+      ? { ...service, hostSkipped: true }
+      : service;
+  }
+
   async createService(input: CreateServiceInput): Promise<Service> {
     // Validate input
     const validatedInput = CreateServiceSchema.parse(input);
@@ -283,7 +302,7 @@ export class ServiceManager {
 
     await this.writeToStore((await this.db.getService(service.id)) ?? service);
     // Merge the just-vaulted secret headers back so the 201 body matches get/update.
-    return this.withVaultHeaders(service);
+    return this.withHostSkipped(await this.withVaultHeaders(service));
   }
 
   /**
@@ -313,6 +332,9 @@ export class ServiceManager {
   }
 
   private probeInitialHealth(serviceId: string): void {
+    if (this.isHostSkipped(serviceId)) {
+      return;
+    }
     void this.discoverServiceTools(serviceId).catch((error) => {
       console.warn(`Initial health probe failed for service ${serviceId}:`, error);
     });
@@ -350,6 +372,9 @@ export class ServiceManager {
   }
 
   private shouldBackgroundProbe(service: Service): boolean {
+    if (this.isHostSkipped(service.id) || service.hostSkipped) {
+      return false;
+    }
     if (service.health !== 'unknown') {
       return false;
     }
@@ -385,6 +410,10 @@ export class ServiceManager {
       return null;
     }
 
+    if (this.isHostSkipped(serviceId)) {
+      return this.withHostSkipped(await this.withVaultHeaders(service));
+    }
+
     if (!this.shouldResolveIcon(service)) {
       return this.withVaultHeaders(service);
     }
@@ -401,23 +430,35 @@ export class ServiceManager {
   }
 
   private shouldResolveIcon(service: Service): boolean {
-    return service.type !== 'local-mcp' && !service.url.startsWith('local://');
+    return (
+      !this.isHostSkipped(service.id) &&
+      service.type !== 'local-mcp' &&
+      !service.url.startsWith('local://')
+    );
   }
 
   async backfillMissingIcons(): Promise<void> {
     const services = await this.db.getAllServices();
-    await this.iconBackfill.enqueueAll(services);
+    await this.iconBackfill.enqueueAll(
+      services.filter((service) => !this.isHostSkipped(service.id)),
+    );
   }
 
   async getService(id: string): Promise<Service | null> {
     const service = await this.db.getService(id);
-    return service ? this.withVaultHeaders(service) : null;
+    return service ? this.withHostSkipped(await this.withVaultHeaders(service)) : null;
   }
 
   async getAllServices(): Promise<Service[]> {
     const services = await this.db.getAllServices();
-    this.iconBackfill.enqueue(services);
-    return Promise.all(services.map((service) => this.withVaultHeaders(service)));
+    this.iconBackfill.enqueue(
+      services.filter((service) => !this.isHostSkipped(service.id)),
+    );
+    return Promise.all(
+      services.map(async (service) =>
+        this.withHostSkipped(await this.withVaultHeaders(service)),
+      ),
+    );
   }
 
   async updateService(id: string, input: UpdateServiceInput): Promise<Service | null> {
@@ -450,7 +491,7 @@ export class ServiceManager {
       if (urlChanged) {
         void this.iconBackfill.schedule(service);
       }
-      return this.withVaultHeaders(service);
+      return this.withHostSkipped(await this.withVaultHeaders(service));
     }
     return service;
   }
@@ -595,6 +636,10 @@ export class ServiceManager {
       return { success: false, error: 'Service not found' };
     }
 
+    if (this.isHostSkipped(serviceId)) {
+      return { success: false, error: hostSkippedErrorMessage(service.name) };
+    }
+
     try {
       let tools: ServiceTool[];
       const prepared = await this.prepareServiceForRemoteCall(service);
@@ -657,7 +702,7 @@ export class ServiceManager {
     }
     if (updated) {
       await this.writeToStore(updated);
-      return this.withVaultHeaders(updated);
+      return this.withHostSkipped(await this.withVaultHeaders(updated));
     }
     return updated;
   }
@@ -682,6 +727,15 @@ export class ServiceManager {
       return {
         success: false,
         error: 'Service not found',
+      };
+    }
+
+    if (this.isHostSkipped(service.id)) {
+      return {
+        success: false,
+        error: hostSkippedErrorMessage(service.name),
+        serviceName: service.name,
+        toolName: validatedInput.toolName,
       };
     }
 
@@ -761,6 +815,10 @@ export class ServiceManager {
     const service = await this.db.getService(serviceId);
     if (!service) {
       return { success: false, error: 'Service not found' };
+    }
+
+    if (this.isHostSkipped(serviceId)) {
+      return { success: false, error: hostSkippedErrorMessage(service.name) };
     }
 
     const result = await this.discoverServiceTools(serviceId);
@@ -896,6 +954,10 @@ export class ServiceManager {
     const service = await this.db.getService(serviceId);
     if (!service) {
       throw new Error('Service not found');
+    }
+
+    if (this.isHostSkipped(serviceId)) {
+      throw new Error(hostSkippedErrorMessage(service.name));
     }
     
     if (service.type !== 'local-mcp') {

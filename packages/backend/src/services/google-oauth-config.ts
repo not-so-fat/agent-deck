@@ -10,6 +10,12 @@ export type GoogleOAuthStoreWriter = {
   writeService(service: StoreService): Promise<void>;
 };
 
+/** NOT-1114: heal options. A host-skipped card is never healed on this host. */
+export type GoogleOAuthHealOptions = {
+  storeWriter?: GoogleOAuthStoreWriter;
+  isHostSkipped?: (serviceId: string) => boolean;
+};
+
 export const GOOGLE_OAUTH_AUTHORIZATION_URL =
   'https://accounts.google.com/o/oauth2/v2/auth';
 export const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -114,10 +120,15 @@ export async function healGoogleOAuthConfigForService(
   db: DatabaseManager,
   clientSecrets: OAuthClientSecretVault,
   serviceId: string,
-  opts: { storeWriter?: GoogleOAuthStoreWriter } = {},
+  opts: GoogleOAuthHealOptions = {},
 ): Promise<{ healed: boolean; service: Service | null }> {
   const service = await db.getService(serviceId);
   if (!service || !isGoogleMcpServiceUrl(service.url)) {
+    return { healed: false, service };
+  }
+  // NOT-1114: a host-skipped card's shared file is never rewritten here —
+  // no DB patch, no store write, no vault secret copy.
+  if (opts.isHostSkipped?.(serviceId)) {
     return { healed: false, service };
   }
 
@@ -204,7 +215,7 @@ export async function healGoogleOAuthConfigForService(
 export async function healMissingGoogleOAuthConfigs(
   db: DatabaseManager,
   clientSecrets: OAuthClientSecretVault,
-  opts: { storeWriter?: GoogleOAuthStoreWriter } = {},
+  opts: GoogleOAuthHealOptions = {},
 ): Promise<{ healed: number; ids: string[] }> {
   const ids: string[] = [];
   let services: Service[];
@@ -214,6 +225,10 @@ export async function healMissingGoogleOAuthConfigs(
     return { healed: 0, ids };
   }
   for (const service of services) {
+    // NOT-1114: host-skipped cards stay exactly as synced on this host.
+    if (opts.isHostSkipped?.(service.id)) {
+      continue;
+    }
     if (
       !googleOAuthUrlsMissing(service) &&
       !googleOAuthClientIdMissing(service)
