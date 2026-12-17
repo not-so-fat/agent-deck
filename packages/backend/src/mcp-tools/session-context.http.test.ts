@@ -56,6 +56,52 @@ const REQUIRED_CONTEXT_FIELDS = [
   'operatingInstructions',
 ] as const;
 
+/** Sorted exact key sets of the compact default projection. */
+const COMPACT_SERVICE_KEYS = ['health', 'id', 'isConnected', 'name'];
+const COMPACT_CREDENTIAL_KEYS = ['envName', 'id', 'label'];
+const PLAYBOOK_SUMMARY_KEYS = ['id', 'title', 'triggers'];
+
+type CompactEntry = Record<string, unknown>;
+
+/**
+ * Assert the default-mode allowlists exactly: every entry carries only the
+ * allowed keys, and each allowed value matches the full authorized record
+ * (so IDs still pair with list_service_tools / call_service_tool).
+ */
+function expectCompactInventories(
+  data: Record<string, unknown>,
+  full: { services: unknown; credentials: unknown },
+) {
+  const services = data.services as CompactEntry[];
+  const credentials = data.credentials as CompactEntry[];
+  const fullServices = full.services as CompactEntry[];
+  const fullCredentials = full.credentials as CompactEntry[];
+  expect(services.map((s) => s.id)).toEqual(fullServices.map((s) => s.id));
+  expect(credentials.map((c) => c.id)).toEqual(fullCredentials.map((c) => c.id));
+  for (const [index, service] of services.entries()) {
+    expect(
+      Object.keys(service).sort(),
+      `services[${index}] must carry exactly the compact allowlist keys`,
+    ).toEqual(COMPACT_SERVICE_KEYS);
+    for (const key of COMPACT_SERVICE_KEYS) {
+      expect(service[key], `services[${index}].${key}`).toEqual(fullServices[index]?.[key]);
+    }
+  }
+  for (const [index, credential] of credentials.entries()) {
+    expect(
+      Object.keys(credential).sort(),
+      `credentials[${index}] must carry exactly the compact allowlist keys`,
+    ).toEqual(COMPACT_CREDENTIAL_KEYS);
+    for (const key of COMPACT_CREDENTIAL_KEYS) {
+      expect(credential[key], `credentials[${index}].${key}`).toEqual(fullCredentials[index]?.[key]);
+    }
+  }
+}
+
+function utf8Bytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+
 describe('MCP session context bootstrap (NOT-189)', () => {
   const servers: Array<Awaited<ReturnType<typeof Fastify>>> = [];
   const tmpDirs: string[] = [];
@@ -237,8 +283,26 @@ describe('MCP session context bootstrap (NOT-189)', () => {
       14,
       deckHeaders,
     );
+    const compactFalse = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_session_context',
+      { verbose: false },
+      15,
+      deckHeaders,
+    );
+    const verbose = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_session_context',
+      { verbose: true },
+      16,
+      deckHeaders,
+    );
 
     expect(context.isError).toBe(false);
+    expect(compactFalse.isError).toBe(false);
+    expect(verbose.isError).toBe(false);
     for (const field of REQUIRED_CONTEXT_FIELDS) {
       expect(context.data, `missing field ${field}`).toHaveProperty(field);
     }
@@ -252,22 +316,208 @@ describe('MCP session context bootstrap (NOT-189)', () => {
     expect(context.data.badge).toBe(binding.data.badge);
     expect(context.data.display_summary).toBe(binding.data.display_summary);
 
-    // Deck cards match the get_bound_deck result.
-    expect(context.data.services).toEqual(deck.data.services);
-    expect(context.data.credentials).toEqual(deck.data.credentials);
-    expect(context.data.playbooks).toEqual(deck.data.playbooks);
+    // Default (omitted or verbose:false) is the compact projection: exact
+    // allowlist keys per entry, values still equal to the full records.
+    expect(compactFalse.data).toEqual(context.data);
+    expectCompactInventories(context.data, deck.data);
+    expectCompactInventories(compactFalse.data, deck.data);
 
-    // Playbooks stay lazy summaries: id/title/triggers only, no bodies.
+    // verbose:true preserves the prior full authorized payload, including
+    // full array equality with get_bound_deck.
+    expect(verbose.data.services).toEqual(deck.data.services);
+    expect(verbose.data.credentials).toEqual(deck.data.credentials);
+    expect(verbose.data.playbooks).toEqual(deck.data.playbooks);
+    // Every non-inventory field is identical across modes.
+    for (const field of REQUIRED_CONTEXT_FIELDS) {
+      if (field === 'services' || field === 'credentials') continue;
+      expect(verbose.data[field], `verbose ${field}`).toEqual(context.data[field]);
+    }
+
+    // Playbooks stay lazy summaries in both modes: id/title/triggers only.
+    expect(context.data.playbooks).toEqual(deck.data.playbooks);
     const playbooks = context.data.playbooks as Array<Record<string, unknown>>;
     expect(playbooks.length).toBeGreaterThan(0);
     for (const playbook of playbooks) {
-      expect(Object.keys(playbook).sort()).toEqual(['id', 'title', 'triggers']);
+      expect(Object.keys(playbook).sort()).toEqual(PLAYBOOK_SUMMARY_KEYS);
     }
     expect(JSON.stringify(context.data)).not.toContain('Keep it short');
+    expect(JSON.stringify(verbose.data)).not.toContain('Keep it short');
 
     // NOT-375: empty instructions read as '' on both tools — never null, never omitted.
     expect(context.data.operatingInstructions).toBe('');
     expect(deck.data.operatingInstructions).toBe('');
+  });
+
+  it('default compact response omits OAuth, local-launch, keychain, and header sentinels; verbose keeps them', async () => {
+    const { backendUrl, db, deckAlpha } = await buildListeningBackend();
+    const sentinelService = await db.createService({
+      name: 'sentinel-svc',
+      type: 'local-mcp',
+      url: 'https://sentinel.internal.invalid/mcp',
+      description: 'SENTINEL-DESCRIPTION',
+      oauthClientId: 'SENTINEL-OAUTH-CLIENT-ID',
+      oauthAuthorizationUrl: 'https://sentinel.internal.invalid/SENTINEL-OAUTH-AUTH-URL',
+      localCommand: 'SENTINEL-LOCAL-COMMAND',
+      localWorkingDir: '/tmp/SENTINEL-LOCAL-WORKDIR',
+      headers: { 'x-sentinel-trace': 'SENTINEL-HEADER-VALUE' },
+    });
+    await db.addServiceToDeck({ deckId: deckAlpha.id, serviceId: sentinelService.id, position: 1 });
+    const sentinelCredential = await db.createCredential({
+      id: 'cred_sentinel_test',
+      label: 'Sentinel key',
+      scheme: 'bearer',
+      envName: 'SENTINEL_API_KEY',
+      keychainAccount: 'SENTINEL-KEYCHAIN-ACCOUNT',
+      tags: ['SENTINEL-TAG'],
+      hasSecret: false,
+    });
+    await db.addCredentialToDeck({
+      deckId: deckAlpha.id,
+      credentialId: sentinelCredential.id,
+      position: 1,
+    });
+
+    const started = await startMcpServer(backendUrl, 'standard');
+    mcpServer = started.server;
+    const deckHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.id };
+    const sessionId = await openSession(started.port, 1, deckHeaders);
+
+    const bound = await callToolMcpResult(started.port, sessionId, 'get_bound_deck', {}, 2, deckHeaders);
+    const compact = await callToolMcpResult(started.port, sessionId, 'get_session_context', {}, 3, deckHeaders);
+    const verbose = await callToolMcpResult(
+      started.port, sessionId, 'get_session_context', { verbose: true }, 4, deckHeaders,
+    );
+    expect(compact.isError).toBe(false);
+    expect(verbose.isError).toBe(false);
+
+    const sentinels = [
+      'SENTINEL-OAUTH-CLIENT-ID',
+      'SENTINEL-OAUTH-AUTH-URL',
+      'SENTINEL-LOCAL-COMMAND',
+      'SENTINEL-LOCAL-WORKDIR',
+      'SENTINEL-HEADER-VALUE',
+      'SENTINEL-KEYCHAIN-ACCOUNT',
+      'SENTINEL-TAG',
+      'SENTINEL-DESCRIPTION',
+      'sentinel.internal.invalid',
+    ];
+    const compactText = JSON.stringify(compact.data);
+    for (const sentinel of sentinels) {
+      expect(compactText, `compact response must omit sentinel ${sentinel}`).not.toContain(sentinel);
+    }
+    // Integration configuration survives in verbose mode (prior payload).
+    const verboseText = JSON.stringify(verbose.data);
+    for (const sentinel of [
+      'SENTINEL-OAUTH-CLIENT-ID',
+      'SENTINEL-LOCAL-COMMAND',
+      'SENTINEL-HEADER-VALUE',
+    ]) {
+      expect(verboseText, `verbose response must retain sentinel ${sentinel}`).toContain(sentinel);
+    }
+    expect(verbose.data.services).toEqual(bound.data.services);
+    expect(verbose.data.credentials).toEqual(bound.data.credentials);
+    expectCompactInventories(compact.data, bound.data);
+  });
+
+  it('empty deck returns empty arrays in both modes', async () => {
+    const { backendUrl, db } = await buildListeningBackend();
+    const emptyDeck = await db.createDeck({ name: 'empty-deck' });
+    const started = await startMcpServer(backendUrl, 'standard');
+    mcpServer = started.server;
+
+    const headers = { [AGENT_DECK_DECK_ID_HEADER]: emptyDeck.id };
+    const sessionId = await openSession(started.port, 1, headers);
+    const compact = await callToolMcpResult(started.port, sessionId, 'get_session_context', {}, 2, headers);
+    const verbose = await callToolMcpResult(
+      started.port, sessionId, 'get_session_context', { verbose: true }, 3, headers,
+    );
+    expect(compact.isError).toBe(false);
+    expect(verbose.isError).toBe(false);
+    for (const [mode, result] of [['default', compact], ['verbose', verbose]] as const) {
+      expect(result.data.services, `${mode} services`).toEqual([]);
+      expect(result.data.credentials, `${mode} credentials`).toEqual([]);
+      expect(result.data.playbooks, `${mode} playbooks`).toEqual([]);
+      expect(result.data.operatingInstructions, `${mode} operatingInstructions`).toBe('');
+      expect(result.data.effective_deck_id, `${mode} effective_deck_id`).toBe(emptyDeck.id);
+    }
+  });
+
+  it('leader-shaped fixture: compact default is at least 50% smaller and under 10,000 bytes', async () => {
+    const { backendUrl, db, deckAlpha } = await buildListeningBackend();
+    const longText = 'x'.repeat(120);
+    for (let i = 0; i < 20; i += 1) {
+      const service = await db.createService({
+        name: `sized-svc-${i}`,
+        type: 'mcp',
+        url: `https://sized-service-${i}.internal.invalid/${'p'.repeat(80)}/mcp`,
+        description: `Sized service ${i} ${longText}`,
+        oauthClientId: `sized-oauth-client-${i}`,
+        oauthAuthorizationUrl: `https://sized-service-${i}.internal.invalid/oauth/authorize?state=${longText}`,
+        oauthTokenUrl: `https://sized-service-${i}.internal.invalid/oauth/token?state=${longText}`,
+        headers: { 'x-trace': `${longText}-${i}` },
+      });
+      await db.addServiceToDeck({ deckId: deckAlpha.id, serviceId: service.id, position: 10 + i });
+    }
+    for (let i = 0; i < 16; i += 1) {
+      const credential = await db.createCredential({
+        id: `cred_sized_${i}`,
+        label: `Sized credential label number ${i} ${longText.slice(0, 40)}`,
+        scheme: 'bearer',
+        envName: `SIZED_CREDENTIAL_${i}_API_KEY`,
+        keychainAccount: `cred_sized_${i}`,
+        tags: [`tag-alpha-${i}`, `tag-beta-${i}`, `tag-gamma-${i}`],
+        hasSecret: false,
+      });
+      await db.addCredentialToDeck({ deckId: deckAlpha.id, credentialId: credential.id, position: 10 + i });
+    }
+    for (let i = 0; i < 8; i += 1) {
+      const playbook = await db.createPlaybook({
+        id: `pb_sized_${i}`,
+        title: `Sized playbook ${i} with a reasonably long title`,
+        body: '## Gotchas\n- Sized body never ships in summaries.\n',
+        triggers: [`sized trigger alpha ${i}`, `sized trigger beta ${i}`, `sized trigger gamma ${i}`],
+      });
+      await db.addPlaybookToDeck({ deckId: deckAlpha.id, playbookId: playbook.id, position: 10 + i });
+    }
+    await db.updateDeck(deckAlpha.id, {
+      operatingInstructions: `Sized instructions. ${'Follow the sized playbook carefully. '.repeat(24)}\n`,
+    });
+
+    const started = await startMcpServer(backendUrl, 'standard');
+    mcpServer = started.server;
+    const deckHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.id };
+    const sessionId = await openSession(started.port, 1, deckHeaders);
+
+    const getDeckSpy = vi.spyOn(db, 'getDeck');
+    const readsFor = async (tool: string, args: Record<string, unknown>, id: number) => {
+      getDeckSpy.mockClear();
+      const result = await callToolMcpResult(started.port, sessionId, tool, args, id, deckHeaders);
+      return { result, deckReads: getDeckSpy.mock.calls.length };
+    };
+    const compact = await readsFor('get_session_context', {}, 2);
+    const verbose = await readsFor('get_session_context', { verbose: true }, 3);
+    const bound = await readsFor('get_bound_deck', {}, 4);
+    getDeckSpy.mockRestore();
+
+    expect(compact.result.isError).toBe(false);
+    expect(verbose.result.isError).toBe(false);
+    // One authorized deck read per call in every mode — the compact
+    // projection adds no startup request.
+    expect(compact.deckReads, 'compact deck reads').toBeGreaterThan(0);
+    expect(compact.deckReads, 'compact must read the deck exactly as verbose does').toBe(verbose.deckReads);
+    expect(verbose.deckReads, 'verbose must read the deck exactly as get_bound_deck does').toBe(bound.deckReads);
+
+    const compactBytes = utf8Bytes(compact.result.data);
+    const verboseBytes = utf8Bytes(verbose.result.data);
+    const reduction = 1 - compactBytes / verboseBytes;
+    expect(
+      compactBytes,
+      `compact ${compactBytes}B vs verbose ${verboseBytes}B (reduction ${(reduction * 100).toFixed(1)}%)`,
+    ).toBeLessThan(10_000);
+    expect(reduction, `reduction ${(reduction * 100).toFixed(1)}% (${verboseBytes}B -> ${compactBytes}B)`).toBeGreaterThanOrEqual(0.5);
+
+    // Returned service IDs still pair with the full records for discovery.
+    expectCompactInventories(compact.result.data, bound.result.data);
   });
 
   it('NOT-375: both tools return the bound deck exact operatingInstructions without leaking another deck', async () => {
@@ -363,6 +613,22 @@ describe('MCP session context bootstrap (NOT-189)', () => {
     expect(afterA.data.effective_deck_id).toBe(deckBeta.id);
     expect(afterA.data.operatingInstructions).toBe('BETA-OPERATING-INSTRUCTIONS\n');
     expect(JSON.stringify(afterA.data)).not.toContain('ALPHA-OPERATING-INSTRUCTIONS');
+    // Switched session, verbose mode: same binding fields and instructions,
+    // inventories still the new deck's (beta carries no cards).
+    const afterAVerbose = await callToolMcpResult(
+      started.port,
+      sessionA,
+      'get_session_context',
+      { verbose: true },
+      5,
+      headersA,
+    );
+    expect(afterAVerbose.isError).toBe(false);
+    expect(afterAVerbose.data.effective_deck_id).toBe(deckBeta.id);
+    expect(afterAVerbose.data.display_summary).toBe(afterA.data.display_summary);
+    expect(afterAVerbose.data.operatingInstructions).toBe('BETA-OPERATING-INSTRUCTIONS\n');
+    expect(afterAVerbose.data.services).toEqual(afterA.data.services);
+    expect(afterAVerbose.data.credentials).toEqual(afterA.data.credentials);
     // The concurrent session is untouched by the switch.
     expect(afterG.isError).toBe(false);
     expect(afterG.data.effective_deck_id).toBe(deckGamma.id);
@@ -472,10 +738,21 @@ describe('MCP session context bootstrap (NOT-189)', () => {
       {},
       3,
     );
+    const verboseUnassigned = await callToolMcpResult(
+      started.port,
+      sessionId!,
+      'get_session_context',
+      { verbose: true },
+      4,
+    );
     expect(context.isError).toBe(true);
     expect(context.data).toEqual(unassignedDeckBinding());
     expect(context.data.error_code).toBe('GRANT_REQUIRED');
     expect(String(context.data.message ?? '')).toContain(UNASSIGNED_DECK_MESSAGE.slice(0, 20));
+    // verbose:true keeps the same unassigned error — no mode widens access.
+    expect(verboseUnassigned.isError).toBe(true);
+    expect(verboseUnassigned.data).toEqual(context.data);
+    expect(verboseUnassigned.data.error_code).toBe('GRANT_REQUIRED');
     // No deck metadata leaks through the bootstrap read.
     for (const field of ['effective_deck_id', 'effective_deck_name', 'services', 'credentials', 'playbooks', 'operatingInstructions'] as const) {
       expect(context.data, `leaked field ${field}`).not.toHaveProperty(field);
@@ -530,9 +807,20 @@ describe('MCP session context bootstrap (NOT-189)', () => {
       4,
       deckHeaders,
     );
+    const verboseRevoked = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_session_context',
+      { verbose: true },
+      5,
+      deckHeaders,
+    );
 
     // The one-call bootstrap surfaces the same existing error as both
-    // legacy calls — the shared /api/scope/deck authorization path.
+    // legacy calls — the shared /api/scope/deck authorization path, in
+    // both compact and verbose modes.
+    expect(verboseRevoked.isError).toBe(true);
+    expect(verboseRevoked.data).toEqual(context.data);
     expect(context.isError).toBe(true);
     expect(binding.isError).toBe(true);
     expect(deck.isError).toBe(true);
@@ -598,6 +886,30 @@ describe('MCP session context bootstrap (NOT-189)', () => {
     expect(binding.data.active_deck_id).toBe(deckAlpha.id);
     expect(binding.data.active_source).toBe('default-deck');
     expect(String(binding.data.display_summary).endsWith('default deck, no folder pin')).toBe(true);
+
+    // Default-deck session: requested mode projects identically, and
+    // verbose:true matches get_bound_deck inventories exactly.
+    const boundDeck = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_bound_deck',
+      {},
+      4,
+      headers,
+    );
+    const verbose = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_session_context',
+      { verbose: true },
+      5,
+      headers,
+    );
+    expect(verbose.isError).toBe(false);
+    expect(verbose.data.services).toEqual(boundDeck.data.services);
+    expect(verbose.data.credentials).toEqual(boundDeck.data.credentials);
+    expect(verbose.data.active_source).toBe('default-deck');
+    expectCompactInventories(context.data, boundDeck.data);
   });
 
   it('NOT-600: no default set stays explain-only with GRANT_REQUIRED unchanged', async () => {

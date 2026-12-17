@@ -996,7 +996,7 @@ function registerRuntimeTools(host: McpToolHost): void {
     inputSchema: {
       verbose: z.boolean().optional().describe('Default false: compact service/credential allowlists (services id/name/health/isConnected; credentials id/label/envName). True: full authorized records, parity with get_bound_deck.'),
     },
-  }, async ({ verbose }: { verbose?: boolean }) => handleAssignedGetSessionContext(host, verbose === true));
+  }, async (args?: { verbose?: boolean }) => handleAssignedGetSessionContext(host, args?.verbose === true));
 
   r('get_playbook', {
     title: 'Get Playbook',
