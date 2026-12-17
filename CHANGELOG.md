@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Breaking: `get_session_context` now returns compact service/credential inventories by default (services `id`/`name`/`health`/`isConnected`; credentials `id`/`label`/`envName`), enough for `list_service_tools` / `call_service_tool` discovery by ID. Pass `{ "verbose": true }` for the prior full authorized records, or call `get_bound_deck` later for integration configuration. Receipt, binding fields, playbook summaries, and `operatingInstructions` are unchanged.
+
 ## 2.11.1 — 2026-12-14
 
 Sessions without a heartbeat get a short idle TTL while long-idle chats still resume

@@ -211,6 +211,11 @@ describe('pinned playbook version tools (NOT-537)', () => {
       triggers: ['older trigger'],
     });
 
+    // Compact projection runs after pinning: verbose mode shows the same
+    // pinned summaries (playbook shape is unchanged across modes).
+    const verboseContext = await toolPayload(tools.get('get_session_context'), { verbose: true });
+    expect(verboseContext.playbooks).toEqual(context.playbooks);
+
     const bound = await toolPayload(tools.get('get_bound_deck'));
     const deckPlaybooks = bound.playbooks as Array<{ id: string; title: string; triggers: string[] }>;
     expect(deckPlaybooks.find((entry) => entry.id === playbook.id)).toMatchObject({
