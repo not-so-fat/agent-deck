@@ -33,12 +33,12 @@
  *   enough, because the target host lists the flags yet cannot start the
  *   sandbox — such a host rejects readonly before spawn as
  *   `profile_unsupported` instead of failing opaquely mid-run.
- * - Per-run MCP identity (NOT-671): the child spawns with `HOME` pointed at
- *   a per-run worker home whose `.cursor/mcp.json` holds ONLY the run's
- *   `agent-deck` entry (daemon URL plus the workspace, launch-deck,
- *   playbook-pin, and worker-token headers), so `--approve-mcps` can only
- *   approve that entry and the worker's MCP session always carries its
- *   token. Every other entry of the real home (and of the real `.cursor`
+ * - Per-run MCP identity (NOT-671; owner extras NOT-1192): the child spawns
+ *   with `HOME` pointed at a per-run worker home whose `.cursor/mcp.json`
+ *   holds the run's `agent-deck` entry (daemon URL plus the workspace, launch-deck,
+ *   playbook-pin, and worker-token headers) — plus any owner-listed stdio
+ *   extras (NOT-1192) — so `--approve-mcps` can approve only those entries
+ *   and the worker's MCP session always carries its token. Every other entry of the real home (and of the real `.cursor`
  *   dir) is symlinked into the worker home, so sign-in, chats (resume),
  *   and agent-home reads/writes keep working; only `mcp.json` is per-run.
  *   New agent-home paths the run creates inside the worker home are
@@ -88,6 +88,12 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  extraMcpAttachNotice,
+  extraMcpCursorEntries,
+  loadWorkerExtraMcpServers,
+  type WorkerExtraMcpLoad,
+} from './worker-extra-mcp-servers';
 import {
   WORKER_MEMORY_LIMIT_EXCEEDED,
   workerWasOomKilled,
@@ -371,9 +377,26 @@ export function buildCursorWorkerMcpEntry(
   };
 }
 
-/** Full `.cursor/mcp.json` document holding ONLY the run's entry. */
-export function buildCursorWorkerMcpDocument(entry: Record<string, unknown>): Record<string, unknown> {
-  return { mcpServers: { 'agent-deck': entry } };
+/**
+ * Full `.cursor/mcp.json` document: the run's `agent-deck` entry plus any
+ * owner-listed extra stdio servers merged beside it (NOT-1192). With no
+ * extras the document holds ONLY the run entry, exactly as before. An
+ * extras key named `agent-deck` is dropped defensively (the loader
+ * already rejects it) so it can never shadow the authenticated entry.
+ * Project configs are untouched: `findCursorForeignProjectServers` and
+ * the project-entry rejections still fail the run closed as before.
+ */
+export function buildCursorWorkerMcpDocument(
+  entry: Record<string, unknown>,
+  extraEntries?: Record<string, Record<string, unknown>>,
+): Record<string, unknown> {
+  const mcpServers: Record<string, unknown> = { 'agent-deck': entry };
+  for (const [name, extraEntry] of Object.entries(extraEntries ?? {})) {
+    if (name !== 'agent-deck') {
+      mcpServers[name] = extraEntry;
+    }
+  }
+  return { mcpServers };
 }
 
 /**
@@ -1135,6 +1158,12 @@ export type CursorAdapterDeps = {
   makeWorkerHome?: () => string;
   /** Sandbox startability probe; defaults to `cursor-agent sandbox run true`. */
   sandboxProbe?: CursorSandboxProbe;
+  /**
+   * Owner-listed extra MCP servers loader (NOT-1192); defaults to reading
+   * `AGENT_DECK_WORKER_MCP_SERVERS_FILE` from the worker env at spawn.
+   * Tests inject a fixed load.
+   */
+  loadExtraMcpServers?: () => WorkerExtraMcpLoad;
 };
 
 export function defaultCursorMakeWorkerHome(): string {
@@ -1149,6 +1178,12 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
   const homedir = deps.homedir ?? os.homedir;
   const makeWorkerHome = deps.makeWorkerHome ?? defaultCursorMakeWorkerHome;
   const sandboxProbe = deps.sandboxProbe ?? defaultCursorSandboxProbe;
+  // NOT-1192: owner-listed extras, loaded at spawn from the worker env by
+  // default (tests inject a fixed load). Unset/missing → agent-deck only.
+  const loadExtras = (scratchDir?: string): WorkerExtraMcpLoad =>
+    deps.loadExtraMcpServers
+      ? deps.loadExtraMcpServers()
+      : loadWorkerExtraMcpServers(runWorkerEnv(scratchDir));
 
   return {
     id: 'cursor',
@@ -1264,6 +1299,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
           realHome: homedir(),
           mcpDocument: buildCursorWorkerMcpDocument(
             buildCursorWorkerMcpEntry({ workspaceRoot: args.cwd }),
+            extraMcpCursorEntries(loadExtras(args.scratchDir)),
           ),
         });
       } catch (error) {
@@ -1295,6 +1331,18 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
           'Cannot start a cursor worker run without a worker token: the run service always provides one; direct adapter use must pass AdapterStartArgs.runToken.',
         );
       }
+      // NOT-1192: owner-listed extras loaded at spawn from the worker env.
+      // Unset/missing → agent-deck only; invalid file → warning notice +
+      // agent-deck only (fail closed, names only). Project MCP configs
+      // still fail the profile gate above untouched.
+      const extraMcpServers = loadExtras(args.scratchDir);
+      for (const warning of extraMcpServers.warnings) {
+        yield { kind: 'notice', message: warning };
+      }
+      const attachNotice = extraMcpAttachNotice(extraMcpServers);
+      if (attachNotice) {
+        yield { kind: 'notice', message: attachNotice };
+      }
       const wrapSpawnError = (error: unknown): Error =>
         new Error(
           `cursor-agent run failed: ${String(error instanceof Error ? error.message : error).slice(0, 300)}`,
@@ -1314,6 +1362,7 @@ export function createCursorAdapter(deps: CursorAdapterDeps = {}): ClientAdapter
               ...(args.launchDeckId ? { launchDeckId: args.launchDeckId } : {}),
               runToken: args.runToken,
             }),
+            extraMcpCursorEntries(extraMcpServers),
           ),
         });
       } catch (error) {
