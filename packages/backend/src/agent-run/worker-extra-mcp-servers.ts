@@ -13,9 +13,10 @@
  * is identical to the pre-feature worker isolation (agent-deck only,
  * NOT-671/NOT-672 defaults intact). When the file is readable but
  * invalid — malformed JSON, a non-stdio entry, or a bad tool list — the
- * whole file is rejected: the load is empty and carries a warning naming
- * the problem (server names and keys only, never env values or file
- * contents), and the run continues with agent-deck only.
+ * whole file is rejected: the load is empty and carries a warning with a
+ * generic reason (validated server names and the file path only — never
+ * env values, commands, args, tool names, keys, or other file contents),
+ * and the run continues with agent-deck only.
  * Project/workspace MCP configs never feed this loader; the owner file
  * is the only source.
  *
@@ -72,7 +73,8 @@ export type WorkerExtraMcpServer = {
 
 /**
  * Result of loading the owner file. `warnings` carry human-readable
- * fail-closed notes for the run log (names/keys only — never secrets);
+ * fail-closed notes for the run log (generic reasons, validated server
+ * names and the file path only — never file contents or secrets);
  * an empty load with no warnings means "no extras configured".
  */
 export type WorkerExtraMcpLoad = {
@@ -161,12 +163,14 @@ function parseServer(
   value: unknown,
 ): { server: WorkerExtraMcpServer } | { error: string } {
   if (!validMcpName(name, 64)) {
+    // Generic reason: an invalid name is arbitrary file text, and warnings
+    // land in the persistent run log.
     return {
-      error: `server name "${name.slice(0, 64)}" is invalid (expected [A-Za-z0-9][A-Za-z0-9_-]* without "__")`,
+      error: 'a server name is invalid (expected [A-Za-z0-9][A-Za-z0-9_-]* without "__")',
     };
   }
   if (name.toLowerCase() === WORKER_EXTRA_MCP_RESERVED_SERVER_NAME) {
-    return { error: `server name "${name}" is reserved for the per-run agent-deck entry` };
+    return { error: 'the server name "agent-deck" is reserved for the per-run agent-deck entry' };
   }
   if (!isPlainObject(value)) {
     return { error: `server "${name}" must be an object with command/args/env/tools` };
@@ -174,12 +178,13 @@ function parseServer(
   for (const key of Object.keys(value)) {
     if (!SERVER_ENTRY_KEYS.has(key)) {
       return {
-        error: `server "${name}" has unsupported key "${key}" (stdio entries carry only command, args, env, tools)`,
+        error: `server "${name}" has an unsupported key (stdio entries carry only command, args, env, tools)`,
       };
     }
   }
   if (value.type !== undefined && value.type !== 'stdio') {
-    return { error: `server "${name}" is not a stdio entry (type ${JSON.stringify(value.type)}); only stdio servers are supported` };
+    // Generic reason: the rejected type value is arbitrary file content.
+    return { error: `server "${name}" is not a stdio entry; only stdio servers are supported` };
   }
   const command = value.command;
   if (typeof command !== 'string' || !command.trim() || /[\0\r\n]/.test(command)) {
@@ -210,7 +215,7 @@ function parseServer(
   }
   for (const key of Object.keys(value.tools)) {
     if (!(RUN_PROFILES as readonly string[]).includes(key)) {
-      return { error: `server "${name}" tools has unsupported profile "${key}" (expected readonly/edit)` };
+      return { error: `server "${name}" tools has an unsupported profile (expected readonly/edit)` };
     }
   }
   const tools = {} as WorkerExtraMcpServerTools;
@@ -244,15 +249,17 @@ export function parseWorkerExtraMcpServers(text: string): WorkerExtraMcpLoad {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text) as unknown;
-  } catch (error) {
-    return invalid(`malformed JSON (${error instanceof Error ? error.message : String(error)})`);
+  } catch {
+    // Generic reason only: parser diagnostics quote the input text, and
+    // warnings land in the persistent run log.
+    return invalid('malformed JSON');
   }
   if (!isPlainObject(parsed)) {
     return invalid('top level must be an object with a "servers" map');
   }
   for (const key of Object.keys(parsed)) {
     if (key !== 'servers') {
-      return invalid(`unsupported top-level key "${key}" (expected only "servers")`);
+      return invalid('unsupported top-level key (expected only "servers")');
     }
   }
   if (!isPlainObject(parsed.servers)) {
@@ -292,7 +299,8 @@ function defaultReadWorkerExtraMcpFile(filePath: string): ReadFileOutcome {
     if (code === 'ENOENT' || code === 'ENOTDIR') {
       return { missing: true };
     }
-    return { error: error instanceof Error ? error.message : String(error) };
+    // Errno code only: error messages embed the file path and OS details.
+    return { error: `read failed (${code ?? 'unknown error'})` };
   }
 }
 

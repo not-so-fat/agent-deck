@@ -114,6 +114,87 @@ describe('worker extra MCP servers loader (NOT-1192)', () => {
     expect(load.warnings[0]).toContain('agent-deck only');
   });
 
+  it('warnings never copy owner-file values into the run log (sentinel secrets)', () => {
+    const SENTINEL = 'sentinel secret value 9f3a!';
+    // Short token for the malformed-JSON cases: JSON.parse diagnostics quote
+    // only the first ~10 chars of input, so a long sentinel would not leak
+    // verbatim there (the type-value cases below quote it in full).
+    const SHORT_SENTINEL = 'supersecret';
+    const cases: string[] = [
+      // Malformed JSON: JSON.parse diagnostics on this runtime quote the input.
+      SHORT_SENTINEL,
+      SENTINEL,
+      `{"servers":{"probe":{"command":"${SENTINEL}"`,
+      // Non-stdio type value, string and nested-object forms.
+      JSON.stringify({
+        servers: { probe: { type: SENTINEL, command: 'probe-mcp', tools: { readonly: [], edit: [] } } },
+      }),
+      JSON.stringify({
+        servers: {
+          probe: { type: { nested: SENTINEL }, command: 'probe-mcp', tools: { readonly: [], edit: [] } },
+        },
+      }),
+      // Command / args / env values sitting next to a later failure (bad tools).
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: SENTINEL,
+            args: [SENTINEL],
+            env: { TOKEN: SENTINEL },
+            tools: { readonly: ['*'], edit: [] },
+          },
+        },
+      }),
+      // Invalid tool name value.
+      JSON.stringify({
+        servers: { probe: { command: 'probe-mcp', tools: { readonly: [SENTINEL], edit: [] } } },
+      }),
+      // Unsupported entry key, tools profile key, and top-level key.
+      JSON.stringify({
+        servers: { probe: { command: 'probe-mcp', [SENTINEL]: true, tools: { readonly: [], edit: [] } } },
+      }),
+      JSON.stringify({
+        servers: {
+          probe: { command: 'probe-mcp', tools: { readonly: [], edit: [], [SENTINEL]: [] } },
+        },
+      }),
+      JSON.stringify({ servers: {}, [SENTINEL]: true }),
+      // Invalid server name: an arbitrary string, never a validated name.
+      JSON.stringify({
+        servers: { [`bad ${SENTINEL} name`]: { command: 'probe-mcp', tools: { readonly: [], edit: [] } } },
+      }),
+    ];
+    for (const text of cases) {
+      const load = parseWorkerExtraMcpServers(text);
+      expect(load.servers).toEqual([]);
+      expect(load.names).toEqual([]);
+      expect(load.warnings).toHaveLength(1);
+      expect(load.warnings[0]).not.toContain(SENTINEL);
+      expect(load.warnings[0]).not.toContain(SHORT_SENTINEL);
+      expect(load.warnings[0]).toContain('agent-deck only');
+    }
+    // The malformed-JSON reason is fully generic: no parser diagnostic, no input.
+    expect(parseWorkerExtraMcpServers(SHORT_SENTINEL).warnings[0]).toBe(
+      'Worker extra MCP servers file is invalid (malformed JSON); continuing with agent-deck only.',
+    );
+  });
+
+  it('load warnings name the owner file path but never its contents', () => {
+    const SENTINEL = 'supersecret';
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-extra-mcp-'));
+    try {
+      const filePath = path.join(dir, 'worker-mcp.json');
+      fs.writeFileSync(filePath, SENTINEL, 'utf8');
+      const load = loadWorkerExtraMcpServers({ [WORKER_EXTRA_MCP_SERVERS_FILE_ENV]: filePath });
+      expect(load.servers).toEqual([]);
+      expect(load.warnings).toHaveLength(1);
+      expect(load.warnings[0]).toContain(filePath);
+      expect(load.warnings[0]).not.toContain(SENTINEL);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('fails closed on non-stdio entries (http type, url key, missing command)', () => {
     for (const text of [
       JSON.stringify({ servers: { probe: { type: 'http', url: 'http://127.0.0.1:9/mcp', tools: { readonly: [], edit: [] } } } }),
