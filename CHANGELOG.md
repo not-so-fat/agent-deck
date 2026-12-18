@@ -1,8 +1,14 @@
 # Changelog
 
-## Unreleased
+## 2.12.0 — 2026-12-18
 
-- Breaking: `get_session_context` now returns compact service/credential inventories by default (services `id`/`name`/`health`/`isConnected`; credentials `id`/`label`/`envName`), enough for `list_service_tools` / `call_service_tool` discovery by ID. Pass `{ "verbose": true }` for the prior full authorized records, or call `get_bound_deck` later for integration configuration. Receipt, binding fields, playbook summaries, and `operatingInstructions` are unchanged.
+Worker runs can use owner-listed extra MCP servers (EchoMem)
+
+- NOT-1192: Agent Deck: owner-listed extra MCP servers on worker runs (EchoMem) (#319)
+- Compact get_session_context default bootstrap response (#318)
+- NOT-1114: let each host skip services it cannot reach (host-local host-services.json) (#317)
+- NOT-1111: Agent Deck CLI: piped output is cut off at 64 KiB because bin.ts exits before stdout drains (#316)
+- Breaking (#318): `get_session_context` now returns compact service/credential inventories by default (services `id`/`name`/`health`/`isConnected`; credentials `id`/`label`/`envName`), enough for `list_service_tools` / `call_service_tool` discovery by ID. Pass `{ "verbose": true }` for the prior full authorized records, or call `get_bound_deck` later for integration configuration. Receipt, binding fields, playbook summaries, and `operatingInstructions` are unchanged.
 
 ## 2.11.1 — 2026-12-14
 
