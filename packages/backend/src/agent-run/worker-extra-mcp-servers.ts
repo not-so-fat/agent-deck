@@ -9,14 +9,15 @@
  * are unchanged in v1.
  *
  * Fail-closed contract: when the env var is unset, or the file is
- * missing, the load is empty and behavior is identical to the pre-feature
- * worker isolation (agent-deck only, NOT-671/NOT-672 defaults intact).
- * When the file exists but is invalid — malformed JSON, a non-stdio
- * entry, or a bad tool list — the whole file is rejected: the load is
- * empty and carries a warning naming the problem (server names and keys
- * only, never env values or file contents), and the run continues with
- * agent-deck only. Project/workspace MCP configs never feed this loader;
- * the owner file is the only source.
+ * missing or unreadable, the load is empty with no warning and behavior
+ * is identical to the pre-feature worker isolation (agent-deck only,
+ * NOT-671/NOT-672 defaults intact). When the file is readable but
+ * invalid — malformed JSON, a non-stdio entry, or a bad tool list — the
+ * whole file is rejected: the load is empty and carries a warning naming
+ * the problem (server names and keys only, never env values or file
+ * contents), and the run continues with agent-deck only.
+ * Project/workspace MCP configs never feed this loader; the owner file
+ * is the only source.
  *
  * Schema (stdio only in v1):
  *
@@ -91,6 +92,13 @@ const MAX_SERVERS = 32;
 const MAX_TOOLS_PER_LIST = 256;
 const MAX_FILE_BYTES = 1_048_576;
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+/**
+ * Tool names follow the MCP naming shape, which may contain dots
+ * (for example `memory.search`) as segment separators between
+ * alphanumeric segments. Wildcards and `__` separators stay rejected
+ * (see {@link validToolName}).
+ */
+const TOOL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$/;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SERVER_ENTRY_KEYS: ReadonlySet<string> = new Set(['command', 'args', 'env', 'tools', 'type']);
 const RUN_PROFILES: readonly RunToolsProfile[] = ['readonly', 'edit'];
@@ -113,6 +121,16 @@ function validMcpName(name: string, maxLength: number): boolean {
   return name.length >= 1 && name.length <= maxLength && NAME_PATTERN.test(name) && !name.includes('__');
 }
 
+function validToolName(name: string): boolean {
+  return (
+    name.length >= 1 &&
+    name.length <= 128 &&
+    TOOL_NAME_PATTERN.test(name) &&
+    !name.includes('__') &&
+    !name.includes('*')
+  );
+}
+
 function parseToolList(
   serverName: string,
   profile: RunToolsProfile,
@@ -126,9 +144,9 @@ function parseToolList(
   }
   const tools: string[] = [];
   for (const entry of value) {
-    if (typeof entry !== 'string' || !validMcpName(entry, 128)) {
+    if (typeof entry !== 'string' || !validToolName(entry)) {
       return {
-        error: `server "${serverName}" tools.${profile} contains an invalid tool name (expected [A-Za-z0-9][A-Za-z0-9_-]* without "__", no wildcards)`,
+        error: `server "${serverName}" tools.${profile} contains an invalid tool name (expected [A-Za-z0-9][A-Za-z0-9_-]* segments joined by single dots, without "__", no wildcards)`,
       };
     }
     if (!tools.includes(entry)) {
@@ -281,9 +299,10 @@ function defaultReadWorkerExtraMcpFile(filePath: string): ReadFileOutcome {
 /**
  * Load the owner file named by {@link WORKER_EXTRA_MCP_SERVERS_FILE_ENV}
  * in `env` (the daemon/worker environment — adapters pass their
- * `workerEnv()`-cleaned env). Unset or missing path → empty load with no
- * warning (identical to pre-feature isolation). Present but unreadable
- * or invalid → empty load with a warning for the run log. Never throws.
+ * `workerEnv()`-cleaned env). Unset, missing, or unreadable path →
+ * empty load with no warning (identical to pre-feature isolation).
+ * Readable but invalid → empty load with a warning for the run log.
+ * Never throws.
  */
 export function loadWorkerExtraMcpServers(
   env: NodeJS.ProcessEnv = process.env,
@@ -298,9 +317,9 @@ export function loadWorkerExtraMcpServers(
     return emptyLoad();
   }
   if ('error' in outcome) {
-    return emptyLoad([
-      `Worker extra MCP servers file ${filePath} cannot be read (${outcome.error}); continuing with agent-deck only.`,
-    ]);
+    // Unreadable behaves exactly like missing (deliverable 1): silent
+    // agent-deck-only load, so adapters emit no extra notice.
+    return emptyLoad();
   }
   const load = parseWorkerExtraMcpServers(outcome.text);
   if (load.warnings.length > 0) {

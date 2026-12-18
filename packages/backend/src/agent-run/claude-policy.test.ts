@@ -527,6 +527,34 @@ describe('claude worker policy with owner-listed extra MCP servers (NOT-1192)', 
     );
   });
 
+  it('allows dotted MCP tool names only when listed for the profile', () => {
+    const dotted = parseWorkerExtraMcpServers(
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: 'probe-mcp',
+            tools: { readonly: ['memory.search'], edit: ['memory.search', 'memory.save'] },
+          },
+        },
+      }),
+    );
+    expect(dotted.warnings).toEqual([]);
+    const dottedCtx = (profile: 'readonly' | 'edit'): ClaudePolicyContext => ({
+      ...CTX(profile),
+      extraMcpServers: dotted,
+    });
+    expect(decideClaudeToolCall('mcp__probe__memory.search', {}, dottedCtx('readonly'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__probe__memory.save', {}, dottedCtx('readonly')).decision).toBe('deny');
+    expect(decideClaudeToolCall('mcp__probe__memory.save', {}, dottedCtx('edit'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__probe__memory.forbidden', {}, dottedCtx('edit')).decision).toBe('deny');
+    expect(claudeAllowedToolsForProfile('readonly', dotted)).toContain('mcp__probe__memory.search');
+    expect(claudeAllowedToolsForProfile('readonly', dotted)).not.toContain('mcp__probe__memory.save');
+  });
+
   it('denies every extra tool when no extras are loaded (pre-change behavior)', () => {
     for (const profile of ['readonly', 'edit'] as const) {
       expect(decideClaudeToolCall('mcp__probe__allowed_ro', {}, CTX(profile)).decision).toBe('deny');

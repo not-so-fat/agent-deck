@@ -55,6 +55,29 @@ describe('worker extra MCP servers loader (NOT-1192)', () => {
     expect(probe?.env).toBeUndefined();
   });
 
+  it('accepts dotted MCP tool names (memory.search) and resolves them per profile', () => {
+    const load = parseWorkerExtraMcpServers(
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: 'probe-mcp',
+            tools: {
+              readonly: ['memory.search'],
+              edit: ['memory.search', 'memory.save_conversation', 'deep.memory.search.v2'],
+            },
+          },
+        },
+      }),
+    );
+    expect(load.warnings).toEqual([]);
+    expect(load.names).toEqual(['probe']);
+    expect(isExtraMcpToolAllowed(load, 'readonly', 'probe', 'memory.search')).toBe(true);
+    expect(isExtraMcpToolAllowed(load, 'readonly', 'probe', 'memory.save_conversation')).toBe(false);
+    expect(isExtraMcpToolAllowed(load, 'edit', 'probe', 'memory.save_conversation')).toBe(true);
+    expect(isExtraMcpToolAllowed(load, 'edit', 'probe', 'deep.memory.search.v2')).toBe(true);
+    expect(isExtraMcpToolAllowed(load, 'readonly', 'probe', 'deep.memory.search.v2')).toBe(false);
+  });
+
   it('resolves readonly vs edit tool sets correctly', () => {
     const load = parseWorkerExtraMcpServers(VALID_FIXTURE);
     expect([...extraMcpAllowedTools(load, 'readonly', 'echomem')]).toEqual(['search_memories']);
@@ -109,7 +132,13 @@ describe('worker extra MCP servers loader (NOT-1192)', () => {
       { readonly: 'search_memories', edit: [] },
       { readonly: [42], edit: [] },
       { readonly: ['*'], edit: [] },
+      { readonly: ['memory.*'], edit: [] },
+      { readonly: ['memory..search'], edit: [] },
+      { readonly: ['.memory'], edit: [] },
+      { readonly: ['memory.'], edit: [] },
+      { readonly: ['a__b'], edit: [] },
       { readonly: ['mcp__probe__x'], edit: [] },
+      { readonly: ['mcp__probe__memory.search'], edit: [] },
       { readonly: [''] , edit: [] },
       { readonly: [] },
       { readonly: [], edit: [], broad: [] },
@@ -199,5 +228,20 @@ describe('worker extra MCP servers loader (NOT-1192)', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('unreadable owner file (injected EACCES) is exact silent empty load like missing', () => {
+    const unreadable = loadWorkerExtraMcpServers(
+      { [WORKER_EXTRA_MCP_SERVERS_FILE_ENV]: '/nonexistent-owner/worker-mcp.json' },
+      () => ({ error: 'EACCES: permission denied' }),
+    );
+    expect(unreadable).toEqual({ servers: [], names: [], warnings: [] });
+    // And identical to the missing-path outcome.
+    const missing = loadWorkerExtraMcpServers(
+      { [WORKER_EXTRA_MCP_SERVERS_FILE_ENV]: '/nonexistent-owner/worker-mcp.json' },
+      () => ({ missing: true }),
+    );
+    expect(unreadable).toEqual(missing);
+    expect(extraMcpAttachNotice(unreadable)).toBeNull();
   });
 });
