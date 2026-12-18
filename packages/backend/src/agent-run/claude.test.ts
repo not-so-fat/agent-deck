@@ -15,6 +15,7 @@ import type { AdapterStartArgs, NormalizedEvent, RunToolsProfile } from './adapt
 import {
   CLAUDE_WORKER_INPUT_SETTLE_MS,
   CLAUDE_WORKER_SESSION_STATE_ENV,
+  buildClaudeWorkerMcpServers,
   claudeQueryPromptText,
   createClaudeAdapter,
   createClaudeWorkerInput,
@@ -24,6 +25,7 @@ import {
   type RunQueryUserMessage,
 } from './claude';
 import { claudeAllowedToolsForProfile, claudeSettingsForProfile } from './claude-policy';
+import { parseWorkerExtraMcpServers } from './worker-extra-mcp-servers';
 
 const CWD = '/tmp/not-748-work';
 const HOME = '/tmp/not-748-home';
@@ -481,5 +483,84 @@ describe('contained Claude worker OOM classification (NOT-837)', () => {
     } finally {
       fs.rmSync(bin, { recursive: true, force: true });
     }
+  });
+});
+
+describe('claude worker extra MCP servers (NOT-1192)', () => {
+  const PROBE_LOAD = parseWorkerExtraMcpServers(
+    JSON.stringify({
+      servers: {
+        probe: {
+          command: 'probe-mcp',
+          args: ['--serve'],
+          tools: { readonly: ['allowed_ro'], edit: ['allowed_ro', 'allowed_edit'] },
+        },
+      },
+    }),
+  );
+
+  it('built mcpServers includes the fixture probe beside agent-deck (agent-deck only without extras)', () => {
+    const withExtras = buildClaudeWorkerMcpServers({ cwd: CWD }, PROBE_LOAD);
+    expect(Object.keys(withExtras).sort()).toEqual(['agent-deck', 'probe']);
+    expect(withExtras['agent-deck']).toMatchObject({ type: 'http' });
+    expect(withExtras.probe).toEqual({ type: 'stdio', command: 'probe-mcp', args: ['--serve'] });
+
+    const withoutExtras = buildClaudeWorkerMcpServers({ cwd: CWD });
+    expect(Object.keys(withoutExtras)).toEqual(['agent-deck']);
+    expect(withoutExtras['agent-deck']).toMatchObject({ type: 'http' });
+  });
+
+  it('start merges extras into SDK options, keeps strict isolation, and logs server names', async () => {
+    const sdk = fakeSdk([{ bash: [], liveTasksAfter: [] }]);
+    const adapter = createClaudeAdapter({
+      query: sdk.query,
+      homeDir: HOME,
+      tmpDir: TMP,
+      loadExtraMcpServers: () => PROBE_LOAD,
+    });
+
+    const events = await drain(adapter.start(startArgs('readonly')));
+
+    expect(sdk.seen.options?.mcpServers?.probe).toEqual({
+      type: 'stdio',
+      command: 'probe-mcp',
+      args: ['--serve'],
+    });
+    expect(sdk.seen.options?.mcpServers?.['agent-deck']).toMatchObject({ type: 'http' });
+    expect(sdk.seen.options?.strictMcpConfig).toBe(true);
+    expect(sdk.seen.options?.settingSources).toEqual([]);
+    expect(sdk.seen.options?.allowedTools).toContain('mcp__probe__allowed_ro');
+    expect(sdk.seen.options?.allowedTools).not.toContain('mcp__probe__allowed_edit');
+    const notices = events.filter((e) => e.kind === 'notice').map((e) => (e as { message: string }).message);
+    expect(notices).toContain('Worker extra MCP servers attached: probe');
+  });
+
+  it('start without extras connects agent-deck only and emits no attach notice', async () => {
+    const sdk = fakeSdk([{ bash: [], liveTasksAfter: [] }]);
+    const adapter = createClaudeAdapter({ query: sdk.query, homeDir: HOME, tmpDir: TMP });
+
+    const events = await drain(adapter.start(startArgs('readonly')));
+
+    expect(Object.keys(sdk.seen.options?.mcpServers ?? {})).toEqual(['agent-deck']);
+    expect(sdk.seen.options?.allowedTools).not.toContain('mcp__probe__allowed_ro');
+    const notices = events.filter((e) => e.kind === 'notice').map((e) => (e as { message: string }).message);
+    expect(notices.join('\n')).not.toContain('extra MCP servers attached');
+  });
+
+  it('start with an invalid owner file warns once and connects agent-deck only', async () => {
+    const sdk = fakeSdk([{ bash: [], liveTasksAfter: [] }]);
+    const adapter = createClaudeAdapter({
+      query: sdk.query,
+      homeDir: HOME,
+      tmpDir: TMP,
+      loadExtraMcpServers: () => parseWorkerExtraMcpServers('{broken'),
+    });
+
+    const events = await drain(adapter.start(startArgs('readonly')));
+
+    expect(Object.keys(sdk.seen.options?.mcpServers ?? {})).toEqual(['agent-deck']);
+    const notices = events.filter((e) => e.kind === 'notice').map((e) => (e as { message: string }).message);
+    expect(notices.some((message) => message.includes('agent-deck only'))).toBe(true);
+    expect(notices.join('\n')).not.toContain('extra MCP servers attached');
   });
 });

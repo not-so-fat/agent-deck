@@ -41,10 +41,11 @@
  *   lifts the sandbox entirely (`--disable-sandbox`), so shell, network,
  *   and web run unrestricted there; mutating Agent Deck operations stay
  *   gated server-side per the shared profile (NOT-669).
- * - Per-run MCP identity (NOT-671): the child spawns with `XDG_CONFIG_HOME`
- *   pointed at a per-run worker config whose `muse/settings.json` holds
- *   ONLY the run's `agent-deck` entry (daemon URL plus the workspace,
- *   launch-deck, playbook-pin, and worker-token headers), with the real
+ * - Per-run MCP identity (NOT-671; owner extras NOT-1192): the child spawns
+ *   with `XDG_CONFIG_HOME` pointed at a per-run worker config whose
+ *   `muse/settings.json` holds the run's `agent-deck` entry (daemon URL plus the workspace,
+ *   launch-deck, playbook-pin, and worker-token headers) plus any
+ *   owner-listed stdio extras (NOT-1192), with the real
  *   `muse/auth.json` copied in so sign-in survives the isolation. Sessions
  *   live outside the config home, so resume is unaffected. A project
  *   `.mcp.json` (cwd up to the filesystem root) defining any non-`agent-deck`
@@ -82,6 +83,12 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  extraMcpAttachNotice,
+  extraMcpMuseEntries,
+  loadWorkerExtraMcpServers,
+  type WorkerExtraMcpLoad,
+} from './worker-extra-mcp-servers';
 import {
   WORKER_MEMORY_LIMIT_EXCEEDED,
   workerWasOomKilled,
@@ -291,14 +298,27 @@ export function buildMuseWorkerMcpEntry(
 }
 
 /**
- * Full `muse/settings.json` document holding ONLY the run's entry (NOT-671).
- * The schema version is the exact value Muse requires (NOT-387); without it
- * the worker config is rejected at startup.
+ * Full `muse/settings.json` document (user layer): the run's `agent-deck`
+ * entry plus any owner-listed extra stdio servers merged beside it
+ * (NOT-1192). With no extras it holds ONLY the run entry, exactly as
+ * before. The schema version is the exact value Muse requires
+ * (NOT-387); without it the worker config is rejected at startup. An
+ * extras key named `agent-deck` is dropped defensively (the loader
+ * already rejects it) so it can never shadow the authenticated entry.
+ * No `--trust-workspace` is involved: extras ride the per-run user-layer
+ * config like the run entry itself.
  */
 export function buildMuseWorkerSettingsDocument(
   entry: Record<string, unknown>,
+  extraEntries?: Record<string, Record<string, unknown>>,
 ): Record<string, unknown> {
-  return { schema_version: 1, mcpServers: { 'agent-deck': entry } };
+  const mcpServers: Record<string, unknown> = { 'agent-deck': entry };
+  for (const [name, extraEntry] of Object.entries(extraEntries ?? {})) {
+    if (name !== 'agent-deck') {
+      mcpServers[name] = extraEntry;
+    }
+  }
+  return { schema_version: 1, mcpServers };
 }
 
 /**
@@ -845,6 +865,12 @@ export type MuseAdapterDeps = {
   readFile?: MuseFileReader;
   /** Allocate a fresh worker-config directory; defaults to a tmpdir mkdtemp. */
   makeWorkerConfig?: () => string;
+  /**
+   * Owner-listed extra MCP servers loader (NOT-1192); defaults to reading
+   * `AGENT_DECK_WORKER_MCP_SERVERS_FILE` from the worker env at spawn.
+   * Tests inject a fixed load.
+   */
+  loadExtraMcpServers?: () => WorkerExtraMcpLoad;
 };
 
 export function defaultMuseMakeWorkerConfig(): string {
@@ -857,6 +883,12 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
   const spawnFn = deps.spawn ?? defaultMuseSpawn;
   const readFile = deps.readFile ?? defaultMuseFileReader;
   const makeWorkerConfig = deps.makeWorkerConfig ?? defaultMuseMakeWorkerConfig;
+  // NOT-1192: owner-listed extras, loaded at spawn from the worker env by
+  // default (tests inject a fixed load). Unset/missing → agent-deck only.
+  const loadExtras = (scratchDir?: string): WorkerExtraMcpLoad =>
+    deps.loadExtraMcpServers
+      ? deps.loadExtraMcpServers()
+      : loadWorkerExtraMcpServers(runWorkerEnv(scratchDir));
 
   return {
     id: 'muse',
@@ -930,6 +962,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
           configHome: dryRunHome,
           settingsDocument: buildMuseWorkerSettingsDocument(
             buildMuseWorkerMcpEntry({ workspaceRoot: args.cwd }),
+            extraMcpMuseEntries(loadExtras(args.scratchDir)),
           ),
         });
       } catch (error) {
@@ -969,6 +1002,22 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
           sessionId: args.resumeId,
         };
       }
+      // NOT-1192: owner-listed extras loaded at spawn from the worker env,
+      // merged into the per-run user-layer settings beside `agent-deck`
+      // (never via `--trust-workspace`). Unset/missing → agent-deck only;
+      // invalid file → warning notice + agent-deck only.
+      const extraMcpServers = loadExtras(args.scratchDir);
+      for (const warning of extraMcpServers.warnings) {
+        yield { kind: 'notice', message: warning };
+      }
+      const attachNotice = extraMcpAttachNotice(extraMcpServers);
+      if (attachNotice) {
+        yield {
+          kind: 'notice',
+          message: attachNotice,
+          ...(args.resumeId !== undefined ? { sessionId: args.resumeId } : {}),
+        };
+      }
       const wrapSpawnError = (error: unknown): Error =>
         new Error(
           `muse run failed: ${String(error instanceof Error ? error.message : error).slice(0, 300)}`,
@@ -989,6 +1038,7 @@ export function createMuseAdapter(deps: MuseAdapterDeps = {}): ClientAdapter {
               ...(args.launchDeckId ? { launchDeckId: args.launchDeckId } : {}),
               runToken: args.runToken,
             }),
+            extraMcpMuseEntries(extraMcpServers),
           ),
           ...(authText ? { authText } : {}),
         });

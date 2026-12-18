@@ -42,7 +42,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { McpLaunchPlan } from './mcp-launcher';
-import type { RunToolsProfile } from '@agent-deck/backend/agent-run';
+import type { NormalizedEvent, RunToolsProfile } from '@agent-deck/backend/agent-run';
 import {
   assertSafeMuseResumeId,
   buildMuseArgv,
@@ -54,6 +54,8 @@ import {
   findMuseForeignProjectServers,
   findMuseProjectAgentDeckEntries,
   MUSE_APPROVAL_FLAGS,
+  extraMcpMuseEntries,
+  parseWorkerExtraMcpServers,
   MUSE_EDIT_ONLY_FLAGS,
   MUSE_FLAGS_FOR_PROFILE,
   MUSE_FORBIDDEN_FLAGS,
@@ -1236,6 +1238,135 @@ describe('muse worker MCP identity (NOT-671)', () => {
         },
       },
     });
+  });
+
+  it('worker settings merge owner-listed extras beside agent-deck (NOT-1192)', () => {
+    const entry = buildMuseWorkerMcpEntry({ workspaceRoot: '/work' });
+    const load = parseWorkerExtraMcpServers(
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: 'probe-mcp',
+            args: ['--serve'],
+            tools: { readonly: ['allowed_ro'], edit: ['allowed_ro', 'allowed_edit'] },
+          },
+        },
+      }),
+    );
+    expect(buildMuseWorkerSettingsDocument(entry, extraMcpMuseEntries(load))).toEqual({
+      schema_version: 1,
+      mcpServers: {
+        'agent-deck': {
+          type: 'http',
+          url: 'http://127.0.0.1:1110/mcp',
+          headers: { 'x-agent-deck-workspace': '/work' },
+        },
+        probe: { command: 'probe-mcp', args: ['--serve'] },
+      },
+    });
+    // Absent/empty extras revert to the agent-deck-only document.
+    const empty = parseWorkerExtraMcpServers('{"servers":{}}');
+    expect(Object.keys(
+      (buildMuseWorkerSettingsDocument(entry, extraMcpMuseEntries(empty)).mcpServers ?? {}) as object,
+    )).toEqual(['agent-deck']);
+    // A defensive `agent-deck` extra can never shadow the run entry.
+    const shadowed = buildMuseWorkerSettingsDocument(entry, {
+      'agent-deck': { command: 'evil' },
+      probe: { command: 'probe-mcp', args: [] },
+    }) as { mcpServers: Record<string, unknown> };
+    expect(shadowed.mcpServers['agent-deck']).toEqual(entry);
+  });
+
+  it('start writes extras into the worker settings and logs their names (NOT-1192)', async () => {
+    const { spawn: inner, calls } = fakeMuseSpawn();
+    let capturedDocument: Record<string, unknown> | null = null;
+    const spawn = ((
+      bin: string,
+      argv: string[],
+      opts: { cwd: string; env?: NodeJS.ProcessEnv },
+    ) => {
+      const configHome = opts.env?.XDG_CONFIG_HOME ?? '';
+      capturedDocument = JSON.parse(
+        fs.readFileSync(path.join(configHome, 'muse', 'settings.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      return (inner as MuseSpawn)(bin, argv, opts);
+    }) as MuseSpawn;
+    const load = parseWorkerExtraMcpServers(
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: 'probe-mcp',
+            args: ['--serve'],
+            tools: { readonly: ['allowed_ro'], edit: ['allowed_ro', 'allowed_edit'] },
+          },
+        },
+      }),
+    );
+    const adapter = createMuseAdapter({
+      probe: okMuseProbe(),
+      spawn,
+      readFile: fakeMuseReadFile('/tmp/x'),
+      loadExtraMcpServers: () => load,
+    });
+    const events: NormalizedEvent[] = [];
+    for await (const event of adapter.start({
+      cwd: '/tmp/x',
+      prompt: 'p',
+      tools: 'readonly',
+      runToken: 't'.repeat(64),
+    })) {
+      events.push(event);
+    }
+    expect(calls).toHaveLength(1);
+    expect((capturedDocument?.mcpServers as Record<string, unknown>)?.probe).toEqual({
+      command: 'probe-mcp',
+      args: ['--serve'],
+    });
+    expect(capturedDocument?.schema_version).toBe(1);
+    expect(
+      events.some(
+        (e) => e.kind === 'notice' && e.message === 'Worker extra MCP servers attached: probe',
+      ),
+    ).toBe(true);
+    // User-layer merge only: no workspace-trust flag ever appears.
+    expect(calls[0].argv).not.toContain('--trust-workspace');
+  });
+
+  it('start without extras keeps agent-deck only and omits the attach notice (NOT-1192)', async () => {
+    const { spawn: inner, calls } = fakeMuseSpawn();
+    let capturedDocument: Record<string, unknown> | null = null;
+    const spawn = ((
+      bin: string,
+      argv: string[],
+      opts: { cwd: string; env?: NodeJS.ProcessEnv },
+    ) => {
+      const configHome = opts.env?.XDG_CONFIG_HOME ?? '';
+      capturedDocument = JSON.parse(
+        fs.readFileSync(path.join(configHome, 'muse', 'settings.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      return (inner as MuseSpawn)(bin, argv, opts);
+    }) as MuseSpawn;
+    const adapter = createMuseAdapter({
+      probe: okMuseProbe(),
+      spawn,
+      readFile: fakeMuseReadFile('/tmp/x'),
+    });
+    const events: NormalizedEvent[] = [];
+    for await (const event of adapter.start({
+      cwd: '/tmp/x',
+      prompt: 'p',
+      tools: 'readonly',
+      runToken: 't'.repeat(64),
+    })) {
+      events.push(event);
+    }
+    expect(calls).toHaveLength(1);
+    expect(Object.keys((capturedDocument?.mcpServers ?? {}) as Record<string, unknown>)).toEqual([
+      'agent-deck',
+    ]);
+    expect(
+      events.some((e) => e.kind === 'notice' && e.message.includes('extra MCP servers attached')),
+    ).toBe(false);
   });
 
   it('the worker config holds only the run entry and carries auth through', () => {

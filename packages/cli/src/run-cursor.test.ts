@@ -34,6 +34,8 @@ import {
   cursorEventsFromOutput,
   cursorHelpTextSupportsEnforcement,
   cursorSandboxHostSupport,
+  extraMcpCursorEntries,
+  parseWorkerExtraMcpServers,
   defaultCursorFileReader,
   defaultCursorSandboxProbe,
   findCursorForeignProjectServers,
@@ -1197,6 +1199,126 @@ describe('cursor worker MCP identity (NOT-671)', () => {
         },
       },
     });
+  });
+
+  it('worker document merges owner-listed extras beside agent-deck (NOT-1192)', () => {
+    const entry = buildCursorWorkerMcpEntry({ workspaceRoot: '/work' });
+    const load = parseWorkerExtraMcpServers(
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: 'probe-mcp',
+            args: ['--serve'],
+            tools: { readonly: ['allowed_ro'], edit: ['allowed_ro', 'allowed_edit'] },
+          },
+        },
+      }),
+    );
+    expect(buildCursorWorkerMcpDocument(entry, extraMcpCursorEntries(load))).toEqual({
+      mcpServers: {
+        'agent-deck': {
+          url: 'http://127.0.0.1:1110/mcp',
+          headers: { 'x-agent-deck-workspace': '/work' },
+        },
+        probe: { command: 'probe-mcp', args: ['--serve'] },
+      },
+    });
+    // Absent/empty extras revert to the agent-deck-only document.
+    const empty = parseWorkerExtraMcpServers('{"servers":{}}');
+    expect(Object.keys(
+      (buildCursorWorkerMcpDocument(entry, extraMcpCursorEntries(empty)).mcpServers ?? {}) as object,
+    )).toEqual(['agent-deck']);
+    // A defensive `agent-deck` extra can never shadow the run entry.
+    const shadowed = buildCursorWorkerMcpDocument(entry, {
+      'agent-deck': { command: 'evil' },
+      probe: { command: 'probe-mcp', args: [] },
+    }) as { mcpServers: Record<string, unknown> };
+    expect(shadowed.mcpServers['agent-deck']).toEqual(entry);
+  });
+
+  it('start writes extras into the worker-home mcp.json and logs their names (NOT-1192)', async () => {
+    const osHome = makeOsHome();
+    const { spawn: inner, calls } = fakeCursorSpawn();
+    let capturedDocument: Record<string, unknown> | null = null;
+    const spawn = ((bin: string, argv: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }) => {
+      const home = opts.env?.HOME ?? '';
+      capturedDocument = JSON.parse(
+        fs.readFileSync(path.join(home, '.cursor', 'mcp.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      return (inner as CursorSpawn)(bin, argv, opts);
+    }) as CursorSpawn;
+    const load = parseWorkerExtraMcpServers(
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: 'probe-mcp',
+            args: ['--serve'],
+            tools: { readonly: ['allowed_ro'], edit: ['allowed_ro', 'allowed_edit'] },
+          },
+        },
+      }),
+    );
+    const adapter = createCursorAdapter({
+      probe: okCursorProbe(),
+      spawn,
+      readFile: () => null,
+      homedir: () => osHome,
+      loadExtraMcpServers: () => load,
+    });
+    const events: NormalizedEvent[] = [];
+    for await (const event of adapter.start({
+      cwd: '/tmp/x',
+      prompt: 'p',
+      tools: 'readonly',
+      runToken: 't'.repeat(64),
+    })) {
+      events.push(event);
+    }
+    expect(calls).toHaveLength(1);
+    expect((capturedDocument?.mcpServers as Record<string, unknown>)?.probe).toEqual({
+      command: 'probe-mcp',
+      args: ['--serve'],
+    });
+    expect(
+      events.some(
+        (e) => e.kind === 'notice' && e.message === 'Worker extra MCP servers attached: probe',
+      ),
+    ).toBe(true);
+  });
+
+  it('start without extras keeps agent-deck only and omits the attach notice (NOT-1192)', async () => {
+    const osHome = makeOsHome();
+    const { spawn: inner, calls } = fakeCursorSpawn();
+    let capturedDocument: Record<string, unknown> | null = null;
+    const spawn = ((bin: string, argv: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }) => {
+      const home = opts.env?.HOME ?? '';
+      capturedDocument = JSON.parse(
+        fs.readFileSync(path.join(home, '.cursor', 'mcp.json'), 'utf8'),
+      ) as Record<string, unknown>;
+      return (inner as CursorSpawn)(bin, argv, opts);
+    }) as CursorSpawn;
+    const adapter = createCursorAdapter({
+      probe: okCursorProbe(),
+      spawn,
+      readFile: () => null,
+      homedir: () => osHome,
+    });
+    const events: NormalizedEvent[] = [];
+    for await (const event of adapter.start({
+      cwd: '/tmp/x',
+      prompt: 'p',
+      tools: 'readonly',
+      runToken: 't'.repeat(64),
+    })) {
+      events.push(event);
+    }
+    expect(calls).toHaveLength(1);
+    expect(Object.keys((capturedDocument?.mcpServers ?? {}) as Record<string, unknown>)).toEqual([
+      'agent-deck',
+    ]);
+    expect(
+      events.some((e) => e.kind === 'notice' && e.message.includes('extra MCP servers attached')),
+    ).toBe(false);
   });
 
   it('the worker home holds only the run entry and symlinks everything else', () => {

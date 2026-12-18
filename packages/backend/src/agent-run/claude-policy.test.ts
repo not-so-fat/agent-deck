@@ -35,6 +35,7 @@ import {
   type ClaudePolicyContext,
 } from './claude-policy';
 import { WORKER_PROFILES } from './profiles';
+import { parseWorkerExtraMcpServers } from './worker-extra-mcp-servers';
 
 const CTX = (profile: 'readonly' | 'edit'): ClaudePolicyContext => ({
   profile,
@@ -473,5 +474,107 @@ describe('claude tool-call decisions (NOT-672)', () => {
     expect(decideClaudeToolCall('mcp__agent-deck__bind_workspace', {}, CTX('edit'))).toEqual({ decision: 'allow' });
     expect(decideClaudeToolCall('mcp__agent-deck__start_run', {}, CTX('edit')).decision).toBe('deny');
     expect(decideClaudeToolCall('mcp__other__get_run', {}, CTX('edit')).decision).toBe('deny');
+  });
+});
+
+describe('claude worker policy with owner-listed extra MCP servers (NOT-1192)', () => {
+  const EXTRAS = parseWorkerExtraMcpServers(
+    JSON.stringify({
+      servers: {
+        probe: {
+          command: 'probe-mcp',
+          args: ['--serve'],
+          tools: { readonly: ['allowed_ro'], edit: ['allowed_ro', 'allowed_edit'] },
+        },
+      },
+    }),
+  );
+  const withExtras = (profile: 'readonly' | 'edit'): ClaudePolicyContext => ({
+    ...CTX(profile),
+    extraMcpServers: EXTRAS,
+  });
+
+  it('allows listed tools per profile and denies forbidden/unlisted on both', () => {
+    expect(EXTRAS.names).toEqual(['probe']);
+    // Readonly: only the readonly list.
+    expect(decideClaudeToolCall('mcp__probe__allowed_ro', {}, withExtras('readonly'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__probe__allowed_edit', {}, withExtras('readonly')).decision).toBe(
+      'deny',
+    );
+    expect(decideClaudeToolCall('mcp__probe__forbidden', {}, withExtras('readonly')).decision).toBe('deny');
+    expect(
+      decideClaudeToolCall('mcp__unlisted-server__tool', {}, withExtras('readonly')).decision,
+    ).toBe('deny');
+    // Edit: readonly + edit lists.
+    expect(decideClaudeToolCall('mcp__probe__allowed_ro', {}, withExtras('edit'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__probe__allowed_edit', {}, withExtras('edit'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__probe__forbidden', {}, withExtras('edit')).decision).toBe('deny');
+    expect(decideClaudeToolCall('mcp__unlisted-server__tool', {}, withExtras('edit')).decision).toBe(
+      'deny',
+    );
+    // Agent Deck MCP rules are unchanged alongside the extras.
+    expect(decideClaudeToolCall('mcp__agent-deck__get_run', {}, withExtras('readonly'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__agent-deck__switch_deck', {}, withExtras('edit')).decision).toBe(
+      'deny',
+    );
+  });
+
+  it('allows dotted MCP tool names only when listed for the profile', () => {
+    const dotted = parseWorkerExtraMcpServers(
+      JSON.stringify({
+        servers: {
+          probe: {
+            command: 'probe-mcp',
+            tools: { readonly: ['memory.search'], edit: ['memory.search', 'memory.save'] },
+          },
+        },
+      }),
+    );
+    expect(dotted.warnings).toEqual([]);
+    const dottedCtx = (profile: 'readonly' | 'edit'): ClaudePolicyContext => ({
+      ...CTX(profile),
+      extraMcpServers: dotted,
+    });
+    expect(decideClaudeToolCall('mcp__probe__memory.search', {}, dottedCtx('readonly'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__probe__memory.save', {}, dottedCtx('readonly')).decision).toBe('deny');
+    expect(decideClaudeToolCall('mcp__probe__memory.save', {}, dottedCtx('edit'))).toEqual({
+      decision: 'allow',
+    });
+    expect(decideClaudeToolCall('mcp__probe__memory.forbidden', {}, dottedCtx('edit')).decision).toBe('deny');
+    expect(claudeAllowedToolsForProfile('readonly', dotted)).toContain('mcp__probe__memory.search');
+    expect(claudeAllowedToolsForProfile('readonly', dotted)).not.toContain('mcp__probe__memory.save');
+  });
+
+  it('denies every extra tool when no extras are loaded (pre-change behavior)', () => {
+    for (const profile of ['readonly', 'edit'] as const) {
+      expect(decideClaudeToolCall('mcp__probe__allowed_ro', {}, CTX(profile)).decision).toBe('deny');
+      expect(decideClaudeToolCall('mcp__probe__allowed_edit', {}, CTX(profile)).decision).toBe('deny');
+      expect(decideClaudeToolCall('mcp__probe__forbidden', {}, CTX(profile)).decision).toBe('deny');
+      expect(decideClaudeToolCall('mcp__unlisted-server__tool', {}, CTX(profile)).decision).toBe('deny');
+    }
+  });
+
+  it('only the exact listed tools enter the allow rules (no wildcard)', () => {
+    expect(claudeAllowedToolsForProfile('readonly', EXTRAS)).toContain('mcp__probe__allowed_ro');
+    expect(claudeAllowedToolsForProfile('readonly', EXTRAS)).not.toContain('mcp__probe__allowed_edit');
+    expect(claudeAllowedToolsForProfile('edit', EXTRAS)).toContain('mcp__probe__allowed_edit');
+    expect(claudeAllowedToolsForProfile('edit', EXTRAS).join('\n')).not.toContain('mcp__probe__*');
+    expect(
+      claudeSettingsForProfile('readonly', { homeDir: '/home/agent', tmpDir: '/tmp' }, EXTRAS)
+        .permissions.allow,
+    ).toContain('mcp__probe__allowed_ro');
+    // Without extras the allow lists match the pre-change sets exactly.
+    expect(claudeAllowedToolsForProfile('readonly')).not.toContain('mcp__probe__allowed_ro');
+    expect(claudeAllowedToolsForProfile('edit')).not.toContain('mcp__probe__allowed_edit');
   });
 });

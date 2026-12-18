@@ -10,8 +10,10 @@
  * settings. `allow` pre-approves exact tools only; shell (both profiles)
  * and file writes (edit) route through `ask` to the `canUseTool` host gate
  * deciding from the same policy, so no call executes without its per-call
- * verdict. Exactly one MCP server connects (the per-run inline `agent-deck`
- * entry with the worker headers, `strictMcpConfig`). Client-reported
+ * verdict. The per-run inline `agent-deck` entry (worker headers,
+ * `strictMcpConfig`) is the only server unless the owner lists extras
+ * (NOT-1192), which merge beside it as stdio servers gated by the same
+ * profile policy. Client-reported
  * denials — streaming `permission_denied` frames and the authoritative
  * `result.permission_denials` list — become `denial` normalized events the
  * run service records with the effective profile. Resume re-applies the
@@ -38,6 +40,12 @@ import {
   type RunToolsProfile,
 } from './adapter';
 import { runWorkerEnv } from './worker-env';
+import {
+  extraMcpAttachNotice,
+  extraMcpClaudeEntries,
+  loadWorkerExtraMcpServers,
+  type WorkerExtraMcpLoad,
+} from './worker-extra-mcp-servers';
 import {
   WORKER_MEMORY_LIMIT_EXCEEDED,
   workerWasOomKilled,
@@ -326,6 +334,20 @@ export type RunPinHttpMcpServer = {
   headers: Record<string, string>;
 };
 
+/**
+ * Owner-listed stdio MCP server (NOT-1192): the SDK's
+ * `McpStdioServerConfig` surface the worker passes for listed extras.
+ */
+export type RunStdioMcpServer = {
+  type: 'stdio';
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+};
+
+/** Any inline MCP server a worker run connects (agent-deck HTTP + extras). */
+export type RunMcpServerConfig = RunPinHttpMcpServer | RunStdioMcpServer;
+
 export type RunQueryOptions = {
   cwd: string;
   resume?: string;
@@ -334,8 +356,8 @@ export type RunQueryOptions = {
   allowedTools: readonly string[];
   /** Aborts the SDK session when the run is canceled (NOT-481). */
   abortController?: AbortController;
-  /** Inline MCP servers for this session (NOT-537). */
-  mcpServers?: Record<string, RunPinHttpMcpServer>;
+  /** Inline MCP servers for this session (NOT-537; owner extras NOT-1192). */
+  mcpServers?: Record<string, RunMcpServerConfig>;
   /** Ignore every configured MCP server except `mcpServers` (NOT-537). */
   strictMcpConfig?: boolean;
   /** Flag-layer worker settings: explicit allow/ask/deny, never a human (NOT-672). */
@@ -373,12 +395,20 @@ export function createClaudeWorkerCanUseTool(input: {
   homeDir: string;
   tmpDir: string;
   tools: RunToolsProfile;
+  /** Owner-listed extras attached to this run (NOT-1192). */
+  extraMcpServers?: WorkerExtraMcpLoad;
 }): RunCanUseTool {
   return async (toolName, toolInput) => {
     const verdict = decideClaudeToolCall(
       toolName,
       toolInput,
-      { profile: input.tools, cwd: input.cwd, homeDir: input.homeDir, tmpDir: input.tmpDir },
+      {
+        profile: input.tools,
+        cwd: input.cwd,
+        homeDir: input.homeDir,
+        tmpDir: input.tmpDir,
+        ...(input.extraMcpServers ? { extraMcpServers: input.extraMcpServers } : {}),
+      },
     );
     if (verdict.decision === 'allow') {
       return verdict.updatedCommand !== undefined
@@ -443,6 +473,24 @@ export function buildClaudeRunMcpServer(
   };
 }
 
+/**
+ * The run's full inline MCP map (NOT-1192): the `agent-deck` HTTP server
+ * plus every owner-listed stdio extra beside it. With no extras loaded
+ * the map is exactly the pre-feature `{ 'agent-deck': … }` entry. The
+ * loader rejects an `agent-deck` extra name, so extras can never shadow
+ * the authenticated run entry.
+ */
+export function buildClaudeWorkerMcpServers(
+  input: { cwd: string; playbookPin?: RunPlaybookPin; launchDeckId?: string; runToken?: string },
+  extraMcpServers?: WorkerExtraMcpLoad,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, RunMcpServerConfig> {
+  return {
+    [CLAUDE_WORKER_MCP_SERVER]: buildClaudeRunMcpServer(input, env),
+    ...(extraMcpServers ? extraMcpClaudeEntries(extraMcpServers) : {}),
+  };
+}
+
 export type RunQueryFn = (params: {
   /** Always a streaming worker input (NOT-748); see {@link createClaudeWorkerInput}. */
   prompt: RunQueryPrompt;
@@ -483,6 +531,12 @@ export type ClaudeAdapterDeps = {
   homeDir?: string;
   /** OS temp dir for the edit file-write scope; defaults to `os.tmpdir()`. */
   tmpDir?: string;
+  /**
+   * Owner-listed extra MCP servers loader (NOT-1192); defaults to reading
+   * `AGENT_DECK_WORKER_MCP_SERVERS_FILE` from the worker env at spawn.
+   * Tests inject a fixed load.
+   */
+  loadExtraMcpServers?: () => WorkerExtraMcpLoad;
 };
 
 export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter {
@@ -566,6 +620,20 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
             `the requested profile (--tools ${args.tools}) is re-applied to the resumed session.`,
           sessionId: args.resumeId,
         };
+      }
+      // NOT-1192: owner-listed extra MCP servers, loaded at spawn from the
+      // worker env (`AGENT_DECK_WORKER_MCP_SERVERS_FILE`). Unset/missing →
+      // agent-deck only, identical to before; invalid file → warning
+      // notice + agent-deck only (fail closed, names only, no secrets).
+      const extraMcpServers = (
+        deps.loadExtraMcpServers ?? (() => loadWorkerExtraMcpServers(runWorkerEnv(args.scratchDir)))
+      )();
+      for (const warning of extraMcpServers.warnings) {
+        yield { kind: 'notice', message: warning };
+      }
+      const attachNotice = extraMcpAttachNotice(extraMcpServers);
+      if (attachNotice) {
+        yield { kind: 'notice', message: attachNotice };
       }
       let abortController: AbortController | undefined;
       if (args.control) {
@@ -657,28 +725,30 @@ export function createClaudeAdapter(deps: ClaudeAdapterDeps = {}): ClientAdapter
           ...(args.resumeId ? { resume: args.resumeId } : {}),
           settingSources: [...CLAUDE_WORKER_SETTING_SOURCES],
           permissionMode: CLAUDE_WORKER_PERMISSION_MODE,
-          allowedTools: [...claudeAllowedToolsForProfile(args.tools)],
+          allowedTools: [...claudeAllowedToolsForProfile(args.tools, extraMcpServers)],
           disallowedTools: [],
           skills: [...CLAUDE_WORKER_SKILLS],
-          settings: claudeSettingsForProfile(args.tools, { homeDir, tmpDir }),
+          settings: claudeSettingsForProfile(args.tools, { homeDir, tmpDir }, extraMcpServers),
           additionalDirectories: [homeDir, tmpDir],
           canUseTool: createClaudeWorkerCanUseTool({
             cwd: args.cwd,
             homeDir,
             tmpDir,
             tools: args.tools,
+            extraMcpServers,
           }),
           ...(abortController ? { abortController } : {}),
           ...(args.model ? { model: args.model } : {}),
           ...(spawnContainedClaude ? { spawnClaudeCodeProcess: spawnContainedClaude } : {}),
-          mcpServers: {
-            [CLAUDE_WORKER_MCP_SERVER]: buildClaudeRunMcpServer({
+          mcpServers: buildClaudeWorkerMcpServers(
+            {
               cwd: args.cwd,
               ...(args.playbookPin ? { playbookPin: args.playbookPin } : {}),
               ...(args.launchDeckId ? { launchDeckId: args.launchDeckId } : {}),
               ...(args.runToken ? { runToken: args.runToken } : {}),
-            }),
-          },
+            },
+            extraMcpServers,
+          ),
           strictMcpConfig: true,
         },
       });

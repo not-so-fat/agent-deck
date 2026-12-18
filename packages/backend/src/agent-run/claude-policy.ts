@@ -43,6 +43,7 @@ import path from 'node:path';
 
 import { WORKER_PROFILES, type RunToolsProfile } from './profiles';
 import type { RunDenialKind } from './records';
+import { isExtraMcpToolAllowed, type WorkerExtraMcpLoad } from './worker-extra-mcp-servers';
 
 /**
  * Worker permission mode (NOT-672): `default`, so every call that no allow
@@ -357,6 +358,45 @@ export const CLAUDE_READONLY_UNZIP_LIST_FLAGS: readonly string[] = ['-c', '-l', 
 /** `mcp__agent-deck__<tool>` for every tool `profile` allows. */
 export function claudeMcpToolRules(profile: RunToolsProfile): string[] {
   return WORKER_PROFILES[profile].mcpAllowTools.map((tool) => `${CLAUDE_WORKER_MCP_TOOL_PREFIX}${tool}`);
+}
+
+/**
+ * Split `mcp__<server>__<tool>` into its server and tool names, or null
+ * when the shape is not exactly that (missing separator or empty part).
+ * The loader rejects `__` inside server/tool names (NOT-1192), so the
+ * first `__` after the prefix is the boundary.
+ */
+export function parseClaudeMcpToolName(toolName: string): { server: string; tool: string } | null {
+  if (!toolName.startsWith('mcp__')) {
+    return null;
+  }
+  const rest = toolName.slice('mcp__'.length);
+  const boundary = rest.indexOf('__');
+  if (boundary <= 0 || boundary + 2 >= rest.length) {
+    return null;
+  }
+  return { server: rest.slice(0, boundary), tool: rest.slice(boundary + 2) };
+}
+
+/**
+ * `mcp__<extraServer>__<tool>` rules for the owner-listed servers
+ * (NOT-1192): exactly the tools the owner file allows on `profile` —
+ * never a wildcard. Empty when no extras are loaded.
+ */
+export function claudeExtraMcpToolRules(
+  profile: RunToolsProfile,
+  extraMcpServers?: WorkerExtraMcpLoad,
+): string[] {
+  if (!extraMcpServers) {
+    return [];
+  }
+  const rules: string[] = [];
+  for (const server of extraMcpServers.servers) {
+    for (const tool of server.tools[profile]) {
+      rules.push(`mcp__${server.name}__${tool}`);
+    }
+  }
+  return rules;
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,6 +1118,11 @@ export type ClaudePolicyContext = {
   homeDir: string;
   /** OS temp dir (scratch space for builds and tooling). */
   tmpDir: string;
+  /**
+   * Owner-listed extra MCP servers attached to this run (NOT-1192).
+   * Absent or empty: only `agent-deck` MCP tools are allowed, as before.
+   */
+  extraMcpServers?: WorkerExtraMcpLoad;
 };
 
 export type ClaudeToolDecision =
@@ -1190,8 +1235,9 @@ export function claudeDenialTargetForInput(toolName: string, input: unknown): st
  * web reads, session todos, read-only shell, and the profile's Agent Deck
  * MCP tools; edit additionally allows writes in scope, any shell,
  * subagents, task tracking, and Monitor. Both profiles deny question
- * prompts (a headless worker never waits), skill execution, non-worker
- * MCP servers, and everything unlisted. MCP denials name the full
+ * prompts (a headless worker never waits), skill execution, MCP servers
+ * outside `agent-deck` plus the owner-listed extras (NOT-1192, exact
+ * per-profile tool lists), and everything unlisted. MCP denials name the full
  * `mcp__agent-deck__<tool>` target; the server remains the authoritative
  * backstop (in particular the readonly `call_service_tool` annotation
  * gate, which only the server can check).
@@ -1259,17 +1305,36 @@ export function decideClaudeToolCall(
     }
     return { decision: 'allow' };
   }
-  // Agent Deck MCP tools: exactly the profile allow set. Any other MCP
-  // server prefix fails closed (worker runs connect to agent-deck only).
+  // Agent Deck MCP tools: exactly the profile allow set. Owner-listed
+  // extra servers (NOT-1192): exactly the tools the owner file allows on
+  // this profile. Any other MCP server (or unlisted tool) fails closed —
+  // with no extras loaded, only `agent-deck` is connected, as before.
   if (toolName.startsWith('mcp__')) {
-    if (!toolName.startsWith(CLAUDE_WORKER_MCP_TOOL_PREFIX)) {
-      return denyTool(toolName, `worker profile "${profile}": only the agent-deck MCP server is connected`);
+    if (toolName.startsWith(CLAUDE_WORKER_MCP_TOOL_PREFIX)) {
+      const mcpTool = toolName.slice(CLAUDE_WORKER_MCP_TOOL_PREFIX.length);
+      if (!(WORKER_PROFILES[profile].mcpAllowTools as readonly string[]).includes(mcpTool)) {
+        return denyTool(toolName, `worker profile "${profile}": MCP tool "${mcpTool}" is not allowed`);
+      }
+      return { decision: 'allow' };
     }
-    const mcpTool = toolName.slice(CLAUDE_WORKER_MCP_TOOL_PREFIX.length);
-    if (!(WORKER_PROFILES[profile].mcpAllowTools as readonly string[]).includes(mcpTool)) {
-      return denyTool(toolName, `worker profile "${profile}": MCP tool "${mcpTool}" is not allowed`);
+    const parsed = parseClaudeMcpToolName(toolName);
+    const extras = ctx.extraMcpServers;
+    if (parsed && extras) {
+      if (isExtraMcpToolAllowed(extras, profile, parsed.server, parsed.tool)) {
+        return { decision: 'allow' };
+      }
+      if (extras.names.includes(parsed.server)) {
+        return denyTool(
+          toolName,
+          `worker profile "${profile}": MCP tool "${parsed.tool}" on server "${parsed.server}" is not allowed`,
+        );
+      }
+      return denyTool(
+        toolName,
+        `worker profile "${profile}": MCP server "${parsed.server}" is not connected`,
+      );
     }
-    return { decision: 'allow' };
+    return denyTool(toolName, `worker profile "${profile}": only the agent-deck MCP server is connected`);
   }
   // The unlisted tail (TaskStop, ToolSearch, plan/cron/scheduling tools,
   // MCP resources, and anything newer than this list): denied by default.
@@ -1332,12 +1397,15 @@ export function claudeAskRulesForProfile(profile: RunToolsProfile): string[] {
  * call without consulting the host gate), as this function's filter
  * guarantees.
  */
-export function claudeAllowedToolsForProfile(profile: RunToolsProfile): string[] {
+export function claudeAllowedToolsForProfile(
+  profile: RunToolsProfile,
+  extraMcpServers?: WorkerExtraMcpLoad,
+): string[] {
   const ask = new Set(claudeAskRulesForProfile(profile));
   const builtins = (
     profile === 'edit' ? [...CLAUDE_WORKER_BASE_TOOLS, ...CLAUDE_EDIT_ONLY_TOOLS] : [...CLAUDE_WORKER_BASE_TOOLS]
   ).filter((tool) => !ask.has(tool));
-  return [...builtins, ...claudeMcpToolRules(profile)];
+  return [...builtins, ...claudeMcpToolRules(profile), ...claudeExtraMcpToolRules(profile, extraMcpServers)];
 }
 
 /** Explicit deny rules for `profile` (see `CLAUDE_*_DENY_RULES`). */
@@ -1356,6 +1424,7 @@ export function claudeDenyRulesForProfile(profile: RunToolsProfile): string[] {
 export function claudeSettingsForProfile(
   profile: RunToolsProfile,
   input: { homeDir: string; tmpDir: string },
+  extraMcpServers?: WorkerExtraMcpLoad,
 ): {
   permissions: {
     allow: string[];
@@ -1367,7 +1436,7 @@ export function claudeSettingsForProfile(
 } {
   return {
     permissions: {
-      allow: claudeAllowedToolsForProfile(profile),
+      allow: claudeAllowedToolsForProfile(profile, extraMcpServers),
       deny: claudeDenyRulesForProfile(profile),
       ask: claudeAskRulesForProfile(profile),
       defaultMode: CLAUDE_WORKER_PERMISSION_MODE,
