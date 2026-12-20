@@ -11,14 +11,15 @@
  * (`job-grant-v1.fixture.json`, replayed by `mcp-server.grant-auth.test.ts`)
  * pins the values the fixtures assert.
  *
- * Provenance / rebase note for NOT-1267: these two producer files
- * (`job-grant-contract.ts`, `job-grant-v1.fixture.json`) are carried on the
- * NOT-1268 branch because no merged NOT-1267 ref was reachable from the
- * execution sandbox (no local 1267 ref; upstream fetch impossible).
- * When rebasing onto merged NOT-1267, drop this file and the fixture from
- * the rebase unchanged-to-consumers: every NOT-1268 import and fixture
- * read names these exact paths, so the merged originals slot in without
- * consumer edits. Do not edit the contract shape on the consumer side.
+ * Consumption note for NOT-1267: this module and the consumer fixture
+ * (`job-grant-v1.fixture.json`) are the v1 producer contract at their
+ * canonical paths, consumed unchanged by NOT-1268 — the grant store,
+ * the HTTP routes, and the replay fixture import/read these exact paths
+ * instead of restating the shape. On rebase onto merged NOT-1267,
+ * replace these two files with the merged originals: every consumer
+ * import and fixture read names these paths, so the merged originals
+ * slot in without consumer edits. Do not edit the contract shape on
+ * the consumer side.
  *
  * Single-deck binding (v1): `JobGrantScope.deckId` is singular. A runner
  * grant's persisted `allowedDecks` is exactly `[deckId]` —
