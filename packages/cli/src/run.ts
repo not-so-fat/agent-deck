@@ -21,6 +21,8 @@ import path from 'node:path';
 import {
   createAgentRunService,
   createRunAdapter,
+  createRunnerExecutorFromEnv,
+  isRunnerExecutorEnabled,
   defaultClaudeClientProbe,
   missingRunClientMessage,
   runClientMessage,
@@ -375,6 +377,11 @@ export function createCliRunService(deps: RunDeps = {}): AgentRunService {
   const fakeBypassesGate = !deps.createAdapter && !deps.query && !deps.claude?.query && loadRunFakeBehavior();
   return createAgentRunService({
     homeDir: deps.homeDir ?? agentDeckHome(),
+    // NOT-1279: same reversible executor flag + HTTP Runner transport as
+    // the backend host, so `agent-deck run` forwards identically. The flag
+    // defaults off; a missing Runner URL fails confirmed pre-submit to local.
+    runnerExecutor: createRunnerExecutorFromEnv(),
+    runnerExecutorEnabled: () => isRunnerExecutorEnabled(),
     resolveDeck: selectResolveDeck(deps),
     resolvePlaybookPin:
       deps.resolvePlaybookPin ?? ((input) => createCollectionAdmin().resolvePlaybookPin(input)),

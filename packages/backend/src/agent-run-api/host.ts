@@ -1,5 +1,6 @@
 import {
   createAgentRunService,
+  createRunnerExecutorFromEnv,
   isRunnerExecutorEnabled,
   type AgentRunService,
   type AgentRunServiceDeps,
@@ -26,9 +27,13 @@ export function createBackendAgentRunService(
 export function backendAgentRunDeps(db: DatabaseManager, homeDir: string): AgentRunServiceDeps {
   return {
     homeDir,
-    // NOT-1279: reversible executor flag (per submission). No Runner
-    // transport is wired on this host yet, so the flag alone never routes:
-    // submissions stay local until a transport is injected.
+    // NOT-1279: reversible executor flag (per submission) plus the
+    // production HTTP Runner transport from the environment
+    // (`AGENT_DECK_RUNNER_URL`/`AGENT_DECK_RUNNER_TOKEN`). With the flag on
+    // and a URL configured, starts forward to the Runner; with the flag on
+    // but no URL, submits fail confirmed pre-submit and the service takes
+    // its local fallback. Tests may still override both via `overrides`.
+    runnerExecutor: createRunnerExecutorFromEnv(),
     runnerExecutorEnabled: () => isRunnerExecutorEnabled(),
     async resolveDeck(ref) {
       const deck = await resolveDeckRef(db, ref);
