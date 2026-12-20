@@ -9,6 +9,15 @@
  * recorded on the run and visible through `get_run`, and leader sessions
  * keep the existing approval flow. Invalid or expired worker credentials
  * are rejected, and the token never appears in plain text.
+ *
+ * Transport note (NOT-1284 evidence repair): requests are dispatched
+ * in-process through the real Fastify and Express HTTP stacks (Fastify
+ * `inject` for the backend, light-my-request for the MCP server)
+ * instead of binding listening sockets. The HTTP semantics under test —
+ * status codes, headers, session creation — are unchanged, and the
+ * fixture now runs in sandboxes that forbid `listen()` (EPERM), so its
+ * evidence is reproducible everywhere instead of only where loopback
+ * listens are permitted.
  */
 import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -16,6 +25,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import Fastify from 'fastify';
+import { inject as injectRequest } from 'light-my-request';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -56,10 +66,145 @@ import {
   MCP_ACCEPT,
   openSession,
   postInitialize,
-  startMcpServer,
 } from './mcp-tools/test-harness';
 
 type Step = { event: NormalizedEvent; gate?: Promise<void> };
+
+/**
+ * In-process HTTP dispatch (see the transport note at the top of this
+ * file): synthetic `127.0.0.1:<port>` authorities route through a
+ * temporary global `fetch` replacement to Fastify `inject` (backend)
+ * or light-my-request against the MCP server's Express app. Nothing
+ * listens; every request still traverses the production HTTP handlers.
+ */
+type InjectedRequest = {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  payload?: string;
+};
+type InjectedHandler = (request: InjectedRequest) => Promise<Response>;
+
+const injectedHandlers = new Map<number, InjectedHandler>();
+let syntheticPort = 24100 + (process.pid % 5000);
+let realFetch: typeof fetch | undefined;
+
+function nextSyntheticPort(): number {
+  syntheticPort += 1;
+  return syntheticPort;
+}
+
+function injectedResponse(
+  statusCode: number,
+  headers: Record<string, string | string[] | number | undefined>,
+  payload: string,
+): Response {
+  const merged = new Headers();
+  for (const [name, value] of Object.entries(headers)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) merged.append(name, item);
+    } else {
+      merged.set(name, String(value));
+    }
+  }
+  const bodyless = statusCode === 204 || statusCode === 205 || statusCode === 304;
+  return new Response(bodyless ? null : payload, { status: statusCode, headers: merged });
+}
+
+function installInjectedFetch(): void {
+  if (realFetch) return;
+  realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    const handler = injectedHandlers.get(Number(url.port));
+    if (!handler || !realFetch) {
+      return realFetch!(input, init);
+    }
+    const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    const headerValues: Record<string, string> = {};
+    headers.forEach((value, name) => {
+      headerValues[name] = value;
+    });
+    let payload: string | undefined;
+    if (typeof init?.body === 'string') {
+      payload = init.body;
+    } else if (init?.body instanceof Uint8Array) {
+      payload = Buffer.from(init.body).toString('utf8');
+    } else if (input instanceof Request && method !== 'GET' && method !== 'HEAD') {
+      payload = await input.clone().text();
+    }
+    return handler({
+      method,
+      url: `${url.pathname}${url.search}`,
+      headers: headerValues,
+      payload: payload ? payload : undefined,
+    });
+  }) as typeof fetch;
+}
+
+function uninstallInjectedFetch(): void {
+  if (realFetch) {
+    globalThis.fetch = realFetch;
+    realFetch = undefined;
+  }
+  injectedHandlers.clear();
+}
+
+/**
+ * light-my-request's fake socket is a bare EventEmitter. One stack in
+ * the MCP server (the hono node-server drain timer) calls
+ * `socket.destroySoon()` ~500ms after a request; on a real socket that
+ * exists, on the fake it throws uncaught in a timer and fails the run
+ * after every assertion has passed. Give the shared mock-socket
+ * prototype the missing method (marks the socket destroyed, exactly
+ * what a drained real socket reports) the first time we see one.
+ */
+function patchInjectedSocket(socket: unknown): void {
+  if (!socket || typeof socket !== 'object') return;
+  const proto = Object.getPrototypeOf(socket) as { destroySoon?: unknown } | null;
+  if (proto && typeof proto.destroySoon !== 'function') {
+    proto.destroySoon = function (this: { destroyed?: boolean }) {
+      this.destroyed = true;
+    };
+  }
+}
+
+function registerInjectedBackend(fastify: Awaited<ReturnType<typeof Fastify>>): number {
+  const port = nextSyntheticPort();
+  injectedHandlers.set(port, async ({ method, url, headers, payload }) => {
+    const res = await fastify.inject({ method, url, headers, payload });
+    patchInjectedSocket(res.raw?.req?.socket);
+    return injectedResponse(res.statusCode, res.headers, res.payload);
+  });
+  return port;
+}
+
+function registerInjectedMcpServer(port: number, server: AgentDeckMCPServer): void {
+  const app = (server as unknown as { app: Parameters<typeof injectRequest>[0] }).app;
+  injectedHandlers.set(port, async ({ method, url, headers, payload }) => {
+    const res = await injectRequest(app, {
+      method: method as 'GET' | 'POST' | 'DELETE',
+      url,
+      headers,
+      payload,
+      remoteAddress: '127.0.0.1',
+    });
+    patchInjectedSocket(res.raw?.req?.socket);
+    return injectedResponse(res.statusCode, res.headers, res.payload);
+  });
+}
+
+async function startInjectedMcpServer(
+  backendUrl: string,
+  options?: ConstructorParameters<typeof AgentDeckMCPServer>[4],
+): Promise<{ port: number; server: AgentDeckMCPServer }> {
+  const port = nextSyntheticPort();
+  const server = new AgentDeckMCPServer(port, backendUrl, 'standard', '127.0.0.1', options);
+  registerInjectedMcpServer(port, server);
+  return { port, server };
+}
 
 function deferred(): { promise: Promise<void>; release: () => void } {
   let release!: () => void;
@@ -120,6 +265,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     while (servers.length) {
       await servers.pop()?.close();
     }
+    uninstallInjectedFetch();
     for (const key of envKeys) {
       if (savedEnv[key] === undefined) {
         delete process.env[key];
@@ -250,13 +396,13 @@ describe('MCP worker profiles (NOT-669)', () => {
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
     await fastify.register(registerAgentRunRoutes, { prefix: '/api', service });
-    await fastify.listen({ port: 0, host: '127.0.0.1' });
+    await fastify.ready();
     servers.push(fastify);
-    const address = fastify.server.address();
-    const backendPort = typeof address === 'object' && address && 'port' in address ? address.port : 0;
+    const backendPort = registerInjectedBackend(fastify);
     const backendUrl = `http://127.0.0.1:${backendPort}`;
+    installInjectedFetch();
 
-    const started = await startMcpServer(backendUrl, 'standard', { homeDir: home });
+    const started = await startInjectedMcpServer(backendUrl, { homeDir: home });
     mcpServer = started.server;
 
     return { db, deckA, deckB, serviceRow, store, home, starts, createAdapter, launch, service, serviceCalls, backendUrl, port: started.port };
@@ -831,7 +977,8 @@ describe('MCP worker profiles (NOT-669)', () => {
     });
     await ctx.db.addPlaybookToDeck({ deckId: ctx.deckA.id, playbookId: 'pb-worker' });
 
-    const workerServer = new AgentDeckMCPServer(0, ctx.backendUrl, 'standard', '127.0.0.1', {
+    const syntheticWorkerPort = nextSyntheticPort();
+    const workerServer = new AgentDeckMCPServer(syntheticWorkerPort, ctx.backendUrl, 'standard', '127.0.0.1', {
       listenerMode: 'worker',
       grantStore,
       auditStore,
@@ -839,7 +986,7 @@ describe('MCP worker profiles (NOT-669)', () => {
       now: () => nowMs,
     });
     workerServers.push(workerServer);
-    await workerServer.start();
+    registerInjectedMcpServer(syntheticWorkerPort, workerServer);
     const workerPort = workerServer.getPort();
 
     const workerHealth = async () => {
