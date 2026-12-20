@@ -22,6 +22,9 @@ import {
   type StoreReindexRecord,
 } from './store';
 import { FileStoreWriter } from './store/writer';
+import { ClientGrantStore } from './auth/client-grants';
+import { createStoreRunnerGrantProvider } from './agent-run-api/runner-grant';
+import { RUNNER_OWNER_ENV_VAR, type RunnerGrantProvider } from './agent-run/runner-submit';
 
 /** Shared credential manager for the agent-deck CLI (vault + exec). */
 export function createCliCredentialManager(): CredentialManager {
@@ -225,6 +228,26 @@ export function createCliStore() {
 }
 
 export type CliStore = ReturnType<typeof createCliStore>;
+
+/**
+ * NOT-1279: the CLI's per-run scoped-grant provider (NOT-1268 store-backed,
+ * same factory as the backend host). The database is opened lazily on
+ * first use, so a flag-off CLI run never touches the store for grants.
+ */
+export function createCliRunnerGrantProvider(): RunnerGrantProvider {
+  let provider: RunnerGrantProvider | null = null;
+  const ensure = (): RunnerGrantProvider => {
+    provider ??= createStoreRunnerGrantProvider(
+      new ClientGrantStore(new DatabaseManager(resolveDatabasePath()).getSqliteDatabase()),
+      { submitter: process.env[RUNNER_OWNER_ENV_VAR] },
+    );
+    return provider;
+  };
+  return {
+    issueForRun: (input) => ensure().issueForRun(input),
+    credentialForRun: (runId, current) => ensure().credentialForRun(runId, current),
+  };
+}
 
 /**
  * Last reindex outcome for `status`/`doctor`.

@@ -831,10 +831,42 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       }
       return null;
     }
+    // A terminal status must never finalize the record without its
+    // terminal log event: a status-only snapshot (e.g. resume
+    // unavailable, so the transport fell back to status) carries no
+    // terminal line, and public readers are promised the event before
+    // they can observe the terminal state. Synthesize the missing line
+    // (mirroring the transport's terminal-event mapping) unless the log
+    // already proves this outcome.
+    const errorLine = [...events].reverse().find((line) => line.t === 'error');
+    const failureMessage =
+      snapshot.state === 'error'
+        ? errorLine && errorLine.t === 'error'
+          ? errorLine.message
+          : 'Runner run failed'
+        : snapshot.state === 'died'
+          ? 'Runner run lost'
+          : null;
+    const log = readRunLog(live.logPath);
+    const hasTerminalLine =
+      (snapshot.state === 'ended' && log.sawEnd) ||
+      (snapshot.state === 'canceled' && log.sawCanceled) ||
+      ((snapshot.state === 'error' || snapshot.state === 'died') && log.sawError);
+    if (!hasTerminalLine) {
+      const ts = new Date().toISOString();
+      const sessionId = live.meta.sessionId ?? snapshot.sessionId ?? null;
+      if (snapshot.state === 'ended') {
+        appendRunLogLine(live.logPath, { t: 'result', ts, sessionId, subtype: 'success', result: 'completed' });
+        appendRunLogLine(live.logPath, { t: 'end', ts, sessionId });
+      } else if (snapshot.state === 'canceled') {
+        appendRunLogLine(live.logPath, { t: 'canceled', ts, sessionId });
+      } else {
+        appendRunLogLine(live.logPath, { t: 'error', ts, message: failureMessage ?? 'Runner run failed', sessionId });
+      }
+    }
     live.meta.state = snapshot.state;
     writeRunMeta(live.metaPath, live.meta);
     runnerLiveRuns.delete(live.meta.runId);
-    const errorLine = [...events].reverse().find((line) => line.t === 'error');
     return {
       kind: 'finished',
       runId: live.meta.runId,
@@ -843,12 +875,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       state: snapshot.state,
       sessionId: live.meta.sessionId ?? snapshot.sessionId ?? null,
       receiptMismatch: null,
-      failure:
-        snapshot.state === 'error'
-          ? errorLine && errorLine.t === 'error'
-            ? errorLine.message
-            : 'Runner run failed'
-          : null,
+      failure: snapshot.state === 'error' ? failureMessage : null,
     };
   };
 

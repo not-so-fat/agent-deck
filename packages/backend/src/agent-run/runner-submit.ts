@@ -6,15 +6,21 @@
  * Deck speaks the library's typed client (`createSubmitClient`): submits
  * are v1 jobs bound to the caller's grant (`job.grantId` + the mode scope
  * from `requiredScopeForMode`), authenticated by the envelope the library
- * builds (`{ ownerId, grantId, reference }` — the scoped/renewable grant
- * credential, e.g. a NOT-1268 runner grant presented as grant id plus its
- * opaque reference). The library client validates the job and grant
- * locally, correlates responses by `replyTo`, and maps service refusals to
- * typed errors. Deck supplies only the transport: one HTTP POST per
- * protocol message to `AGENT_DECK_RUNNER_URL`; response messages are
- * handed back to the client through `onMessage`. No other wire shape,
- * path, or header is invented, and no credential travels outside the
- * library envelope.
+ * builds (`{ ownerId, grantId, reference }`). Production hosts resolve
+ * that credential per run through a {@link RunnerGrantProvider} backed
+ * by the NOT-1268 grant store: `issueForRun` mints a scoped, five-minute
+ * grant bound to this run id, workspace, deck, and profile, and
+ * `credentialForRun` renews it (issuer-only rotation) before expiry, so
+ * a renewed credential is picked up by the next operation instead of a
+ * process-wide static pair captured at construction. The static
+ * `grantId`/`authReference` config remains only for embedders/tests
+ * driving a fixture transport. The library client validates the job and
+ * grant locally, correlates responses by `replyTo`, and maps service
+ * refusals to typed errors. Deck supplies only the transport: one HTTP
+ * POST per protocol message to `AGENT_DECK_RUNNER_URL`; response
+ * messages are handed back to the client through `onMessage`. No other
+ * wire shape, path, or header is invented, and no credential travels
+ * outside the library envelope.
  *
  * Failure taxonomy (see `./runner.ts`) is decided by the library's
  * interface, never by HTTP status: receiving any HTTP response proves
@@ -74,15 +80,52 @@ export type RunnerSubmitTransport = {
   onMessage?(handler: (message: unknown) => void): unknown;
 };
 
+/** One scoped grant credential as presented in the library auth envelope. */
+export type RunnerGrantCredential = {
+  /** Grant id the job is bound to (`job.grantId` + envelope `grantId`). */
+  grantId: string;
+  /** Opaque grant credential reference (envelope `reference`; never logged). */
+  authReference: string;
+  /** ISO expiry when the issuer knows it; drives renewal timing upstream. */
+  expiresAt?: string;
+};
+
+/**
+ * Per-run scoped-grant source (NOT-1268). Production hosts back this with
+ * the grant store (`issueRunnerGrant`/`renewGrant`): every submit mints a
+ * grant bound to that run id/workspace/deck/profile, and later operations
+ * renew the same grant before expiry. Throwing from `issueForRun` means
+ * no credential exists, so the submit fails confirmed pre-submit.
+ */
+export type RunnerGrantProvider = {
+  /** Mint (or renew) the scoped credential for one submit. */
+  issueForRun(input: RunnerSubmitInput): RunnerGrantCredential | Promise<RunnerGrantCredential>;
+  /**
+   * Fresh credential for an already-submitted run — renews the run's grant
+   * before expiry or recovers it after a restart — or `null` to keep
+   * `current` (still valid, or nothing better available).
+   */
+  credentialForRun(
+    runId: string,
+    current: RunnerGrantCredential | null,
+  ): RunnerGrantCredential | null | Promise<RunnerGrantCredential | null>;
+};
+
 export type SubmitRunnerExecutorConfig = {
   /** Library transport (HTTP message transport in production, fixture in tests). */
   transport: RunnerSubmitTransport;
   /** Authenticated owner id; submitted jobs are owned by it. */
   ownerId: string;
-  /** Grant id every submitted job is bound to. */
-  grantId: string;
-  /** Opaque grant credential reference (never logged, never in results). */
-  authReference: string;
+  /**
+   * Per-run scoped-grant provider (production). When present it takes
+   * precedence over the static pair below, which then only serves
+   * embedders/tests driving a fixture transport.
+   */
+  grantProvider?: RunnerGrantProvider;
+  /** Static grant id for every submitted job (fixture/embedder path only). */
+  grantId?: string;
+  /** Static opaque grant credential reference (fixture/embedder path only). */
+  authReference?: string;
   /** Per-request timeout in ms passed to the library client. */
   timeoutMs?: number;
   /** Clock seam for job `createdAt` (tests). */
@@ -212,8 +255,10 @@ type AccruedRun = {
  * Create the Deck Runner transport over a NOT-1272 submit client. Each
  * operation builds a fresh library client over the shared transport and
  * closes it when the operation settles, so no subscription or pending
- * state outlives the call (a rotated grant credential from NOT-1268
- * renewal is picked up by the next operation's config).
+ * state outlives the call. The grant credential is likewise resolved per
+ * operation: submits mint through the provider, later operations renew
+ * or recover the run's scoped grant, and the resolved pair is presented
+ * in that operation's envelope (`job.grantId` on submit).
  */
 export function createSubmitRunnerExecutor(
   config: SubmitRunnerExecutorConfig,
@@ -221,13 +266,48 @@ export function createSubmitRunnerExecutor(
   const timeoutMs = config.timeoutMs ?? DEFAULT_RUNNER_HTTP_TIMEOUT_MS;
   const now = config.now ?? Date.now;
   const accrued = new Map<string, AccruedRun>();
+  /** Per-run credentials resolved from the provider (grant id never changes per run). */
+  const credentialsByRun = new Map<string, RunnerGrantCredential>();
 
-  const withClient = async <T>(fn: (client: SubmitClientLike) => Promise<T>): Promise<T> => {
+  const staticCredential = (): RunnerGrantCredential => ({
+    grantId: config.grantId ?? '',
+    authReference: config.authReference ?? '',
+  });
+
+  const credentialForSubmit = async (input: RunnerSubmitInput): Promise<RunnerGrantCredential> => {
+    if (!config.grantProvider) {
+      return staticCredential();
+    }
+    const credential = await config.grantProvider.issueForRun(input);
+    credentialsByRun.set(input.runId, credential);
+    return credential;
+  };
+
+  const credentialForRun = async (runId: string): Promise<RunnerGrantCredential> => {
+    const current = credentialsByRun.get(runId) ?? null;
+    if (config.grantProvider) {
+      const fresh = await config.grantProvider.credentialForRun(runId, current);
+      if (fresh) {
+        credentialsByRun.set(runId, fresh);
+        return fresh;
+      }
+      if (current) {
+        return current;
+      }
+      throw new Error(`no Runner grant credential available for run ${runId}`);
+    }
+    return current ?? staticCredential();
+  };
+
+  const withClient = async <T>(
+    credential: RunnerGrantCredential,
+    fn: (client: SubmitClientLike) => Promise<T>,
+  ): Promise<T> => {
     const client = createSubmitClient({
       transport: config.transport,
       ownerId: config.ownerId,
-      grantId: config.grantId,
-      authReference: config.authReference,
+      grantId: credential.grantId,
+      authReference: credential.authReference,
       now,
     }) as SubmitClientLike & { close(): void };
     try {
@@ -267,7 +347,8 @@ export function createSubmitRunnerExecutor(
   /** Accrue new events via `resume`, then read the authoritative status snapshot. */
   const snapshotForJob = async (jobId: string): Promise<RunnerRunSnapshot | null> => {
     const run = accruedFor(jobId);
-    return withClient(async (client) => {
+    const credential = await credentialForRun(jobId);
+    return withClient(credential, async (client) => {
       try {
         const resumed = await client.resume(jobId, { cursor: run.cursor, timeoutMs });
         accrue(jobId, resumed.events ?? []);
@@ -299,7 +380,7 @@ export function createSubmitRunnerExecutor(
     });
   };
 
-  const buildJob = (input: RunnerSubmitInput): unknown => {
+  const buildJob = (input: RunnerSubmitInput, credential: RunnerGrantCredential): unknown => {
     const mode = input.tools;
     const scope = requiredScopeForMode(mode);
     return createJob(
@@ -320,7 +401,7 @@ export function createSubmitRunnerExecutor(
         outbox: [`job-events:${input.runId}`],
         callback: { ref: `callback:${input.runId}` },
         requiredScopes: scope ? [scope] : [],
-        grantId: config.grantId,
+        grantId: credential.grantId,
       },
       { now },
     );
@@ -328,9 +409,17 @@ export function createSubmitRunnerExecutor(
 
   return {
     async submit(input: RunnerSubmitInput): Promise<RunnerRunSnapshot> {
+      let credential: RunnerGrantCredential;
+      try {
+        // Mint this run's scoped grant first: without a credential nothing
+        // can be sent, so acceptance is confirmed impossible.
+        credential = await credentialForSubmit(input);
+      } catch (error) {
+        throw new RunnerPreSubmitError(`Runner grant issuance refused before send: ${errorMessage(error)}`);
+      }
       let job: unknown;
       try {
-        job = buildJob(input);
+        job = buildJob(input, credential);
       } catch (error) {
         // createJob validation is local: nothing was sent, so acceptance
         // is confirmed impossible and local fallback cannot double-run.
@@ -338,7 +427,7 @@ export function createSubmitRunnerExecutor(
       }
       let ack: ProtocolStatus & { runId: string };
       try {
-        ack = await withClient((client) => client.submit(job, { timeoutMs }));
+        ack = await withClient(credential, (client) => client.submit(job, { timeoutMs }));
       } catch (error) {
         if (isPreSubmitRefusal(error)) {
           throw new RunnerPreSubmitError(`Runner refused the submit before acceptance: ${errorMessage(error)}`);
@@ -363,7 +452,8 @@ export function createSubmitRunnerExecutor(
     async cancelRun(runId: string): Promise<RunnerRunSnapshot | null> {
       let result: ProtocolStatus & { event?: ProtocolEvent };
       try {
-        result = await withClient((client) => client.cancel(runId, { timeoutMs }));
+        const credential = await credentialForRun(runId);
+        result = await withClient(credential, (client) => client.cancel(runId, { timeoutMs }));
       } catch (error) {
         if (error instanceof JobNotFoundError) {
           return null;
@@ -465,12 +555,21 @@ function unconfiguredExecutor(message: string): RunnerExecutorTransport {
 /**
  * The production transport from the environment. Always returns a
  * transport: with `AGENT_DECK_RUNNER_EXECUTOR=1` but incomplete Runner
- * configuration (endpoint/owner/grant), submits fail confirmed
- * pre-submit — nothing was sent anywhere — and the service takes its
- * local fallback path; the flag never silently pretends a run was
- * forwarded.
+ * configuration (endpoint/owner, plus a static grant pair when no
+ * provider is supplied), submits fail confirmed pre-submit — nothing
+ * was sent anywhere — and the service takes its local fallback path;
+ * the flag never silently pretends a run was forwarded.
+ *
+ * Production hosts pass a NOT-1268-backed {@link RunnerGrantProvider}:
+ * each submit then mints its own scoped grant (bound to run/workspace/
+ * deck/profile) and the static `AGENT_DECK_RUNNER_GRANT_*` env pair is
+ * not required. Without a provider the static pair is used as before
+ * (embedders/tests only).
  */
-export function createRunnerExecutorFromEnv(env: NodeJS.ProcessEnv = process.env): RunnerExecutorTransport {
+export function createRunnerExecutorFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  grantProvider?: RunnerGrantProvider,
+): RunnerExecutorTransport {
   const timeoutRaw = Number(env[RUNNER_TIMEOUT_ENV_VAR]);
   const timeoutMs = Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : undefined;
   const endpoint = env[RUNNER_URL_ENV_VAR]?.trim() ?? '';
@@ -484,7 +583,7 @@ export function createRunnerExecutorFromEnv(env: NodeJS.ProcessEnv = process.env
   } catch {
     endpointValid = false;
   }
-  if (!endpointValid || !ownerId || !grantId || !authReference) {
+  if (!endpointValid || !ownerId || (!grantProvider && (!grantId || !authReference))) {
     return unconfiguredExecutor(
       'Runner forwarding is not configured (endpoint/owner/grant env incomplete); refusing before send',
     );
@@ -492,8 +591,7 @@ export function createRunnerExecutorFromEnv(env: NodeJS.ProcessEnv = process.env
   return createSubmitRunnerExecutor({
     transport: createHttpSubmitTransport({ endpoint, timeoutMs }),
     ownerId,
-    grantId,
-    authReference,
+    ...(grantProvider ? { grantProvider } : { grantId, authReference }),
     timeoutMs,
   });
 }
