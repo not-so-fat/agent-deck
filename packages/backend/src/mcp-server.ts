@@ -2016,11 +2016,26 @@ export class AgentDeckMCPServer {
     sessionId: string,
     opts: { unassigned: boolean; skipExisting: boolean },
   ): void {
+    // NOT-1284: a runner-grant session must not ADVERTISE the tools its
+    // grant denies. Filtering here — at registration, with the same
+    // `runnerGrantToolDenial` predicate the transport and invoke-time
+    // checks enforce — keeps admin, credential, workspace-rebinding, and
+    // otherwise out-of-profile/out-of-allowlist tools out of `tools/list`,
+    // not merely rejected when called. The grant scope is bound before
+    // the session server is created on every runner path (fresh grant
+    // initialize and recovered-grant initialize alike). Legacy agent
+    // grants carry no profile and owner/local sessions are untouched, so
+    // loopback behavior is unchanged; the call-time checks remain as
+    // defense in depth for denied names that are never registered.
+    const runnerScope = this.sessionBinding.getGrantScope(sessionId);
     const registerTool = (
       name: string,
       config: { title: string; description: string; inputSchema: McpToolInputSchema },
       handler: (...args: any[]) => Promise<any>,
     ): void => {
+      if (runnerScope?.profile && runnerGrantToolDenial(runnerScope, name)) {
+        return;
+      }
       // NOT-669: every tool — runtime, editing, legacy, run, unassigned —
       // flows through the worker enforcement choke point, so a tool added
       // on any registration path is still gated on worker sessions.

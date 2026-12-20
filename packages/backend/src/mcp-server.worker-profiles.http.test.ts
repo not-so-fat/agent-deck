@@ -63,6 +63,7 @@ import { TrustedSessionStore } from './trusted-session/store';
 import {
   callToolMcpResult,
   initializePayload,
+  listTools,
   MCP_ACCEPT,
   openSession,
   postInitialize,
@@ -1199,6 +1200,41 @@ describe('MCP worker profiles (NOT-669)', () => {
     expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
     expect(JSON.stringify([playbook.data, feedback.data, cardCall.data])).not.toContain(runner.token);
 
+    // The denied tools are not merely rejected at call time — the worker
+    // session's tools/list never advertises them, while the permitted
+    // surface (playbook fetch, feedback, card use) remains listed.
+    const workerToolNames = (await listTools(workerPort, worker.id, (rpcId += 1), bearer)).map(
+      (tool) => tool.name,
+    );
+    for (const forbidden of [
+      'request_admin_elevation',
+      'exit_admin_mode',
+      'manage_deck_card',
+      'list_collection',
+      'create_deck',
+      'switch_deck',
+      'switch_bound_deck',
+      'start_run',
+      'request_deck_assignment',
+      'run_with_credentials',
+      'create_dashboard_access_url',
+      'bind_workspace',
+      'add_credential_to_bound_deck',
+      'remove_credential_from_bound_deck',
+    ]) {
+      expect(workerToolNames).not.toContain(forbidden);
+    }
+    for (const permitted of [
+      'get_playbook',
+      'propose_playbook_patch',
+      'call_service_tool',
+      'get_bound_deck',
+      'get_session_context',
+      'list_service_tools',
+    ]) {
+      expect(workerToolNames).toContain(permitted);
+    }
+
     // Listener config: default off, explicit tailnet address only.
     expect(resolveMcpWorkerListenerConfig({})).toBeNull();
     expect(
@@ -1254,8 +1290,17 @@ describe('MCP worker profiles (NOT-669)', () => {
     rpcId += 1;
     const ownerInit = await postInitialize(ctx.port, rpcId, 'vitest', dealerHeaders(ctx.deckA.id, wt));
     expect(ownerInit.status).toBe(200);
-    expect(ownerInit.headers.get('mcp-session-id')).toBeTruthy();
+    const ownerSessionId = ownerInit.headers.get('mcp-session-id');
+    expect(ownerSessionId).toBeTruthy();
     await ownerInit.arrayBuffer();
+    // The registration filter is runner-grant-scoped: an owner session's
+    // tools/list still advertises the full standard surface.
+    const ownerToolNames = (
+      await listTools(ctx.port, ownerSessionId as string, (rpcId += 1), dealerHeaders(ctx.deckA.id, wt))
+    ).map((tool) => tool.name);
+    expect(ownerToolNames).toContain('request_admin_elevation');
+    expect(ownerToolNames).toContain('switch_deck');
+    expect(ownerToolNames).toContain('bind_workspace');
 
     // Past the five-minute runner TTL the same bearer is expired everywhere.
     nowMs += RUNNER_GRANT_TTL_MS + 1;
