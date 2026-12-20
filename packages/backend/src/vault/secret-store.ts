@@ -234,8 +234,8 @@ export function createSecretStore(): SecretStore {
       '(`openssl rand -base64 32`) to select the encrypted file store; ' +
       'the key must be protected separately from the data volume. ' +
       'Set AGENT_DECK_SECRET_STORE=memory only for throwaway dev use. ' +
-      'Alternatively set AGENT_DECK_SECRET_STORE=onepassword with a VPS-only ' +
-      'service account token and a single dedicated vault ID ' +
-      '(see docs/ONEPASSWORD_VAULT.md).',
+      'Alternatively set AGENT_DECK_SECRET_STORE=onepassword with a ' +
+      'self-deployed 1Password Connect server URL, a Connect API token, ' +
+      'and a single dedicated vault ID (see docs/ONEPASSWORD_VAULT.md).',
   );
 }

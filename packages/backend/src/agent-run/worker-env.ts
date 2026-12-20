@@ -11,9 +11,9 @@
 export const DAEMON_ONLY_SECRET_ENV_VARS = [
   // Vault master key (vault/encrypted-file-secret-store.ts VAULT_KEY_ENV_VAR).
   'AGENT_DECK_VAULT_KEY',
-  // 1Password service account token (vault/onepassword-secret-store.ts
-  // ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR) — VPS-only daemon credential.
-  'AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN',
+  // 1Password Connect API token (vault/onepassword-secret-store.ts
+  // ONEPASSWORD_CONNECT_TOKEN_ENV_VAR) — VPS-only daemon credential.
+  'AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN',
   // Owner admin secret (trusted-session/admin-secret.ts, cli/admin-secret.ts).
   'AGENT_DECK_ADMIN_SECRET',
   // Hosted owner bootstrap secret (server/index.ts).

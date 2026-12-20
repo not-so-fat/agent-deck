@@ -1,4 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DatabaseManager } from '../models/database';
 import { CredentialManager } from '../vault/credential-manager';
 import {
@@ -6,7 +9,8 @@ import {
   createSecretStore,
 } from '../vault/secret-store';
 import {
-  ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR,
+  ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
+  ONEPASSWORD_CONNECT_URL_ENV_VAR,
   ONEPASSWORD_VAULT_ID_ENV_VAR,
   OnePasswordAuthError,
   OnePasswordConfigError,
@@ -18,6 +22,7 @@ import {
   type OnePasswordVaultItem,
 } from '../vault/onepassword-secret-store';
 import { DAEMON_ONLY_SECRET_ENV_VARS, workerEnv } from '../agent-run/worker-env';
+import { assessReadiness } from '../server/health';
 import { CredentialYamlSync } from '../vault/yaml-sync';
 
 class NoopYamlSync extends CredentialYamlSync {
@@ -198,10 +203,11 @@ describe('CredentialManager', () => {
       }
     }
 
+    const CONNECT_URL = 'https://connect.example.internal';
     const envKeys = [
-      ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR,
+      ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
       ONEPASSWORD_VAULT_ID_ENV_VAR,
-      'AGENT_DECK_ONEPASSWORD_CONNECT_URL',
+      ONEPASSWORD_CONNECT_URL_ENV_VAR,
       'AGENT_DECK_SECRET_STORE',
     ] as const;
     const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
@@ -227,11 +233,12 @@ describe('CredentialManager', () => {
       );
 
     try {
-      process.env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR] = TOKEN_SENTINEL;
+      process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR] = TOKEN_SENTINEL;
       process.env[ONEPASSWORD_VAULT_ID_ENV_VAR] = VAULT_ID;
+      process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR] = CONNECT_URL;
 
-      // Local mode: zero provider calls, sentinel token stripped from the
-      // worker config, and neither sentinel in logs.
+      // Local mode: zero provider calls, both sentinels stripped from the
+      // worker config and absent from metadata diagnostics and logs.
       process.env.AGENT_DECK_SECRET_STORE = 'memory';
       expect(createSecretStore()).toBeInstanceOf(MemorySecretStore);
       await manager.create({
@@ -248,11 +255,17 @@ describe('CredentialManager', () => {
       expect(mock.calls).toBe(0);
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(DAEMON_ONLY_SECRET_ENV_VARS).toContain(
-        ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR,
+        ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
       );
       const worker = workerEnv(process.env);
-      expect(worker[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR]).toBeUndefined();
+      expect(worker[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR]).toBeUndefined();
       expect(Object.values(worker)).not.toContain(TOKEN_SENTINEL);
+      expect(Object.values(worker)).not.toContain(CARD_SECRET);
+      expect(JSON.stringify(worker)).not.toContain(TOKEN_SENTINEL);
+      expect(JSON.stringify(worker)).not.toContain(CARD_SECRET);
+      const localDiagnostics = JSON.stringify(await manager.list());
+      expect(localDiagnostics).not.toContain(TOKEN_SENTINEL);
+      expect(localDiagnostics).not.toContain(CARD_SECRET);
       expect(logLines.join('\n')).not.toContain(TOKEN_SENTINEL);
       expect(logLines.join('\n')).not.toContain(CARD_SECRET);
 
@@ -262,7 +275,7 @@ describe('CredentialManager', () => {
       process.env.AGENT_DECK_SECRET_STORE = 'onepassword';
       expect(createSecretStore()).toBeInstanceOf(OnePasswordSecretStore);
       expect(fetchSpy).not.toHaveBeenCalled();
-      delete process.env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR];
+      delete process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR];
       const missingCreds = (() => {
         try {
           createSecretStore();
@@ -273,15 +286,33 @@ describe('CredentialManager', () => {
       })();
       expect(missingCreds).toBeInstanceOf(OnePasswordConfigError);
       expect(missingCreds.message).toContain(
-        ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR,
+        ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
       );
       expect(missingCreds.message).not.toContain(TOKEN_SENTINEL);
-      process.env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR] = TOKEN_SENTINEL;
+      process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR] = TOKEN_SENTINEL;
+      // The Connect URL is required too — there is no hosted default for a
+      // service-account token to be (mis)sent against.
+      delete process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR];
+      const missingUrl = (() => {
+        try {
+          createSecretStore();
+          return new Error('expected createSecretStore to throw');
+        } catch (error) {
+          return error as Error;
+        }
+      })();
+      expect(missingUrl).toBeInstanceOf(OnePasswordConfigError);
+      expect(missingUrl.message).toContain(
+        ONEPASSWORD_CONNECT_URL_ENV_VAR,
+      );
+      expect(missingUrl.message).not.toContain(TOKEN_SENTINEL);
+      process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR] = CONNECT_URL;
       expect(
         () =>
           new OnePasswordSecretStore({
             vaultId: VAULT_ID,
-            serviceAccountToken: '',
+            connectToken: '',
+            connectUrl: CONNECT_URL,
           }),
       ).toThrow(OnePasswordConfigError);
       expect(
@@ -309,6 +340,130 @@ describe('CredentialManager', () => {
       await store.delete('cred_1pass');
       expect(mock.vaultIdsSeen.length).toBeGreaterThan(0);
       expect(mock.vaultIdsSeen.every((vaultId) => vaultId === VAULT_ID)).toBe(true);
+
+      // Default Connect client against a fetch double: the real config
+      // shape (Connect URL + Connect token + pinned vault) round-trips,
+      // title lookup lists first and addresses details by UUID only, and
+      // every request carries the Connect token to the Connect server.
+      const connectRequests: Array<{
+        url: string;
+        method: string;
+        auth: string | undefined;
+      }> = [];
+      const connectItems = new Map<
+        string,
+        { id: string; vaultId: string; title: string; value: string }
+      >();
+      const connectFetch = (async (
+        input: unknown,
+        init?: {
+          method?: string;
+          headers?: Record<string, string>;
+          body?: string;
+        },
+      ) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        connectRequests.push({ url, method, auth: init?.headers?.Authorization });
+        const respond = (status: number, body?: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          headers: { get: () => null },
+          json: async () => body ?? null,
+        });
+        const detailsOf = (item: { id: string; vaultId: string; title: string; value: string }) => ({
+          id: item.id,
+          title: item.title,
+          vault: { id: item.vaultId },
+          fields: [{ label: 'value', type: 'CONCEALED', value: item.value }],
+        });
+        const segments = new URL(url).pathname.split('/').filter(Boolean);
+        const itemId = segments.length > 4 ? decodeURIComponent(segments[4]) : null;
+        if (method === 'GET' && itemId === null) {
+          return respond(
+            200,
+            [...connectItems.values()].map((item) => ({
+              id: item.id,
+              title: item.title,
+              vault: { id: item.vaultId },
+            })),
+          );
+        }
+        if (method === 'GET' && itemId !== null) {
+          const item = connectItems.get(itemId);
+          return item ? respond(200, detailsOf(item)) : respond(404);
+        }
+        if (method === 'POST') {
+          const body = JSON.parse(init?.body ?? '{}') as {
+            title: string;
+            vault: { id: string };
+            fields: Array<{ value: string }>;
+          };
+          const item = {
+            id: `uuid-${body.title}`,
+            vaultId: body.vault.id,
+            title: body.title,
+            value: body.fields[0].value,
+          };
+          connectItems.set(item.id, item);
+          return respond(200, detailsOf(item));
+        }
+        if (method === 'PUT' && itemId !== null) {
+          const existing = connectItems.get(itemId);
+          if (!existing) {
+            return respond(404);
+          }
+          const body = JSON.parse(init?.body ?? '{}') as {
+            fields: Array<{ value: string }>;
+          };
+          existing.value = body.fields[0].value;
+          return respond(200, detailsOf(existing));
+        }
+        if (method === 'DELETE' && itemId !== null) {
+          connectItems.delete(itemId);
+          return respond(204);
+        }
+        return respond(400);
+      }) as unknown as typeof fetch;
+      const connectStore = new OnePasswordSecretStore({
+        vaultId: VAULT_ID,
+        connectToken: TOKEN_SENTINEL,
+        connectUrl: CONNECT_URL,
+        fetchFn: connectFetch,
+        sleep: async () => {},
+      });
+      expect(await connectStore.has('cred_connect')).toBe(false);
+      expect(await connectStore.get('cred_connect')).toBeNull();
+      await connectStore.set('cred_connect', CARD_SECRET);
+      expect(await connectStore.has('cred_connect')).toBe(true);
+      expect(await connectStore.get('cred_connect')).toBe(CARD_SECRET);
+      await connectStore.set('cred_connect', 'rotated-connect-value');
+      expect(await connectStore.get('cred_connect')).toBe('rotated-connect-value');
+      await connectStore.delete('cred_connect');
+      expect(await connectStore.has('cred_connect')).toBe(false);
+      expect(connectRequests.length).toBeGreaterThan(0);
+      expect(
+        connectRequests.every((r) => r.auth === `Bearer ${TOKEN_SENTINEL}`),
+      ).toBe(true);
+      expect(
+        connectRequests.every((r) =>
+          r.url.startsWith(`${CONNECT_URL}/v1/vaults/${VAULT_ID}/items`),
+        ),
+      ).toBe(true);
+      expect(
+        connectRequests.some((r) => r.url.endsWith('/items/cred_connect')),
+      ).toBe(false);
+      expect(
+        connectRequests.some((r) => r.url.endsWith('/items/uuid-cred_connect')),
+      ).toBe(true);
+      const firstList = connectRequests.findIndex(
+        (r) => r.method === 'GET' && r.url.endsWith(`/vaults/${VAULT_ID}/items`),
+      );
+      const firstDetails = connectRequests.findIndex(
+        (r) => r.method === 'GET' && r.url.includes('/items/uuid-'),
+      );
+      expect(firstList).toBeGreaterThanOrEqual(0);
+      expect(firstDetails).toBeGreaterThan(firstList);
 
       // An item belonging to another vault is rejected fail-closed.
       mock.foreignItem = {
@@ -390,6 +545,41 @@ describe('CredentialManager', () => {
       expect(
         [...mock.items.keys()].some((key) => key.endsWith('::cred_op_new')),
       ).toBe(false);
+
+      // Diagnostics boundary: metadata listings and the /readyz readiness
+      // representation carry neither sentinel — configured or not.
+      const opDiagnostics = JSON.stringify(await opManager.list());
+      expect(opDiagnostics).not.toContain(TOKEN_SENTINEL);
+      expect(opDiagnostics).not.toContain(CARD_SECRET);
+      const readyDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'agent-deck-not1285-'),
+      );
+      try {
+        const readyResult = await assessReadiness({
+          env: { ...process.env },
+          dataPath: readyDir,
+          sqliteProbe: () => {},
+        });
+        expect(readyResult).toEqual({ ready: true });
+        expect(JSON.stringify(readyResult)).not.toContain(TOKEN_SENTINEL);
+        expect(JSON.stringify(readyResult)).not.toContain(CARD_SECRET);
+        const missingResult = await assessReadiness({
+          env: {
+            ...process.env,
+            [ONEPASSWORD_CONNECT_TOKEN_ENV_VAR]: undefined,
+          },
+          dataPath: readyDir,
+          sqliteProbe: () => {},
+        });
+        expect(missingResult).toEqual({
+          ready: false,
+          reason: 'onepassword_config_missing',
+        });
+        expect(JSON.stringify(missingResult)).not.toContain(TOKEN_SENTINEL);
+        expect(JSON.stringify(missingResult)).not.toContain(CARD_SECRET);
+      } finally {
+        fs.rmSync(readyDir, { recursive: true, force: true });
+      }
       await opManager.delete('cred_op');
       expect(await store.get('cred_op')).toBeNull();
 
@@ -402,9 +592,12 @@ describe('CredentialManager', () => {
       expect(logs).not.toContain('should-not-land-value');
       const finalWorkerEnv = workerEnv(process.env);
       expect(
-        finalWorkerEnv[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR],
+        finalWorkerEnv[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR],
       ).toBeUndefined();
       expect(Object.values(finalWorkerEnv)).not.toContain(TOKEN_SENTINEL);
+      expect(Object.values(finalWorkerEnv)).not.toContain(CARD_SECRET);
+      expect(JSON.stringify(finalWorkerEnv)).not.toContain(TOKEN_SENTINEL);
+      expect(JSON.stringify(finalWorkerEnv)).not.toContain(CARD_SECRET);
     } finally {
       db2?.close();
       for (const spy of [...consoleSpies, fetchSpy]) {

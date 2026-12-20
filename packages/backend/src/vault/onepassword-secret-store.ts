@@ -8,18 +8,24 @@ import type { SecretStore } from './secret-store';
  * selecting this store never happens implicitly, and switching to it never
  * copies existing local secrets into 1Password (no implicit migration).
  *
- * Configuration (VPS-only; never commit these values):
- * - `AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN` — a 1Password service
- *   account token whose vault access is limited to the single dedicated
- *   vault below. The token lives only in the VPS/host environment; it is
+ * Configuration (VPS-only; never commit these values): this store speaks
+ * the 1Password **Connect** REST contract against an operator-deployed
+ * Connect server — it does not send a service-account token to
+ * `https://api.1password.com` (service-account access uses the separate
+ * `@1password/sdk`; Connect uses its own server and API token):
+ * - `AGENT_DECK_ONEPASSWORD_CONNECT_URL` (required) — base URL of the
+ *   self-deployed 1Password Connect server (no default).
+ * - `AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN` (required) — a Connect API
+ *   token issued by that server, scoped to the single dedicated vault
+ *   below. The token lives only in the VPS/host environment; it is
  *   stripped from every worker child env (see `agent-run/worker-env.ts`).
  * - `AGENT_DECK_ONEPASSWORD_VAULT_ID` — the one vault ID this process may
  *   use. Items returned for any other vault are rejected fail-closed.
- * - `AGENT_DECK_ONEPASSWORD_CONNECT_URL` (optional) — Connect API base URL;
- *   defaults to `https://api.1password.com`.
  *
- * Required service-account permissions: create/read/update/delete items in
- * the dedicated vault only. Do not grant access to any other vault.
+ * Required Connect permissions: create/read/update/delete items in the
+ * dedicated vault only. Do not grant access to any other vault. Title
+ * lookup lists the vault's items and then fetches the matched item by
+ * UUID — the item-details route only ever receives a UUID, never a title.
  *
  * Failure behavior: fail closed with no plaintext or local fallback, and
  * existing stores are left untouched. Throttling (429) and transient
@@ -41,11 +47,10 @@ import type { SecretStore } from './secret-store';
  */
 
 export const ONEPASSWORD_SECRET_STORE_NAME = 'onepassword';
-export const ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR =
-  'AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN';
+export const ONEPASSWORD_CONNECT_TOKEN_ENV_VAR =
+  'AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN';
 export const ONEPASSWORD_VAULT_ID_ENV_VAR = 'AGENT_DECK_ONEPASSWORD_VAULT_ID';
 export const ONEPASSWORD_CONNECT_URL_ENV_VAR = 'AGENT_DECK_ONEPASSWORD_CONNECT_URL';
-export const ONEPASSWORD_DEFAULT_CONNECT_URL = 'https://api.1password.com';
 
 /** Retries after the first attempt, so one operation tries at most 3 times. */
 export const ONEPASSWORD_MAX_RETRIES = 2;
@@ -77,7 +82,7 @@ export class OnePasswordAuthError extends Error {
   readonly status: number;
 
   constructor(status: number) {
-    super(`1Password credentials were rejected (status ${status}). Check the service account token for the dedicated vault.`);
+    super(`1Password credentials were rejected (status ${status}). Check the Connect token for the dedicated vault.`);
     this.name = 'OnePasswordAuthError';
     this.status = status;
   }
@@ -122,8 +127,9 @@ export type OnePasswordVaultItem = {
 
 /**
  * The provider operations the store needs, scoped to one vault per call.
- * The default implementation talks to a 1Password Connect–compatible HTTP
- * API; tests inject a double — no live service is ever required here.
+ * The default implementation talks to a self-deployed 1Password Connect
+ * server over REST; tests inject a double — no live service is ever
+ * required here.
  */
 export interface OnePasswordVaultClient {
   getItemByTitle(vaultId: string, title: string): Promise<OnePasswordVaultItem | null>;
@@ -138,7 +144,7 @@ export interface OnePasswordVaultClient {
 }
 
 export type OnePasswordConfig = {
-  serviceAccountToken: string;
+  connectToken: string;
   vaultId: string;
   connectUrl: string;
 };
@@ -146,7 +152,12 @@ export type OnePasswordConfig = {
 function parseConnectUrl(raw: string | undefined): string {
   const trimmed = raw?.trim();
   if (!trimmed) {
-    return ONEPASSWORD_DEFAULT_CONNECT_URL;
+    throw new OnePasswordConfigError(
+      `${ONEPASSWORD_CONNECT_URL_ENV_VAR} is not set. Deploy a 1Password ` +
+        'Connect server for the dedicated vault and supply its base URL ' +
+        'through the host environment — there is no hosted default.',
+      'missing',
+    );
   }
   let url: URL;
   try {
@@ -174,12 +185,13 @@ function parseConnectUrl(raw: string | undefined): string {
 export function readOnePasswordConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): OnePasswordConfig {
-  const serviceAccountToken = env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR]?.trim();
-  if (!serviceAccountToken) {
+  const connectToken = env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR]?.trim();
+  if (!connectToken) {
     throw new OnePasswordConfigError(
-      `${ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR} is not set. Create a VPS-only ` +
-        '1Password service account limited to the dedicated vault and supply its ' +
-        'token through the host environment — never commit it.',
+      `${ONEPASSWORD_CONNECT_TOKEN_ENV_VAR} is not set. Issue a Connect API ` +
+        'token from your self-deployed 1Password Connect server, scoped to ' +
+        'the dedicated vault, and supply it through the host environment — ' +
+        'never commit it.',
       'missing',
     );
   }
@@ -187,12 +199,12 @@ export function readOnePasswordConfigFromEnv(
   if (!vaultId) {
     throw new OnePasswordConfigError(
       `${ONEPASSWORD_VAULT_ID_ENV_VAR} is not set. Pin the single dedicated vault ` +
-        'ID the service account may use; items from any other vault are rejected.',
+        'ID the Connect token may use; items from any other vault are rejected.',
       'missing',
     );
   }
   return {
-    serviceAccountToken,
+    connectToken,
     vaultId,
     connectUrl: parseConnectUrl(env[ONEPASSWORD_CONNECT_URL_ENV_VAR]),
   };
@@ -230,10 +242,11 @@ function parseRetryAfterMs(header: string | null): number | undefined {
 }
 
 /**
- * Default provider client: 1Password Connect–compatible REST API
- * (`/v1/vaults/{vaultId}/items...`) authenticated with the service account
- * token. Error responses are mapped by status only — bodies are never read
- * into errors, so a provider payload cannot leak a secret into logs.
+ * Default provider client: 1Password Connect REST API
+ * (`/v1/vaults/{vaultId}/items...`) on the operator-deployed Connect
+ * server, authenticated with a Connect API token (not a service-account
+ * token). Error responses are mapped by status only — bodies are never
+ * read into errors, so a provider payload cannot leak a secret into logs.
  */
 export class OnePasswordConnectClient implements OnePasswordVaultClient {
   private readonly token: string;
@@ -241,19 +254,20 @@ export class OnePasswordConnectClient implements OnePasswordVaultClient {
   private readonly fetchFn: typeof fetch;
 
   constructor(options: {
-    token: string;
+    connectToken: string;
     connectUrl?: string;
     fetchFn?: typeof fetch;
   }) {
-    if (!options.token?.trim()) {
+    if (!options.connectToken?.trim()) {
       throw new OnePasswordConfigError(
-        `${ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR} is not set. Create a VPS-only ` +
-          '1Password service account limited to the dedicated vault and supply its ' +
-          'token through the host environment — never commit it.',
+        `${ONEPASSWORD_CONNECT_TOKEN_ENV_VAR} is not set. Issue a Connect API ` +
+          'token from your self-deployed 1Password Connect server, scoped to ' +
+          'the dedicated vault, and supply it through the host environment — ' +
+          'never commit it.',
         'missing',
       );
     }
-    this.token = options.token.trim();
+    this.token = options.connectToken.trim();
     this.baseUrl = parseConnectUrl(options.connectUrl);
     this.fetchFn = options.fetchFn ?? fetch;
   }
@@ -311,10 +325,29 @@ export class OnePasswordConnectClient implements OnePasswordVaultClient {
     vaultId: string,
     title: string,
   ): Promise<OnePasswordVaultItem | null> {
+    // The item-details route addresses items by UUID, never by title, so
+    // resolve the title through the vault's item list first (summaries carry
+    // no field values), then fetch details by the matched UUID.
+    const summaries = await this.request(
+      `/v1/vaults/${encodeURIComponent(vaultId)}/items`,
+      { method: 'GET' },
+    );
+    const match = (Array.isArray(summaries) ? summaries : []).find(
+      (entry) =>
+        entry !== null &&
+        typeof entry === 'object' &&
+        (entry as ConnectItemResponse).title === title &&
+        typeof (entry as ConnectItemResponse).id === 'string' &&
+        ((entry as ConnectItemResponse).id as string).trim() !== '',
+    ) as ConnectItemResponse | undefined;
+    if (!match) {
+      return null;
+    }
+    const itemId = match.id as string;
     let raw: unknown;
     try {
       raw = await this.request(
-        `/v1/vaults/${encodeURIComponent(vaultId)}/items/${encodeURIComponent(title)}`,
+        `/v1/vaults/${encodeURIComponent(vaultId)}/items/${encodeURIComponent(itemId)}`,
         { method: 'GET' },
       );
     } catch (error) {
@@ -362,9 +395,9 @@ export class OnePasswordConnectClient implements OnePasswordVaultClient {
 export type OnePasswordSecretStoreOptions = {
   /** The single vault this store may use. Defaults to the env var. */
   vaultId?: string;
-  /** Service account token. Defaults to the env var; unused with an injected client. */
-  serviceAccountToken?: string;
-  /** Connect API base URL. Defaults to the env var or the 1Password default. */
+  /** Connect API token. Defaults to the env var; unused with an injected client. */
+  connectToken?: string;
+  /** Connect server base URL (required unless a client is injected). Defaults to the env var. */
   connectUrl?: string;
   /** Provider client override (tests inject a double; no live calls). */
   client?: OnePasswordVaultClient;
@@ -395,7 +428,7 @@ export class OnePasswordSecretStore implements SecretStore {
     if (!vaultId) {
       throw new OnePasswordConfigError(
         `${ONEPASSWORD_VAULT_ID_ENV_VAR} is not set. Pin the single dedicated vault ` +
-          'ID the service account may use; items from any other vault are rejected.',
+          'ID the Connect token may use; items from any other vault are rejected.',
         'missing',
       );
     }
@@ -419,9 +452,9 @@ export class OnePasswordSecretStore implements SecretStore {
     this.client =
       options.client ??
       new OnePasswordConnectClient({
-        token:
-          options.serviceAccountToken ??
-          process.env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR] ??
+        connectToken:
+          options.connectToken ??
+          process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR] ??
           '',
         connectUrl:
           options.connectUrl ?? process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR],

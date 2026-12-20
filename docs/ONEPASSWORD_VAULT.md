@@ -6,12 +6,21 @@ encrypted file store when `AGENT_DECK_VAULT_KEY` is supplied, macOS Keychain
 on a Mac, and the dev file store outside production. The 1Password store is
 an explicit opt-in for a single-host VPS deployment:
 
+This store uses the 1Password **Connect** REST API against a Connect
+server you deploy yourself (for example in Docker on the same VPS). It
+does not accept a 1Password service-account token: service-account access
+goes through the separate `@1password/sdk` and its own API surface, while
+Connect is a separately deployed server issuing its own API tokens. Do not
+point the URL at `https://api.1password.com` expecting a service-account
+token to work there.
+
 ```dotenv
 AGENT_DECK_SECRET_STORE=onepassword
-AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN=<service-account-token>
+# Required: base URL of your self-deployed Connect server (no default).
+AGENT_DECK_ONEPASSWORD_CONNECT_URL=<connect-server-base-url>
+# Required: Connect API token issued by that server for the dedicated vault.
+AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN=<connect-api-token>
 AGENT_DECK_ONEPASSWORD_VAULT_ID=<dedicated-vault-id>
-# Optional; defaults to https://api.1password.com
-AGENT_DECK_ONEPASSWORD_CONNECT_URL=<connect-api-base-url>
 ```
 
 With the 1Password selector set, `AGENT_DECK_VAULT_KEY` is no longer
@@ -22,24 +31,30 @@ provider calls.
 
 ## Required permissions
 
-Create a dedicated 1Password **service account** used only by Agent Deck on
-the VPS:
+Deploy a 1Password **Connect server** used only by Agent Deck on the VPS,
+backed by credentials that can reach the dedicated vault, and issue a
+Connect API token from it:
 
-- Grant it access to **one vault only** — the dedicated Agent Deck vault —
-  with permission to create, read, update, and delete items in that vault.
+- Scope the Connect token to **one vault only** — the dedicated Agent Deck
+  vault — with permission to create, read, update, and delete items in that
+  vault.
 - Do not grant access to any other vault. The store pins the single
   configured vault ID (`AGENT_DECK_ONEPASSWORD_VAULT_ID`): every operation
   is scoped to that vault, and an item returned from any other vault is
   rejected fail-closed (`OnePasswordVaultMismatchError`).
-- Keep the token VPS-only: supply it through the host environment or the
-  platform secret manager, never commit it, and never paste it into logs,
-  tickets, or chat. Agent Deck strips it from every worker child
+- Keep the Connect token VPS-only: supply it through the host environment
+  or the platform secret manager, never commit it, and never paste it into
+  logs, tickets, or chat. Agent Deck strips it from every worker child
   environment (daemon-only secret denylist), and error messages never echo
-  the token, a secret value, or a provider response body.
+  the token, a secret value, or a provider response body. Protect the
+  Connect server's own vault credentials the same way; Agent Deck only ever
+  holds the Connect token and URL.
 
 Each credential is stored as a 1Password item titled with its vault account
 name (for example the credential id or `oauth-tokens:<service-id>`), in a
-single concealed field labelled `value`.
+single concealed field labelled `value`. Reads resolve the title through
+the vault's item list and then fetch the matched item by UUID — the
+item-details route is only ever addressed by UUID, never by title.
 
 ## Limits and retry behavior
 
@@ -58,8 +73,9 @@ single concealed field labelled `value`.
   1Password does not write the secret anywhere else and does not commit
   metadata, and a failed rotation leaves the previous secret readable.
 
-Provider-side rate limits still apply; if 1Password throttles the service
-account, surface-level errors are expected until throttling subsides.
+Provider-side rate limits still apply; if 1Password throttles the Connect
+server's account, surface-level errors are expected until throttling
+subsides.
 
 ## Rollback (no implicit migration)
 
