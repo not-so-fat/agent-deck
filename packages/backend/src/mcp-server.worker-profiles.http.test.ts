@@ -11,6 +11,7 @@
  * are rejected, and the token never appears in plain text.
  */
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -18,15 +19,23 @@ import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  AGENT_DECK_CORRELATION_HEADER,
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_RUN_TOKEN_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
 } from '@agent-deck/shared';
 
 import type { AdapterStartArgs, ClientAdapter, NormalizedEvent, RunClient } from './agent-run';
 import { createBackendAgentRunService } from './agent-run-api/host';
 import { AuditStore } from './audit/store';
-import type { AgentDeckMCPServer } from './mcp-server';
+import { ClientGrantStore, RUNNER_GRANT_TTL_MS } from './auth/client-grants';
+import {
+  AgentDeckMCPServer,
+  MCP_WORKER_HOST_ENV_VAR,
+  MCP_WORKER_PORT_ENV_VAR,
+  resolveMcpWorkerListenerConfig,
+} from './mcp-server';
 import { DatabaseManager } from './models/database';
 import { LiveDisplayRegistry } from './scope/live-display-registry';
 import { registerAgentRunRoutes } from './routes/agent-runs';
@@ -43,6 +52,7 @@ import { registerHttpPolicyHook } from './trusted-session/policy-hook';
 import { TrustedSessionStore } from './trusted-session/store';
 import {
   callToolMcpResult,
+  initializePayload,
   MCP_ACCEPT,
   openSession,
   postInitialize,
@@ -84,6 +94,7 @@ function worktree(): string {
 
 describe('MCP worker profiles (NOT-669)', () => {
   const servers: Array<Awaited<ReturnType<typeof Fastify>>> = [];
+  const workerServers: AgentDeckMCPServer[] = [];
   let mcpServer: AgentDeckMCPServer | undefined;
   const savedEnv: Record<string, string | undefined> = {};
   const envKeys = ['AGENT_DECK_MCP_SKIP_DECK_HEADER', 'AGENT_DECK_MCP_SKIP_ADMIN_CHECK', 'AGENT_DECK_STUB_SYNC', 'AGENT_DECK_WORKSPACE'];
@@ -99,6 +110,9 @@ describe('MCP worker profiles (NOT-669)', () => {
   });
 
   afterEach(async () => {
+    while (workerServers.length) {
+      await workerServers.pop()?.stop();
+    }
     if (mcpServer) {
       await mcpServer.stop();
       mcpServer = undefined;
@@ -182,7 +196,22 @@ describe('MCP worker profiles (NOT-669)', () => {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
     fastify.decorate('playbookManager', {
-      getWithDependencies: async () => null,
+      // NOT-1284: serve real DB rows so the worker-listener scenario can
+      // fetch a deck-linked playbook through the real playbook route.
+      getWithDependencies: async (id: string) => {
+        const playbook = await db.getPlaybook(id);
+        return playbook
+          ? {
+              ...playbook,
+              dependencies: {
+                credentials: [],
+                services: [],
+                missingCredentialIds: [],
+                missingServiceIds: [],
+              },
+            }
+          : null;
+      },
       listSummariesForDeck: async () => [],
       listForDeck: async () => [],
       isPlaybookOnDeck: async () => false,
@@ -765,5 +794,265 @@ describe('MCP worker profiles (NOT-669)', () => {
     expect(resolve.status).toBe(404);
     expect(ctx.store.listPendingDeckSwitchRequests()).toEqual([]);
     release();
+  });
+
+  it('worker listener (NOT-1284): runner-grant-only surface denies bearerless/admin/deck-only/stale and serves a scoped worker', async () => {
+    const ctx = await setup();
+    const wt = worktree();
+    const otherWt = worktree();
+
+    // Shared fake clock for the grant store and worker server: expiry is
+    // deterministic with no sleeps.
+    let nowMs = Date.now();
+    const grantStore = new ClientGrantStore(ctx.db.getSqliteDatabase(), undefined, () => nowMs);
+    const auditStore = new AuditStore(ctx.db.getSqliteDatabase());
+    const issueWorkerGrant = (label: string, runId: string) =>
+      grantStore.issueRunnerGrant({
+        label,
+        defaultDeck: ctx.deckA.id,
+        runId,
+        workspaceRoot: wt,
+        profile: 'edit',
+        submitter: 'dispatcher-a',
+        issuer: 'local-dispatcher',
+      });
+    const runner = issueWorkerGrant('remote-worker', 'run-remote-1');
+    const legacy = grantStore.issueGrant({ label: 'legacy-agent', defaultDeck: ctx.deckA.id });
+    const revoked = issueWorkerGrant('revoked-worker', 'run-remote-2');
+    grantStore.revokeGrant(revoked.grant.id);
+    const forgedToken = `adg_${runner.grant.id}_forgedsecretvalue`;
+
+    // A real deck-linked playbook row; the stub manager serves its body.
+    await ctx.db.createPlaybook({
+      id: 'pb-worker',
+      title: 'Worker playbook',
+      body: 'worker body marker',
+      triggers: ['when deployed'],
+    });
+    await ctx.db.addPlaybookToDeck({ deckId: ctx.deckA.id, playbookId: 'pb-worker' });
+
+    const workerServer = new AgentDeckMCPServer(0, ctx.backendUrl, 'standard', '127.0.0.1', {
+      listenerMode: 'worker',
+      grantStore,
+      auditStore,
+      homeDir: ctx.home,
+      now: () => nowMs,
+    });
+    workerServers.push(workerServer);
+    await workerServer.start();
+    const workerPort = workerServer.getPort();
+
+    const workerHealth = async () => {
+      const res = await fetch(`http://127.0.0.1:${workerPort}/health`);
+      return (await res.json()) as { liveSessions: number; listener: string };
+    };
+    const health0 = await workerHealth();
+    expect(health0.listener).toBe('worker');
+    const sessionsAtStart = health0.liveSessions;
+
+    async function workerInit(headers: Record<string, string>) {
+      rpcId += 1;
+      return fetch(`http://127.0.0.1:${workerPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+        body: JSON.stringify(initializePayload(rpcId)),
+      });
+    }
+    async function expectInitDenied(
+      headers: Record<string, string>,
+      status: number,
+      message?: string,
+    ) {
+      const res = await workerInit(headers);
+      expect(res.status).toBe(status);
+      expect(res.headers.get('mcp-session-id')).toBeNull();
+      const body = (await res.json()) as { error?: { message?: string } };
+      if (message) {
+        expect(body.error?.message).toContain(message);
+      }
+    }
+    const authHeader = (token: string) => ({ authorization: ['Bearer', token].join(' ') });
+    const bearer = authHeader(runner.token);
+
+    // Denials before session creation: no transport, no session record.
+    await expectInitDenied({}, 401, 'GRANT_REQUIRED'); // bearerless
+    await expectInitDenied(dealerHeaders(ctx.deckA.id, wt), 401, 'GRANT_REQUIRED'); // deck-ID-only
+    await expectInitDenied(
+      { [AGENT_DECK_STANDING_ADMIN_HEADER]: 'admin-secret-value' },
+      401,
+      'GRANT_REQUIRED',
+    ); // standing-admin only
+    await expectInitDenied(
+      { ...bearer, [AGENT_DECK_STANDING_ADMIN_HEADER]: 'admin-secret-value' },
+      401,
+      'GRANT_REQUIRED',
+    ); // standing-admin poisons even a valid runner grant
+    await expectInitDenied(authHeader(legacy.token), 401, 'GRANT_REQUIRED'); // wrong-scope kind
+    await expectInitDenied(authHeader(revoked.token), 401, 'GRANT_REQUIRED'); // revoked
+    await expectInitDenied(authHeader(forgedToken), 401, 'GRANT_REQUIRED'); // forged
+    await expectInitDenied({ [AGENT_DECK_RUN_TOKEN_HEADER]: '0'.repeat(64) }, 401); // run-token-only, no bearer
+    await expectInitDenied(
+      { ...bearer, [AGENT_DECK_DECK_ID_HEADER]: ctx.deckB.id },
+      403,
+      'RESOURCE_OUT_OF_SCOPE',
+    ); // wrong-scope deck
+    await expectInitDenied(
+      { ...bearer, [AGENT_DECK_WORKSPACE_HEADER]: otherWt },
+      403,
+      'RESOURCE_OUT_OF_SCOPE',
+    ); // wrong-scope workspace
+    expect((await workerHealth()).liveSessions).toBe(sessionsAtStart);
+
+    // Stale session ids are never resurrected from headers on this surface.
+    async function workerRawPost(
+      headers: Record<string, string>,
+      body: unknown,
+    ): Promise<Response> {
+      return fetch(`http://127.0.0.1:${workerPort}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+        body: JSON.stringify(body),
+      });
+    }
+    rpcId += 1;
+    const stale = await workerRawPost(
+      {
+        ...bearer,
+        'mcp-session-id': randomUUID(),
+        [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+        [AGENT_DECK_WORKSPACE_HEADER]: wt,
+      },
+      { jsonrpc: '2.0', id: rpcId, method: 'tools/list', params: {} },
+    );
+    expect(stale.status).toBe(404);
+    await stale.arrayBuffer();
+    rpcId += 1;
+    const staleBearerless = await workerRawPost(
+      {
+        'mcp-session-id': randomUUID(),
+        [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+        [AGENT_DECK_WORKSPACE_HEADER]: wt,
+      },
+      { jsonrpc: '2.0', id: rpcId, method: 'tools/list', params: {} },
+    );
+    expect(staleBearerless.status).toBe(401);
+    await staleBearerless.arrayBuffer();
+    expect((await workerHealth()).liveSessions).toBe(sessionsAtStart);
+
+    // Valid worker: fetch a playbook, submit feedback, use a permitted card.
+    const correlationId = randomUUID();
+    const init = await workerInit({
+      ...bearer,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_WORKSPACE_HEADER]: wt,
+      [AGENT_DECK_CORRELATION_HEADER]: correlationId,
+    });
+    expect(init.status).toBe(200);
+    const workerSessionId = init.headers.get('mcp-session-id');
+    expect(workerSessionId).toBeTruthy();
+    await init.arrayBuffer();
+    const worker = { id: workerSessionId as string, headers: bearer };
+    const workerCall = (name: string, args: unknown) =>
+      callToolMcpResult(workerPort, worker.id, name, args, (rpcId += 1), bearer);
+
+    const playbook = await workerCall('get_playbook', { playbook_id: 'pb-worker' });
+    expect(playbook.isError, JSON.stringify(playbook.data)).toBe(false);
+    expect(String(playbook.data.title)).toBe('Worker playbook');
+    expect(String(playbook.data.body)).toContain('worker body marker');
+
+    const feedback = await workerCall('propose_playbook_patch', {
+      kind: 'create',
+      new_playbook: { title: 'lesson', triggers: ['when x'] },
+      rationale: 'learned remotely',
+    });
+    expect(feedback.isError, JSON.stringify(feedback.data)).toBe(false);
+    expect(feedback.data.id).toBe('pp_1');
+
+    const cardCall = await workerCall('call_service_tool', {
+      serviceId: ctx.serviceRow.id,
+      toolName: 'write_widget',
+      arguments: {},
+    });
+    expect(cardCall.isError, JSON.stringify(cardCall.data)).toBe(false);
+    expect(ctx.serviceCalls.at(-1)).toEqual({ toolName: 'write_widget' });
+
+    // Usage is recorded on Deck under the session correlation id.
+    const usage = await ctx.db.listCardUsageEvents({
+      from: new Date(nowMs - 60_000).toISOString(),
+      to: new Date(nowMs + 60_000).toISOString(),
+      correlationId,
+      deckId: ctx.deckA.id,
+      limit: 50,
+    });
+    expect(usage.events.map((event) => `${event.cardType}:${event.cardId}:${event.action}`)).toEqual(
+      expect.arrayContaining([
+        'playbook:pb-worker:fetch',
+        `service:${ctx.serviceRow.id}:tool_call`,
+      ]),
+    );
+
+    // No vault, admin, or unapproved tool is callable; denials execute nothing.
+    const serviceCallsBefore = ctx.serviceCalls.length;
+    async function expectWorkerToolDenied(name: string, args: unknown) {
+      rpcId += 1;
+      const res = await workerRawPost(
+        { ...bearer, 'mcp-session-id': worker.id },
+        { jsonrpc: '2.0', id: rpcId, method: 'tools/call', params: { name, arguments: args } },
+      );
+      expect(res.status).toBe(403);
+      const body = (await res.json()) as { error?: { message?: string } };
+      expect(body.error?.message).toContain('PROFILE_DENIED');
+    }
+    await expectWorkerToolDenied('run_with_credentials', {});
+    await expectWorkerToolDenied('request_admin_elevation', {});
+    await expectWorkerToolDenied('switch_deck', { target: ctx.deckB.name });
+    await expectWorkerToolDenied('bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
+    expect(ctx.serviceCalls).toHaveLength(serviceCallsBefore);
+    expect(ctx.store.listPendingDeckSwitchRequests()).toEqual([]);
+    expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
+    expect(JSON.stringify([playbook.data, feedback.data, cardCall.data])).not.toContain(runner.token);
+
+    // Listener config: default off, explicit tailnet address only.
+    expect(resolveMcpWorkerListenerConfig({})).toBeNull();
+    expect(
+      resolveMcpWorkerListenerConfig({
+        [MCP_WORKER_HOST_ENV_VAR]: '127.0.0.1',
+        [MCP_WORKER_PORT_ENV_VAR]: '3002',
+      }),
+    ).toBeNull();
+    expect(
+      resolveMcpWorkerListenerConfig({
+        [MCP_WORKER_HOST_ENV_VAR]: '0.0.0.0',
+        [MCP_WORKER_PORT_ENV_VAR]: '3002',
+      }),
+    ).toBeNull();
+    expect(resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: '100.64.1.2' })).toEqual({
+      host: '100.64.1.2',
+      port: 3002,
+    });
+    expect(
+      resolveMcpWorkerListenerConfig({
+        [MCP_WORKER_HOST_ENV_VAR]: '100.64.1.2',
+        [MCP_WORKER_PORT_ENV_VAR]: 'nope',
+      }),
+    ).toBeNull();
+
+    // Owner loopback behavior is unchanged: deck-header initialize still works.
+    rpcId += 1;
+    const ownerInit = await postInitialize(ctx.port, rpcId, 'vitest', dealerHeaders(ctx.deckA.id, wt));
+    expect(ownerInit.status).toBe(200);
+    expect(ownerInit.headers.get('mcp-session-id')).toBeTruthy();
+    await ownerInit.arrayBuffer();
+
+    // Past the five-minute runner TTL the same bearer is expired everywhere.
+    nowMs += RUNNER_GRANT_TTL_MS + 1;
+    await expectInitDenied(bearer, 401, 'GRANT_REQUIRED');
+    rpcId += 1;
+    const expiredFollowUp = await workerRawPost(
+      { ...bearer, 'mcp-session-id': worker.id },
+      { jsonrpc: '2.0', id: rpcId, method: 'tools/list', params: {} },
+    );
+    expect(expiredFollowUp.status).toBe(401);
+    await expiredFollowUp.arrayBuffer();
   });
 });
