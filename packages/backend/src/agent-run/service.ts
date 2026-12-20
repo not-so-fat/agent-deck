@@ -86,6 +86,7 @@ import {
 import { RUN_MODEL_RESUME_REJECTS_OVERRIDE, validateWorkerModelRequest } from './worker-model';
 import {
   launcherAlive,
+  legacyWorkerLimitsNotice,
   requestWorkerUnitsStopNow,
   resolveWorkerMemoryLimits,
   settleWorkerUnit,
@@ -200,6 +201,16 @@ export type AgentRunServiceDeps = {
   cancelRecleanupDelayMs?: number;
   /** NOT-837: override the environment-derived VPS worker limits (tests/embedders). */
   workerMemoryLimits?: WorkerMemoryLimits | null;
+  /**
+   * NOT-1286: environment the legacy Deck worker limits resolve from when
+   * `workerMemoryLimits` is not overridden. Defaults to `process.env`.
+   */
+  workerMemoryEnv?: NodeJS.ProcessEnv;
+  /**
+   * NOT-1286: sink for the one startup notice logged when legacy Deck worker
+   * limits are configured. Defaults to `console.warn`.
+   */
+  workerMemoryLog?: (message: string) => void;
   /** NOT-837: injectable host proof and unit stop seams. */
   verifyWorkerMemoryIsolation?: (limits: WorkerMemoryLimits) => WorkerIsolationCheck;
   stopWorkerUnit?: (unit: string) => void | Promise<void>;
@@ -516,10 +527,23 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
   const createAdapter =
     deps.createAdapter ?? ((client: RunClient) => createRunAdapter(client, deps.adapters));
   const killGroup = deps.killProcessGroup ?? defaultKillProcessGroup;
+  const workerMemoryLog =
+    deps.workerMemoryLog ?? ((message: string): void => console.warn(message));
+  // NOT-1286: env-derived legacy limits log one deprecation notice (pointing
+  // operators at the node budget) before resolving, so even a partial config
+  // that then fails startup validation still surfaces the notice. The limits
+  // themselves are unchanged: they still bound local fallback runs only.
   const workerMemoryLimits =
     deps.workerMemoryLimits === null
       ? undefined
-      : (deps.workerMemoryLimits ?? resolveWorkerMemoryLimits());
+      : deps.workerMemoryLimits !== undefined
+        ? deps.workerMemoryLimits
+        : (() => {
+            const env = deps.workerMemoryEnv ?? process.env;
+            const notice = legacyWorkerLimitsNotice(env);
+            if (notice) workerMemoryLog(notice);
+            return resolveWorkerMemoryLimits(env);
+          })();
   const verifyMemoryIsolation = deps.verifyWorkerMemoryIsolation ?? verifyWorkerMemoryIsolation;
   const stopMemoryUnit = deps.stopWorkerUnit ?? stopWorkerUnit;
   const stopMemoryUnitsNow =
@@ -785,7 +809,10 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
   // operator drain serve it unchanged; a background poller mirrors Runner
   // snapshots into the shadow. Deck wake delivery, the worker-memory
   // wrapper, and pid liveness stay local-only: routed runs never enqueue a
-  // wake, never verify memory isolation, and never pid-check.
+  // wake, never verify memory isolation, and never pid-check. NOT-1286:
+  // forwarded runs are governed by the node budget on the Runner node —
+  // Deck never applies a second (systemd-run) wrapper around them; the
+  // deprecated Deck worker limits bound local fallback runs only.
 
   const makeRunnerLive = (input: {
     meta: RunMeta;
