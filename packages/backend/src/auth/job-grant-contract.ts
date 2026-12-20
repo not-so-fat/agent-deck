@@ -11,6 +11,23 @@
  * (`job-grant-v1.fixture.json`, replayed by `mcp-server.grant-auth.test.ts`)
  * pins the values the fixtures assert.
  *
+ * Provenance / rebase note for NOT-1267: these two producer files
+ * (`job-grant-contract.ts`, `job-grant-v1.fixture.json`) are carried on the
+ * NOT-1268 branch because no merged NOT-1267 ref was reachable from the
+ * execution sandbox (no local 1267 ref; upstream fetch impossible).
+ * When rebasing onto merged NOT-1267, drop this file and the fixture from
+ * the rebase unchanged-to-consumers: every NOT-1268 import and fixture
+ * read names these exact paths, so the merged originals slot in without
+ * consumer edits. Do not edit the contract shape on the consumer side.
+ *
+ * Single-deck binding (v1): `JobGrantScope.deckId` is singular. A runner
+ * grant's persisted `allowedDecks` is exactly `[deckId]` —
+ * `runnerGrantAllowedDecks` below is the one resolver both the route and
+ * the store use, and extra decks are rejected, never silently widened.
+ * Runner grants also never carry the agent-run/finalization capabilities:
+ * issuance forces both off, the capabilities route rejects runner grants,
+ * and the store refuses to enable either flag on one.
+ *
  * Identity rules (v1):
  * - `issuer` is the authenticated dispatcher's identity — never request
  *   data. A caller holding the box admin secret (the local trusted writer)
@@ -96,4 +113,27 @@ const JOB_GRANT_IDENTITY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export function isValidJobGrantIdentity(value: unknown): value is string {
   return typeof value === 'string' && JOB_GRANT_IDENTITY_PATTERN.test(value.trim());
+}
+
+/**
+ * The one deck list a v1 runner grant may carry: exactly `[defaultDeck]`.
+ * Returns `[defaultDeck]` when the caller supplied no decks or only the
+ * default deck (after trim/dedupe), and `null` when any extra deck is
+ * present — callers fail closed (route 400, store throw) instead of
+ * persisting or silently dropping the extra deck. Authentication of
+ * runner rows applies the same restriction, so a row persisted before
+ * this invariant existed cannot widen beyond its default deck either.
+ */
+export function runnerGrantAllowedDecks(
+  defaultDeck: string,
+  allowedDecks?: readonly string[] | null,
+): string[] | null {
+  const deck = defaultDeck.trim();
+  if (!deck) {
+    return null;
+  }
+  const normalized = [
+    ...new Set((allowedDecks ?? []).map((entry) => (typeof entry === 'string' ? entry.trim() : '')).filter(Boolean)),
+  ];
+  return normalized.every((entry) => entry === deck) ? [deck] : null;
 }

@@ -8,6 +8,7 @@ import {
   RUNNER_GRANT_KIND,
   RUNNER_GRANT_TTL_MS,
   isValidJobGrantIdentity,
+  runnerGrantAllowedDecks,
   type RunnerGrantProfile,
 } from './job-grant-contract';
 
@@ -23,6 +24,7 @@ export {
   RUNNER_GRANT_TTL_MS,
   RUNNER_GRANT_WORKSPACE_TOOLS,
   isValidJobGrantIdentity,
+  runnerGrantAllowedDecks,
   type RunnerGrantProfile,
 } from './job-grant-contract';
 
@@ -232,6 +234,11 @@ export type IssueGrantInput = {
 export type IssueRunnerGrantInput = {
   label: string;
   defaultDeck: string;
+  /**
+   * v1 single-deck binding: when supplied it must contain only
+   * `defaultDeck`; any extra deck is rejected at issuance (never widened,
+   * never silently dropped). Omitted = exactly `[defaultDeck]`.
+   */
   allowedDecks?: string[];
   runId: string;
   workspaceRoot: string;
@@ -352,7 +359,14 @@ export class ClientGrantStore {
   issueRunnerGrant(input: IssueRunnerGrantInput): IssuedGrant {
     const label = requireTrimmed(input.label, 'label required');
     const defaultDeck = requireTrimmed(input.defaultDeck, 'defaultDeck required');
-    const allowed = resolveAllowedDecks(defaultDeck, input.allowedDecks);
+    // NOT-1267 v1 single-deck binding: JobGrantScope carries one deckId, so
+    // a runner grant persists exactly [defaultDeck]. Extra decks fail
+    // closed here (defense in depth behind the route's 400) — persisting a
+    // caller-supplied list would let the bearer switch decks at MCP auth.
+    const allowed = runnerGrantAllowedDecks(defaultDeck, input.allowedDecks);
+    if (!allowed) {
+      throw new Error('runner grants are bound to a single deck: allowedDecks must contain only the default deck');
+    }
     const runId = requireTrimmed(input.runId, 'runId required');
     const workspaceRoot = requireTrimmed(input.workspaceRoot, 'workspaceRoot required');
     const submitter = requireTrimmed(input.submitter, 'submitter required');
@@ -408,6 +422,9 @@ export class ClientGrantStore {
     issuer: string;
     allowedTools: string[] | null;
   }): IssuedGrant {
+    // Defense in depth: a runner row can never be inserted with run or
+    // finalization authority, whatever a future caller passes in.
+    const isRunner = row.grantKind === RUNNER_GRANT_KIND;
     const id = `ag_${randomUUID()}`;
     const secret = randomBytes(32).toString('base64url');
     this.db
@@ -425,8 +442,8 @@ export class ClientGrantStore {
         hashSecret(secret),
         row.defaultDeck,
         JSON.stringify(row.allowedDecks),
-        row.runsEnabled,
-        row.finalizationEnabled,
+        isRunner ? 0 : row.runsEnabled,
+        isRunner ? 0 : row.finalizationEnabled,
         row.installationId,
         this.nowIso(),
         row.expiresAt,
@@ -537,14 +554,21 @@ export class ClientGrantStore {
     this.db
       .prepare(`UPDATE agent_grants SET last_used_at = ? WHERE id = ?`)
       .run(this.nowIso(), row.id);
+    const isRunner = (row.grant_kind ?? AGENT_GRANT_KIND) === RUNNER_GRANT_KIND;
     return {
       kind: 'grant',
       grantId: row.id,
       label: row.label,
       defaultDeck: row.default_deck,
-      allowedDecks: parseAllowedDecks(row.allowed_decks),
-      runsEnabled: row.runs_enabled === 1,
-      finalizationEnabled: row.finalization_enabled === 1,
+      // NOT-1267 single-deck + no-capability invariants, enforced at auth
+      // too: a runner row persisted before these checks existed (extra
+      // decks, or run/finalization flags flipped on by the legacy
+      // capabilities route) authenticates scoped to its default deck with
+      // both capabilities off, so it can never widen itself at MCP or
+      // present itself as a general run grant on /api/agent-runs.
+      allowedDecks: isRunner ? [row.default_deck] : parseAllowedDecks(row.allowed_decks),
+      runsEnabled: isRunner ? false : row.runs_enabled === 1,
+      finalizationEnabled: isRunner ? false : row.finalization_enabled === 1,
       runId: row.run_id,
       workspaceRoot: row.workspace_root,
       profile: runnerProfileOf(row),
@@ -554,19 +578,42 @@ export class ClientGrantStore {
     };
   }
 
+  private isRunnerGrant(id: string): boolean {
+    const row = this.db
+      .prepare(`SELECT grant_kind FROM agent_grants WHERE id = ?`)
+      .get(id) as { grant_kind: string | null } | undefined;
+    return !!row && (row.grant_kind ?? AGENT_GRANT_KIND) === RUNNER_GRANT_KIND;
+  }
+
   /**
    * Owner toggle for the agent-run capability (NOT-480). Revoked grants stay
    * revoked; returns false when the grant is unknown or revoked.
+   *
+   * Runner grants can never be enabled here (NOT-1267/1268 invariant,
+   * enforced in the store as defense in depth behind the route's
+   * rejection): a scoped runner bearer must never become a general run
+   * grant able to supply its own run/cwd/profile on /api/agent-runs.
+   * Enabling one returns false and changes nothing; disabling keeps the
+   * (already-off) capability off.
    */
   setRunsEnabled(id: string, enabled: boolean): boolean {
+    if (enabled && this.isRunnerGrant(id)) {
+      return false;
+    }
     const result = this.db
       .prepare(`UPDATE agent_grants SET runs_enabled = ? WHERE id = ? AND revoked_at IS NULL`)
       .run(enabled ? 1 : 0, id);
     return result.changes > 0;
   }
 
-  /** Owner toggle for the run-finalization capability (NOT-486); same rules as runs. */
+  /**
+   * Owner toggle for the run-finalization capability (NOT-486); same rules
+   * as runs, including the runner-grant refusal to enable.
+   */
   setFinalizationEnabled(id: string, enabled: boolean): boolean {
+    if (enabled && this.isRunnerGrant(id)) {
+      return false;
+    }
     const result = this.db
       .prepare(`UPDATE agent_grants SET finalization_enabled = ? WHERE id = ? AND revoked_at IS NULL`)
       .run(enabled ? 1 : 0, id);

@@ -3,15 +3,16 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { resolveAgentDeckHome } from '@agent-deck/shared';
 
 import { readRunMeta, runPaths } from '../agent-run/records';
+import type { ClientGrantStore, RunnerGrantProfile } from '../auth/client-grants';
 import {
   DEFAULT_DISPATCHER_ID,
   JOB_GRANT_DISPATCHER_HEADER,
   JOB_GRANT_OWNER_ISSUER,
+  RUNNER_GRANT_KIND,
   RUNNER_GRANT_PROFILES,
   isValidJobGrantIdentity,
-  type ClientGrantStore,
-  type RunnerGrantProfile,
-} from '../auth/client-grants';
+  runnerGrantAllowedDecks,
+} from '../auth/job-grant-contract';
 import { parseBearerToken } from '../lib/http-auth';
 import { resolveDeckRef } from '../lib/deck-resolve';
 import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from '../trusted-session/admin-secret';
@@ -198,6 +199,24 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       if (expiresAt !== undefined && expiresAt !== null) {
         return reply.status(400).send({ success: false, error: 'runner grants use the fixed five-minute TTL' });
       }
+      // A scoped runner grant is never a general run grant: enabling runs
+      // or finalization at issuance would let its bearer supply its own
+      // run/cwd/profile on /api/agent-runs, bypassing this binding.
+      if (runsEnabled === true || finalizationEnabled === true) {
+        return reply
+          .status(400)
+          .send({ success: false, error: 'runner grants cannot be enabled for agent runs or finalization' });
+      }
+      // NOT-1267 single-deck binding: JobGrantScope carries one deckId, so
+      // the resolved allowlist must be exactly the default deck. Extra
+      // decks are rejected here (400) rather than persisted and later
+      // honored at MCP auth; the store enforces the same invariant.
+      const runnerAllowedDecks = runnerGrantAllowedDecks(resolvedDefault.id, resolvedAllowed);
+      if (!runnerAllowedDecks) {
+        return reply
+          .status(400)
+          .send({ success: false, error: 'runner grants are bound to a single deck: allowedDecks must contain only the default deck' });
+      }
       if (allowedTools !== undefined && (!Array.isArray(allowedTools) || allowedTools.some((tool) => typeof tool !== 'string'))) {
         return reply.status(400).send({ success: false, error: 'allowedTools must be an array of tool names' });
       }
@@ -206,7 +225,7 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       const issuedRunner = grants.issueRunnerGrant({
         label: label.trim(),
         defaultDeck: resolvedDefault.id,
-        allowedDecks: resolvedAllowed.length > 0 ? resolvedAllowed : [resolvedDefault.id],
+        allowedDecks: runnerAllowedDecks,
         runId: runId.trim(),
         workspaceRoot: workspaceRoot.trim(),
         profile: profile as RunnerGrantProfile,
@@ -290,6 +309,15 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       }
       if (existing.revokedAt) {
         return reply.status(409).send({ success: false, error: 'Grant is revoked' });
+      }
+      // NOT-1268: a scoped runner grant can never gain run/finalization
+      // authority through this legacy endpoint — enabling either flag
+      // would let its bearer present on /api/agent-runs with a
+      // caller-supplied run/cwd/profile, bypassing the bound scope.
+      // Reject every capability mutation for runner grants (the store
+      // refuses to enable a runner grant as defense in depth).
+      if (existing.grantKind === RUNNER_GRANT_KIND) {
+        return reply.status(409).send({ success: false, error: 'Runner grants cannot change run capabilities' });
       }
       if (typeof runsEnabled === 'boolean') {
         if (!grants.setRunsEnabled(id, runsEnabled)) {
