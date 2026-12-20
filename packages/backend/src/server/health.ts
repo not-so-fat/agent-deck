@@ -3,10 +3,17 @@ import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 
 import { parseVaultKey, VAULT_KEY_ENV_VAR, VaultKeyError } from '../vault/encrypted-file-secret-store';
+import {
+  ONEPASSWORD_SECRET_STORE_NAME,
+  OnePasswordConfigError,
+  readOnePasswordConfigFromEnv,
+} from '../vault/onepassword-secret-store';
 
 export type ReadinessReason =
   | 'vault_key_missing'
   | 'vault_key_invalid'
+  | 'onepassword_config_missing'
+  | 'onepassword_config_invalid'
   | 'data_not_writable'
   | 'sqlite_unavailable';
 
@@ -40,17 +47,36 @@ async function dataPathIsWritable(dataPath: string): Promise<boolean> {
  */
 export async function assessReadiness(options: ReadinessProbeOptions): Promise<ReadinessResult> {
   const env = options.env ?? process.env;
-  const rawVaultKey = env[VAULT_KEY_ENV_VAR];
-  if (!rawVaultKey?.trim()) {
-    return { ready: false, reason: 'vault_key_missing' };
-  }
-  try {
-    parseVaultKey(rawVaultKey);
-  } catch (error) {
-    if (error instanceof VaultKeyError) {
-      return { ready: false, reason: 'vault_key_invalid' };
+  // NOT-1285: an explicit 1Password opt-in replaces the vault-key probe —
+  // readiness then reflects the dedicated-vault configuration instead.
+  if (env.AGENT_DECK_SECRET_STORE?.trim() === ONEPASSWORD_SECRET_STORE_NAME) {
+    try {
+      readOnePasswordConfigFromEnv(env);
+    } catch (error) {
+      if (error instanceof OnePasswordConfigError) {
+        return {
+          ready: false,
+          reason:
+            error.problem === 'invalid'
+              ? 'onepassword_config_invalid'
+              : 'onepassword_config_missing',
+        };
+      }
+      throw error;
     }
-    throw error;
+  } else {
+    const rawVaultKey = env[VAULT_KEY_ENV_VAR];
+    if (!rawVaultKey?.trim()) {
+      return { ready: false, reason: 'vault_key_missing' };
+    }
+    try {
+      parseVaultKey(rawVaultKey);
+    } catch (error) {
+      if (error instanceof VaultKeyError) {
+        return { ready: false, reason: 'vault_key_invalid' };
+      }
+      throw error;
+    }
   }
 
   if (!(await dataPathIsWritable(options.dataPath))) {

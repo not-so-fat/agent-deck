@@ -23,6 +23,13 @@ The backend requires these secrets/settings:
 | `AGENT_DECK_PUBLIC_URL` | Public HTTPS origin, for example `https://deck.example.com`. |
 | `AGENT_DECK_HOSTED_MODE` | Must be exactly `1`. |
 
+As an alternative to `AGENT_DECK_VAULT_KEY`, set
+`AGENT_DECK_SECRET_STORE=onepassword` with a VPS-only 1Password service
+account token and a single dedicated vault ID. See
+[ONEPASSWORD_VAULT.md](ONEPASSWORD_VAULT.md) for required permissions,
+retry limits, and rollback; switching stores never migrates secrets
+implicitly.
+
 The image fixes `AGENT_DECK_HOME=/data`. The MCP role additionally uses
 `AGENT_DECK_BACKEND_URL=http://backend:8000`; that control hop is service-network-only and
 must not be routed over the public internet.

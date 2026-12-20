@@ -1,0 +1,81 @@
+# Dedicated-vault 1Password secret store (NOT-1285)
+
+Agent Deck stores credentials behind the `SecretStore` interface
+(`get`/`set`/`delete`/`has`). The default remains unchanged: the local
+encrypted file store when `AGENT_DECK_VAULT_KEY` is supplied, macOS Keychain
+on a Mac, and the dev file store outside production. The 1Password store is
+an explicit opt-in for a single-host VPS deployment:
+
+```dotenv
+AGENT_DECK_SECRET_STORE=onepassword
+AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN=<service-account-token>
+AGENT_DECK_ONEPASSWORD_VAULT_ID=<dedicated-vault-id>
+# Optional; defaults to https://api.1password.com
+AGENT_DECK_ONEPASSWORD_CONNECT_URL=<connect-api-base-url>
+```
+
+With the 1Password selector set, `AGENT_DECK_VAULT_KEY` is no longer
+required and readiness (`/readyz`) checks the 1Password configuration
+instead (`onepassword_config_missing` / `onepassword_config_invalid`).
+Selecting the store never happens implicitly, and local mode makes zero
+provider calls.
+
+## Required permissions
+
+Create a dedicated 1Password **service account** used only by Agent Deck on
+the VPS:
+
+- Grant it access to **one vault only** — the dedicated Agent Deck vault —
+  with permission to create, read, update, and delete items in that vault.
+- Do not grant access to any other vault. The store pins the single
+  configured vault ID (`AGENT_DECK_ONEPASSWORD_VAULT_ID`): every operation
+  is scoped to that vault, and an item returned from any other vault is
+  rejected fail-closed (`OnePasswordVaultMismatchError`).
+- Keep the token VPS-only: supply it through the host environment or the
+  platform secret manager, never commit it, and never paste it into logs,
+  tickets, or chat. Agent Deck strips it from every worker child
+  environment (daemon-only secret denylist), and error messages never echo
+  the token, a secret value, or a provider response body.
+
+Each credential is stored as a 1Password item titled with its vault account
+name (for example the credential id or `oauth-tokens:<service-id>`), in a
+single concealed field labelled `value`.
+
+## Limits and retry behavior
+
+- One operation makes at most **3 attempts**: the first try plus **2
+  retries**. Retries apply only to throttling (HTTP 429) and transient
+  provider/network failures (HTTP 5xx, connection errors), with exponential
+  backoff (200 ms, then 400 ms) — or the provider's `Retry-After` value when
+  it sends one, capped at 60 s.
+- After the bounded retries are exhausted, throttling surfaces as
+  `OnePasswordThrottledError` and other transient failures as
+  `OnePasswordProviderError`. Missing or invalid credentials (absent env,
+  HTTP 401/403) surface immediately as `OnePasswordConfigError` /
+  `OnePasswordAuthError` without retries.
+- There is **no plaintext or local fallback**: a failed operation leaves
+  existing stores untouched. A credential create/rotate that cannot reach
+  1Password does not write the secret anywhere else and does not commit
+  metadata, and a failed rotation leaves the previous secret readable.
+
+Provider-side rate limits still apply; if 1Password throttles the service
+account, surface-level errors are expected until throttling subsides.
+
+## Rollback (no implicit migration)
+
+Switching stores never copies secrets in either direction:
+
+- **Enabling** 1Password does not migrate existing local secrets into
+  1Password. Credentials already in the local store stay there; enter or
+  rotate them again through the normal credential APIs if they should live
+  in 1Password.
+- **Rolling back** is configuration-only: unset
+  `AGENT_DECK_SECRET_STORE=onepassword` and the
+  `AGENT_DECK_ONEPASSWORD_*` variables, then restart. The previous local
+  default (encrypted file with `AGENT_DECK_VAULT_KEY`, or Keychain)
+  applies again. Secrets written to 1Password while it was selected remain
+  only in 1Password until you re-enter or rotate them locally.
+
+Because a rollback does not move data, plan the cutover: either accept
+re-entering affected credentials after switching, or rotate them into the
+new store during the switch window.
