@@ -23,6 +23,19 @@ The backend requires these secrets/settings:
 | `AGENT_DECK_PUBLIC_URL` | Public HTTPS origin, for example `https://deck.example.com`. |
 | `AGENT_DECK_HOSTED_MODE` | Must be exactly `1`. |
 
+As an alternative to `AGENT_DECK_VAULT_KEY`, set
+`AGENT_DECK_SECRET_STORE=onepassword` with the URL of a self-deployed
+1Password **Connect** server (`AGENT_DECK_ONEPASSWORD_CONNECT_URL`), a
+Connect API token issued by that server for the single dedicated vault
+(`AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN`, VPS-only), and that vault's ID
+(`AGENT_DECK_ONEPASSWORD_VAULT_ID`). A 1Password service-account token is
+**not** accepted — Connect tokens are a separate credential issued by your
+own Connect server. See [ONEPASSWORD_VAULT.md](ONEPASSWORD_VAULT.md) for
+required permissions, retry limits, and rollback; switching stores never
+migrates secrets implicitly. In the Compose deployment below, these four
+variables are interpolated into the backend container from `.env`;
+`AGENT_DECK_VAULT_KEY` may then be omitted.
+
 The image fixes `AGENT_DECK_HOME=/data`. The MCP role additionally uses
 `AGENT_DECK_BACKEND_URL=http://backend:8000`; that control hop is service-network-only and
 must not be routed over the public internet.
@@ -65,6 +78,12 @@ AGENT_DECK_VERSION=<version-or-commit>
 AGENT_DECK_PUBLIC_URL=https://deck.example.com
 AGENT_DECK_VAULT_KEY=<base64-or-hex-key>
 AGENT_DECK_OWNER_BOOTSTRAP_SECRET=<long-random-bootstrap-secret>
+# Alternative to AGENT_DECK_VAULT_KEY (omit the key above; see
+# ONEPASSWORD_VAULT.md). compose.yaml interpolates these into the backend.
+#AGENT_DECK_SECRET_STORE=onepassword
+#AGENT_DECK_ONEPASSWORD_CONNECT_URL=<connect-server-base-url>
+#AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN=<connect-api-token>
+#AGENT_DECK_ONEPASSWORD_VAULT_ID=<dedicated-vault-id>
 ```
 
 Build the one image from that checkout, then start exactly one copy of each role. The MCP
@@ -97,7 +116,9 @@ for the dated log until the operator completes it.
 - `GET /readyz` is readiness. It returns 200 only after the vault key parses, `/data` accepts
   a write/delete probe, and SQLite answers a query.
 - A 503 body has only a stable, non-secret reason: `vault_key_missing`, `vault_key_invalid`,
-  `data_not_writable`, or `sqlite_unavailable`.
+  `onepassword_config_missing`, `onepassword_config_invalid`, `data_not_writable`, or
+  `sqlite_unavailable`. The two `onepassword_*` reasons appear only when
+  `AGENT_DECK_SECRET_STORE=onepassword` is selected.
 
 Compose uses `/readyz` to gate the MCP role. The image-level OCI health check uses `/healthz`
 so process liveness remains distinguishable from operator configuration readiness.

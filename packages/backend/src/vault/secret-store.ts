@@ -1,6 +1,10 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { EncryptedFileSecretStore } from './encrypted-file-secret-store';
+import {
+  ONEPASSWORD_SECRET_STORE_NAME,
+  OnePasswordSecretStore,
+} from './onepassword-secret-store';
 import { getAgentDeckHome } from './yaml-sync';
 
 export interface SecretStore {
@@ -181,17 +185,38 @@ export class MacOSKeychainStore implements SecretStore {
   }
 }
 
+/**
+ * The operator-selected secret store name, trimmed. This is the single
+ * normalization shared by store construction ({@link createSecretStore})
+ * and readiness probing (`server/health.ts`), so the two can never
+ * disagree about whether `onepassword` was selected (NOT-1285).
+ */
+export function configuredSecretStoreSelector(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return env.AGENT_DECK_SECRET_STORE?.trim() ?? '';
+}
+
 export function createSecretStore(): SecretStore {
-  if (process.env.AGENT_DECK_SECRET_STORE === 'memory') {
+  const selector = configuredSecretStoreSelector();
+
+  if (selector === 'memory') {
     return new MemorySecretStore();
   }
 
-  if (process.env.AGENT_DECK_SECRET_STORE === 'file') {
+  if (selector === 'file') {
     return new DevFileSecretStore();
   }
 
-  if (process.env.AGENT_DECK_SECRET_STORE === 'encrypted-file') {
+  if (selector === 'encrypted-file') {
     return new EncryptedFileSecretStore();
+  }
+
+  // NOT-1285: explicit opt-in to the dedicated-vault 1Password store. This
+  // must win over the hosted-mode and vault-key defaults below; without the
+  // selector the local stores above/below apply and no provider is built.
+  if (selector === ONEPASSWORD_SECRET_STORE_NAME) {
+    return new OnePasswordSecretStore();
   }
 
   // Hosted mode has one portable vault contract on every OS. In particular,
@@ -222,6 +247,9 @@ export function createSecretStore(): SecretStore {
       'appliance, set AGENT_DECK_VAULT_KEY to a 32-byte key ' +
       '(`openssl rand -base64 32`) to select the encrypted file store; ' +
       'the key must be protected separately from the data volume. ' +
-      'Set AGENT_DECK_SECRET_STORE=memory only for throwaway dev use.',
+      'Set AGENT_DECK_SECRET_STORE=memory only for throwaway dev use. ' +
+      'Alternatively set AGENT_DECK_SECRET_STORE=onepassword with a ' +
+      'self-deployed 1Password Connect server URL, a Connect API token, ' +
+      'and a single dedicated vault ID (see docs/ONEPASSWORD_VAULT.md).',
   );
 }

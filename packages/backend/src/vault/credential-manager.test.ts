@@ -1,7 +1,28 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { DatabaseManager } from '../models/database';
 import { CredentialManager } from '../vault/credential-manager';
-import { MemorySecretStore } from '../vault/secret-store';
+import {
+  MemorySecretStore,
+  createSecretStore,
+} from '../vault/secret-store';
+import {
+  ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
+  ONEPASSWORD_CONNECT_URL_ENV_VAR,
+  ONEPASSWORD_VAULT_ID_ENV_VAR,
+  OnePasswordAuthError,
+  OnePasswordConfigError,
+  OnePasswordProviderError,
+  OnePasswordSecretStore,
+  OnePasswordThrottledError,
+  OnePasswordVaultMismatchError,
+  type OnePasswordVaultClient,
+  type OnePasswordVaultItem,
+} from '../vault/onepassword-secret-store';
+import { DAEMON_ONLY_SECRET_ENV_VARS, workerEnv } from '../agent-run/worker-env';
+import { assessReadiness } from '../server/health';
 import { CredentialYamlSync } from '../vault/yaml-sync';
 
 class NoopYamlSync extends CredentialYamlSync {
@@ -97,5 +118,581 @@ describe('CredentialManager', () => {
 
     expect(run.credentialIds).toEqual(['cred_slack']);
     expect(run.command).toBe('echo hello');
+  });
+
+  // NOT-1285: the one added scenario for the dedicated-vault 1Password
+  // store. Uses a mock provider and virtual time (injected sleep) only.
+  it('NOT-1285: 1Password store round-trips, pins one vault, bounds throttling retries, fails closed without fallback, and keeps sentinels out of local mode, worker env, and logs', async () => {
+    const TOKEN_SENTINEL = 'ops_sentinel_service_token_not_a_real_secret';
+    const CARD_SECRET = 'sk-card-sentinel-value-not-real';
+    const FOREIGN_SECRET = 'foreign-vault-secret-sentinel';
+    const VAULT_ID = 'vault-dedicated-agent-deck';
+    const OTHER_VAULT_ID = 'vault-someone-else';
+
+    class MockOnePasswordClient implements OnePasswordVaultClient {
+      // Keyed by item id, like the real provider: titles are not unique,
+      // so a repeated create for one title yields two items.
+      readonly items = new Map<string, OnePasswordVaultItem>();
+      readonly vaultIdsSeen: string[] = [];
+      calls = 0;
+      createCalls = 0;
+      // When set, the next create commits the item and then loses the
+      // response (retryable network error), modelling a POST that
+      // Connect applied before the client saw the reply.
+      dropNextCreateResponse = false;
+      failMode: 'none' | 'throttle' | 'auth' = 'none';
+      foreignItem: OnePasswordVaultItem | null = null;
+      private createSeq = 0;
+
+      private gate(vaultId: string): void {
+        this.calls += 1;
+        this.vaultIdsSeen.push(vaultId);
+        if (this.failMode === 'throttle') {
+          throw new OnePasswordProviderError(
+            '1Password provider request failed (status 429).',
+            { status: 429, retryable: true },
+          );
+        }
+        if (this.failMode === 'auth') {
+          throw new OnePasswordProviderError(
+            '1Password provider request failed (status 401).',
+            { status: 401 },
+          );
+        }
+      }
+
+      async getItemByTitle(
+        vaultId: string,
+        title: string,
+      ): Promise<OnePasswordVaultItem | null> {
+        this.gate(vaultId);
+        if (this.foreignItem && this.foreignItem.title === title) {
+          return { ...this.foreignItem };
+        }
+        const item = [...this.items.values()].find(
+          (candidate) => candidate.vaultId === vaultId && candidate.title === title,
+        );
+        return item ? { ...item } : null;
+      }
+
+      async createItem(
+        vaultId: string,
+        title: string,
+        value: string,
+      ): Promise<OnePasswordVaultItem> {
+        this.gate(vaultId);
+        this.createCalls += 1;
+        const item: OnePasswordVaultItem = {
+          id: `item-${title}-${++this.createSeq}`,
+          vaultId,
+          title,
+          value,
+        };
+        this.items.set(item.id, item);
+        if (this.dropNextCreateResponse) {
+          this.dropNextCreateResponse = false;
+          throw new OnePasswordProviderError(
+            '1Password provider request failed (network error).',
+            { retryable: true },
+          );
+        }
+        return { ...item };
+      }
+
+      async updateItem(
+        vaultId: string,
+        itemId: string,
+        title: string,
+        value: string,
+      ): Promise<OnePasswordVaultItem> {
+        this.gate(vaultId);
+        const item: OnePasswordVaultItem = { id: itemId, vaultId, title, value };
+        this.items.set(item.id, item);
+        return { ...item };
+      }
+
+      async deleteItem(vaultId: string, itemId: string): Promise<void> {
+        this.gate(vaultId);
+        for (const [key, item] of this.items) {
+          if (item.id === itemId) {
+            this.items.delete(key);
+          }
+        }
+      }
+    }
+
+    const CONNECT_URL = 'https://connect.example.internal';
+    const envKeys = [
+      ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
+      ONEPASSWORD_VAULT_ID_ENV_VAR,
+      ONEPASSWORD_CONNECT_URL_ENV_VAR,
+      'AGENT_DECK_SECRET_STORE',
+    ] as const;
+    const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
+    const logLines: string[] = [];
+    const capture = (...args: unknown[]) => {
+      logLines.push(args.map((arg) => String(arg)).join(' '));
+    };
+    const consoleSpies = [
+      vi.spyOn(console, 'log').mockImplementation(capture),
+      vi.spyOn(console, 'warn').mockImplementation(capture),
+      vi.spyOn(console, 'error').mockImplementation(capture),
+    ];
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('network disabled in test'));
+    const delays: number[] = [];
+    const mock = new MockOnePasswordClient();
+    let db2: DatabaseManager | undefined;
+    const errorOf = async (promise: Promise<unknown>): Promise<Error> =>
+      promise.then(
+        () => new Error('expected the operation to reject'),
+        (error: unknown) => error as Error,
+      );
+
+    try {
+      process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR] = TOKEN_SENTINEL;
+      process.env[ONEPASSWORD_VAULT_ID_ENV_VAR] = VAULT_ID;
+      process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR] = CONNECT_URL;
+
+      // Local mode: zero provider calls, both sentinels stripped from the
+      // worker config and absent from metadata diagnostics and logs.
+      process.env.AGENT_DECK_SECRET_STORE = 'memory';
+      expect(createSecretStore()).toBeInstanceOf(MemorySecretStore);
+      await manager.create({
+        id: 'cred_local_boundary',
+        label: 'Local Boundary',
+        scheme: 'bearer',
+        envName: 'LOCAL_BOUNDARY_KEY',
+        value: CARD_SECRET,
+        tags: [],
+      });
+      expect(await manager.resolveEnvMap(['cred_local_boundary'])).toEqual({
+        LOCAL_BOUNDARY_KEY: CARD_SECRET,
+      });
+      expect(mock.calls).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(DAEMON_ONLY_SECRET_ENV_VARS).toContain(
+        ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
+      );
+      const worker = workerEnv(process.env);
+      expect(worker[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR]).toBeUndefined();
+      expect(Object.values(worker)).not.toContain(TOKEN_SENTINEL);
+      expect(Object.values(worker)).not.toContain(CARD_SECRET);
+      expect(JSON.stringify(worker)).not.toContain(TOKEN_SENTINEL);
+      expect(JSON.stringify(worker)).not.toContain(CARD_SECRET);
+      const localDiagnostics = JSON.stringify(await manager.list());
+      expect(localDiagnostics).not.toContain(TOKEN_SENTINEL);
+      expect(localDiagnostics).not.toContain(CARD_SECRET);
+      expect(logLines.join('\n')).not.toContain(TOKEN_SENTINEL);
+      expect(logLines.join('\n')).not.toContain(CARD_SECRET);
+
+      // Opt-in factory wiring: selecting 1Password builds the store (no
+      // network on construction); removing credentials surfaces a config
+      // error naming the variable, never the sentinel.
+      process.env.AGENT_DECK_SECRET_STORE = 'onepassword';
+      expect(createSecretStore()).toBeInstanceOf(OnePasswordSecretStore);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      delete process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR];
+      const missingCreds = (() => {
+        try {
+          createSecretStore();
+          return new Error('expected createSecretStore to throw');
+        } catch (error) {
+          return error as Error;
+        }
+      })();
+      expect(missingCreds).toBeInstanceOf(OnePasswordConfigError);
+      expect(missingCreds.message).toContain(
+        ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
+      );
+      expect(missingCreds.message).not.toContain(TOKEN_SENTINEL);
+      process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR] = TOKEN_SENTINEL;
+      // The Connect URL is required too — there is no hosted default for a
+      // service-account token to be (mis)sent against.
+      delete process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR];
+      const missingUrl = (() => {
+        try {
+          createSecretStore();
+          return new Error('expected createSecretStore to throw');
+        } catch (error) {
+          return error as Error;
+        }
+      })();
+      expect(missingUrl).toBeInstanceOf(OnePasswordConfigError);
+      expect(missingUrl.message).toContain(
+        ONEPASSWORD_CONNECT_URL_ENV_VAR,
+      );
+      expect(missingUrl.message).not.toContain(TOKEN_SENTINEL);
+      process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR] = CONNECT_URL;
+      expect(
+        () =>
+          new OnePasswordSecretStore({
+            vaultId: VAULT_ID,
+            connectToken: '',
+            connectUrl: CONNECT_URL,
+          }),
+      ).toThrow(OnePasswordConfigError);
+      expect(
+        () => new OnePasswordSecretStore({ client: mock, vaultId: '' }),
+      ).toThrow(OnePasswordConfigError);
+
+      // Mock provider round-trips all four methods in the one pinned vault.
+      const store = new OnePasswordSecretStore({
+        vaultId: VAULT_ID,
+        client: mock,
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+      });
+      expect(await store.has('cred_1pass')).toBe(false);
+      expect(await store.get('cred_1pass')).toBeNull();
+      await store.set('cred_1pass', CARD_SECRET);
+      expect(await store.has('cred_1pass')).toBe(true);
+      expect(await store.get('cred_1pass')).toBe(CARD_SECRET);
+      await store.set('cred_1pass', 'rotated-op-value');
+      expect(await store.get('cred_1pass')).toBe('rotated-op-value');
+      await store.delete('cred_1pass');
+      expect(await store.has('cred_1pass')).toBe(false);
+      expect(await store.get('cred_1pass')).toBeNull();
+      await store.delete('cred_1pass');
+      expect(mock.vaultIdsSeen.length).toBeGreaterThan(0);
+      expect(mock.vaultIdsSeen.every((vaultId) => vaultId === VAULT_ID)).toBe(true);
+
+      // Ambiguous create: the provider commits the POST but the response
+      // is lost. The retry must reconcile by title lookup and adopt the
+      // committed item — a blind second POST would leave a duplicate
+      // secret behind that delete() (first title match only) misses.
+      mock.dropNextCreateResponse = true;
+      const createsBeforeAmbiguous = mock.createCalls;
+      await store.set('cred_ambiguous', CARD_SECRET);
+      expect(mock.createCalls - createsBeforeAmbiguous).toBe(1);
+      expect(
+        [...mock.items.values()].filter((item) => item.title === 'cred_ambiguous'),
+      ).toHaveLength(1);
+      expect(await store.get('cred_ambiguous')).toBe(CARD_SECRET);
+      await store.delete('cred_ambiguous');
+      expect(await store.has('cred_ambiguous')).toBe(false);
+      expect(
+        [...mock.items.values()].filter((item) => item.title === 'cred_ambiguous'),
+      ).toHaveLength(0);
+
+      // Default Connect client against a fetch double: the real config
+      // shape (Connect URL + Connect token + pinned vault) round-trips,
+      // title lookup lists first and addresses details by UUID only, and
+      // every request carries the Connect token to the Connect server.
+      const connectRequests: Array<{
+        url: string;
+        method: string;
+        auth: string | undefined;
+      }> = [];
+      const connectItems = new Map<
+        string,
+        { id: string; vaultId: string; title: string; value: string }
+      >();
+      let connectCreateSeq = 0;
+      let connectPostCount = 0;
+      // When set, the next POST commits the item and then loses the
+      // response (fetch rejects), modelling response loss after commit.
+      let dropNextConnectPost = false;
+      const connectFetch = (async (
+        input: unknown,
+        init?: {
+          method?: string;
+          headers?: Record<string, string>;
+          body?: string;
+        },
+      ) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        connectRequests.push({ url, method, auth: init?.headers?.Authorization });
+        const respond = (status: number, body?: unknown) => ({
+          ok: status >= 200 && status < 300,
+          status,
+          headers: { get: () => null },
+          json: async () => body ?? null,
+        });
+        const detailsOf = (item: { id: string; vaultId: string; title: string; value: string }) => ({
+          id: item.id,
+          title: item.title,
+          vault: { id: item.vaultId },
+          fields: [{ label: 'value', type: 'CONCEALED', value: item.value }],
+        });
+        const segments = new URL(url).pathname.split('/').filter(Boolean);
+        const itemId = segments.length > 4 ? decodeURIComponent(segments[4]) : null;
+        if (method === 'GET' && itemId === null) {
+          return respond(
+            200,
+            [...connectItems.values()].map((item) => ({
+              id: item.id,
+              title: item.title,
+              vault: { id: item.vaultId },
+            })),
+          );
+        }
+        if (method === 'GET' && itemId !== null) {
+          const item = connectItems.get(itemId);
+          return item ? respond(200, detailsOf(item)) : respond(404);
+        }
+        if (method === 'POST') {
+          connectPostCount += 1;
+          const body = JSON.parse(init?.body ?? '{}') as {
+            title: string;
+            vault: { id: string };
+            fields: Array<{ value: string }>;
+          };
+          const item = {
+            id: `uuid-${body.title}-${++connectCreateSeq}`,
+            vaultId: body.vault.id,
+            title: body.title,
+            value: body.fields[0].value,
+          };
+          connectItems.set(item.id, item);
+          if (dropNextConnectPost) {
+            dropNextConnectPost = false;
+            throw new TypeError('network error: response lost after commit');
+          }
+          return respond(200, detailsOf(item));
+        }
+        if (method === 'PUT' && itemId !== null) {
+          const existing = connectItems.get(itemId);
+          if (!existing) {
+            return respond(404);
+          }
+          const body = JSON.parse(init?.body ?? '{}') as {
+            fields: Array<{ value: string }>;
+          };
+          existing.value = body.fields[0].value;
+          return respond(200, detailsOf(existing));
+        }
+        if (method === 'DELETE' && itemId !== null) {
+          connectItems.delete(itemId);
+          return respond(204);
+        }
+        return respond(400);
+      }) as unknown as typeof fetch;
+      const connectStore = new OnePasswordSecretStore({
+        vaultId: VAULT_ID,
+        connectToken: TOKEN_SENTINEL,
+        connectUrl: CONNECT_URL,
+        fetchFn: connectFetch,
+        sleep: async () => {},
+      });
+      expect(await connectStore.has('cred_connect')).toBe(false);
+      expect(await connectStore.get('cred_connect')).toBeNull();
+      await connectStore.set('cred_connect', CARD_SECRET);
+      expect(await connectStore.has('cred_connect')).toBe(true);
+      expect(await connectStore.get('cred_connect')).toBe(CARD_SECRET);
+      await connectStore.set('cred_connect', 'rotated-connect-value');
+      expect(await connectStore.get('cred_connect')).toBe('rotated-connect-value');
+      await connectStore.delete('cred_connect');
+      expect(await connectStore.has('cred_connect')).toBe(false);
+      expect(connectRequests.length).toBeGreaterThan(0);
+      expect(
+        connectRequests.every((r) => r.auth === `Bearer ${TOKEN_SENTINEL}`),
+      ).toBe(true);
+      expect(
+        connectRequests.every((r) =>
+          r.url.startsWith(`${CONNECT_URL}/v1/vaults/${VAULT_ID}/items`),
+        ),
+      ).toBe(true);
+      expect(
+        connectRequests.some((r) => r.url.endsWith('/items/cred_connect')),
+      ).toBe(false);
+      expect(
+        connectRequests.some((r) => r.url.includes('/items/uuid-cred_connect-')),
+      ).toBe(true);
+      const firstList = connectRequests.findIndex(
+        (r) => r.method === 'GET' && r.url.endsWith(`/vaults/${VAULT_ID}/items`),
+      );
+      const firstDetails = connectRequests.findIndex(
+        (r) => r.method === 'GET' && r.url.includes('/items/uuid-'),
+      );
+      expect(firstList).toBeGreaterThanOrEqual(0);
+      expect(firstDetails).toBeGreaterThan(firstList);
+
+      // Ambiguous create through the real Connect client: the POST
+      // commits but its response is lost. Reconciliation must adopt the
+      // committed item instead of POSTing a duplicate.
+      dropNextConnectPost = true;
+      const postsBeforeAmbiguous = connectPostCount;
+      await connectStore.set('cred_connect_ambiguous', CARD_SECRET);
+      expect(connectPostCount - postsBeforeAmbiguous).toBe(1);
+      expect(
+        [...connectItems.values()].filter(
+          (item) => item.title === 'cred_connect_ambiguous',
+        ),
+      ).toHaveLength(1);
+      expect(await connectStore.get('cred_connect_ambiguous')).toBe(CARD_SECRET);
+      await connectStore.delete('cred_connect_ambiguous');
+      expect(await connectStore.has('cred_connect_ambiguous')).toBe(false);
+      expect(
+        [...connectItems.values()].filter(
+          (item) => item.title === 'cred_connect_ambiguous',
+        ),
+      ).toHaveLength(0);
+
+      // An item belonging to another vault is rejected fail-closed.
+      mock.foreignItem = {
+        id: 'item-foreign',
+        vaultId: OTHER_VAULT_ID,
+        title: 'cred_foreign',
+        value: FOREIGN_SECRET,
+      };
+      const mismatch = await errorOf(store.get('cred_foreign'));
+      expect(mismatch).toBeInstanceOf(OnePasswordVaultMismatchError);
+      expect(mismatch.message).not.toContain(FOREIGN_SECRET);
+      expect(mismatch.message).not.toContain(TOKEN_SENTINEL);
+      // No provider-returned field is echoed into the error either.
+      expect(mismatch.message).not.toContain(OTHER_VAULT_ID);
+      expect(mismatch.message).not.toContain('cred_foreign');
+      await expect(store.has('cred_foreign')).rejects.toBeInstanceOf(
+        OnePasswordVaultMismatchError,
+      );
+      mock.foreignItem = null;
+
+      // Throttling: exactly 2 retries after the first attempt (virtual
+      // time), then surfaced — with no secret or token in the message.
+      mock.failMode = 'throttle';
+      const callsBeforeThrottle = mock.calls;
+      const delaysBeforeThrottle = delays.length;
+      const throttled = await errorOf(store.get('cred_1pass'));
+      expect(throttled).toBeInstanceOf(OnePasswordThrottledError);
+      expect(mock.calls - callsBeforeThrottle).toBe(3);
+      expect(delays.length - delaysBeforeThrottle).toBe(2);
+      expect(delays.slice(delaysBeforeThrottle).every((ms) => ms > 0)).toBe(true);
+      expect(throttled.message).not.toContain(CARD_SECRET);
+      expect(throttled.message).not.toContain(TOKEN_SENTINEL);
+
+      // Rejected credentials surface immediately, without retries.
+      mock.failMode = 'auth';
+      const callsBeforeAuth = mock.calls;
+      const delaysBeforeAuth = delays.length;
+      await expect(store.get('cred_1pass')).rejects.toBeInstanceOf(
+        OnePasswordAuthError,
+      );
+      expect(mock.calls - callsBeforeAuth).toBe(1);
+      expect(delays.length).toBe(delaysBeforeAuth);
+      mock.failMode = 'none';
+
+      // Through CredentialManager: success resolves; a throttled rotate or
+      // create leaves the existing secret and database untouched (no
+      // plaintext fallback write anywhere).
+      db2 = new DatabaseManager(':memory:');
+      const opManager = new CredentialManager(db2, store, new NoopYamlSync());
+      await opManager.create({
+        id: 'cred_op',
+        label: 'OnePassword API',
+        scheme: 'bearer',
+        envName: 'OP_API_KEY',
+        value: CARD_SECRET,
+        tags: [],
+      });
+      expect(await opManager.resolveEnvMap(['cred_op'])).toEqual({
+        OP_API_KEY: CARD_SECRET,
+      });
+      mock.failMode = 'throttle';
+      await expect(
+        opManager.rotate('cred_op', { value: 'should-not-land-value' }),
+      ).rejects.toBeInstanceOf(OnePasswordThrottledError);
+      await expect(
+        opManager.create({
+          id: 'cred_op_new',
+          label: 'Should Not Land',
+          scheme: 'bearer',
+          envName: 'OP_NEW_KEY',
+          value: 'should-not-land-value',
+          tags: [],
+        }),
+      ).rejects.toBeInstanceOf(OnePasswordThrottledError);
+      mock.failMode = 'none';
+      expect(await opManager.resolveEnvMap(['cred_op'])).toEqual({
+        OP_API_KEY: CARD_SECRET,
+      });
+      expect((await opManager.list()).map((credential) => credential.id)).toEqual([
+        'cred_op',
+      ]);
+      expect(
+        [...mock.items.values()].some((item) => item.title === 'cred_op_new'),
+      ).toBe(false);
+
+      // Diagnostics boundary: metadata listings and the /readyz readiness
+      // representation carry neither sentinel — configured or not.
+      const opDiagnostics = JSON.stringify(await opManager.list());
+      expect(opDiagnostics).not.toContain(TOKEN_SENTINEL);
+      expect(opDiagnostics).not.toContain(CARD_SECRET);
+      const readyDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'agent-deck-not1285-'),
+      );
+      try {
+        const readyResult = await assessReadiness({
+          env: { ...process.env },
+          dataPath: readyDir,
+          sqliteProbe: () => {},
+        });
+        expect(readyResult).toEqual({ ready: true });
+        expect(JSON.stringify(readyResult)).not.toContain(TOKEN_SENTINEL);
+        expect(JSON.stringify(readyResult)).not.toContain(CARD_SECRET);
+        // Selector normalization is shared by construction and readiness:
+        // a whitespace-padded `onepassword` must select the Connect store
+        // in both, never report ready over the encrypted-file fallback.
+        process.env.AGENT_DECK_SECRET_STORE = ' onepassword ';
+        expect(createSecretStore()).toBeInstanceOf(OnePasswordSecretStore);
+        const paddedResult = await assessReadiness({
+          env: { ...process.env },
+          dataPath: readyDir,
+          sqliteProbe: () => {},
+        });
+        expect(paddedResult).toEqual({ ready: true });
+        process.env.AGENT_DECK_SECRET_STORE = 'onepassword';
+        const missingResult = await assessReadiness({
+          env: {
+            ...process.env,
+            [ONEPASSWORD_CONNECT_TOKEN_ENV_VAR]: undefined,
+          },
+          dataPath: readyDir,
+          sqliteProbe: () => {},
+        });
+        expect(missingResult).toEqual({
+          ready: false,
+          reason: 'onepassword_config_missing',
+        });
+        expect(JSON.stringify(missingResult)).not.toContain(TOKEN_SENTINEL);
+        expect(JSON.stringify(missingResult)).not.toContain(CARD_SECRET);
+      } finally {
+        fs.rmSync(readyDir, { recursive: true, force: true });
+      }
+      await opManager.delete('cred_op');
+      expect(await store.get('cred_op')).toBeNull();
+
+      // Boundary assertions over everything captured during the scenario.
+      expect(fetchSpy).not.toHaveBeenCalled();
+      const logs = logLines.join('\n');
+      expect(logs).not.toContain(TOKEN_SENTINEL);
+      expect(logs).not.toContain(CARD_SECRET);
+      expect(logs).not.toContain(FOREIGN_SECRET);
+      expect(logs).not.toContain('should-not-land-value');
+      const finalWorkerEnv = workerEnv(process.env);
+      expect(
+        finalWorkerEnv[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR],
+      ).toBeUndefined();
+      expect(Object.values(finalWorkerEnv)).not.toContain(TOKEN_SENTINEL);
+      expect(Object.values(finalWorkerEnv)).not.toContain(CARD_SECRET);
+      expect(JSON.stringify(finalWorkerEnv)).not.toContain(TOKEN_SENTINEL);
+      expect(JSON.stringify(finalWorkerEnv)).not.toContain(CARD_SECRET);
+    } finally {
+      db2?.close();
+      for (const spy of [...consoleSpies, fetchSpy]) {
+        spy.mockRestore();
+      }
+      for (const key of envKeys) {
+        const saved = savedEnv.get(key);
+        if (saved === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = saved;
+        }
+      }
+    }
   });
 });
