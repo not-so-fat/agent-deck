@@ -84,6 +84,8 @@ export type ClientPrincipal =
       kind: 'grant';
       grantId: string;
       label: string;
+      /** NOT-1268/1284: 'runner' for scoped run grants, 'agent' for legacy grants. */
+      grantKind: string;
       defaultDeck: string;
       allowedDecks: string[];
       /** NOT-1268 runner binding; absent/null on legacy agent grants. */
@@ -614,6 +616,7 @@ export class ClientGrantStore {
     return {
       kind: 'grant',
       grantId: row.id,
+      grantKind: row.grant_kind ?? AGENT_GRANT_KIND,
       label: row.label,
       defaultDeck: row.default_deck,
       // NOT-1267 single-deck + no-capability invariants, enforced at auth

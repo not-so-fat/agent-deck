@@ -45,6 +45,8 @@ export type SessionBindingSnapshot = {
 export type GrantSessionScope = {
   grantId: string;
   label: string;
+  /** NOT-1268/1284: 'runner' for scoped run grants, 'agent' for legacy grants. */
+  grantKind?: string;
   defaultDeck: string;
   allowedDecks: string[];
   /** NOT-1268 runner binding; absent on legacy agent-grant sessions. */
@@ -313,6 +315,7 @@ export class McpSessionBindingStore {
     input: {
       grantId: string;
       label: string;
+      grantKind?: string | null;
       defaultDeck: string;
       allowedDecks: string[];
       runtimeSessionId: string;
@@ -332,6 +335,7 @@ export class McpSessionBindingStore {
     this.grantByMcp.set(mcpSessionId, {
       grantId: input.grantId,
       label: input.label,
+      ...(input.grantKind ? { grantKind: input.grantKind } : {}),
       defaultDeck: input.defaultDeck,
       allowedDecks: [...input.allowedDecks],
       ...(input.runId ? { runId: input.runId } : {}),
@@ -368,6 +372,7 @@ export class McpSessionBindingStore {
       return {
         kind: 'grant',
         grantId: scope.grantId,
+        grantKind: scope.grantKind ?? 'agent',
         label: scope.label,
         defaultDeck: scope.defaultDeck,
         allowedDecks: [...scope.allowedDecks],
