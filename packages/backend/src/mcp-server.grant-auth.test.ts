@@ -20,7 +20,7 @@
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AGENT_DECK_DECK_ID_HEADER } from '@agent-deck/shared';
+import { AGENT_DECK_DECK_ID_HEADER, AGENT_DECK_WORKSPACE_HEADER } from '@agent-deck/shared';
 
 import { ClientGrantStore, parseGrantToken } from './auth/client-grants';
 import { AuditStore } from './audit/store';
@@ -135,7 +135,9 @@ describe('MCP remote grant authorization (NOT-318)', () => {
   function buildServer(now?: () => number) {
     const db = new Database(':memory:');
     dbs.push(db);
-    const grantStore = new ClientGrantStore(db);
+    // NOT-1268: the store shares the server's (possibly fake) clock so
+    // expiry/renewal replay deterministically; undefined keeps real time.
+    const grantStore = new ClientGrantStore(db, undefined, now);
     const auditStore = new AuditStore(db);
     const server = new AgentDeckMCPServer(0, 'http://127.0.0.1:1', undefined, '127.0.0.1', {
       grantStore,
@@ -635,5 +637,157 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('NOT-1268 runner grant: scoped playbook read, credential/cross-deck/workspace denials, issuer renew under a fake clock', async () => {
+    let now = Date.now();
+    const { server, grantStore, auditStore } = buildServer(() => now);
+    stubBackend();
+    const { established, delivered } = fakeTransport(
+      server as McpServerInternals & { [k: string]: unknown },
+    );
+    const issued = grantStore.issueRunnerGrant({
+      label: 'runner-1268',
+      defaultDeck: 'deck-a',
+      runId: 'run-1268',
+      workspaceRoot: '/ws/runner',
+      profile: 'readonly',
+      submitter: 'submitter-1',
+      issuer: 'dispatcher-a',
+    });
+    // Bound scope + five-minute expiry from the fake clock; the public
+    // persisted view carries no bearer or secret material.
+    expect(issued.grant).toMatchObject({
+      grantKind: 'runner',
+      runId: 'run-1268',
+      workspaceRoot: '/ws/runner',
+      profile: 'readonly',
+      submitter: 'submitter-1',
+      issuer: 'dispatcher-a',
+      runsEnabled: false,
+      finalizationEnabled: false,
+    });
+    expect(Date.parse(issued.grant.expiresAt!)).toBe(now + 5 * 60_000);
+    expect(JSON.stringify(issued.grant)).not.toContain(issued.token);
+    expect(JSON.stringify(issued.grant)).not.toContain(parseGrantToken(issued.token)!.secret);
+
+    const auth = { authorization: `Bearer ${issued.token}` };
+    const ws = { [AGENT_DECK_WORKSPACE_HEADER]: '/ws/runner' };
+    const init = await postMcp(server, initializeBody(1), { ...auth, ...ws });
+    expect(established).toHaveLength(1);
+    expect(server.sessionBinding.getBinding(established[0]).deckId).toBe('deck-a');
+    expect(server.sessionBinding.getGrantScope(established[0])).toMatchObject({
+      grantId: issued.grant.id,
+      runId: 'run-1268',
+      workspaceRoot: '/ws/runner',
+      profile: 'readonly',
+    });
+    void init;
+    const sessionId = established[0];
+
+    // Allowed scope reads a playbook on the bound deck — through the grant
+    // alone, with no local Deck process/pid or run token behind the session.
+    await postMcp(
+      server,
+      {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'get_playbook', arguments: { playbook_id: 'pb-1' } },
+      },
+      { ...auth, ...ws, 'mcp-session-id': sessionId },
+    );
+    expect(delivered).toHaveLength(1);
+
+    // Unauthorized credential tools are denied before delivery.
+    const credentialDenied = await postMcp(
+      server,
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'run_with_credentials', arguments: {} },
+      },
+      { ...auth, ...ws, 'mcp-session-id': sessionId },
+    );
+    expect(credentialDenied.status).toBe(403);
+    expect(credentialDenied.body).toMatchObject({ error: { message: 'PROFILE_DENIED' } });
+    expect(delivered).toHaveLength(1);
+
+    // Cross-deck escalation and a foreign workspace fail closed as well.
+    const crossDeck = await postMcp(
+      server,
+      { jsonrpc: '2.0', id: 4, method: 'tools/list', params: {} },
+      { ...auth, ...ws, 'mcp-session-id': sessionId, [AGENT_DECK_DECK_ID_HEADER]: 'deck-b' },
+    );
+    expect(crossDeck.status).toBe(403);
+    const foreignWs = await postMcp(
+      server,
+      { jsonrpc: '2.0', id: 5, method: 'tools/list', params: {} },
+      { ...auth, [AGENT_DECK_WORKSPACE_HEADER]: '/ws/other', 'mcp-session-id': sessionId },
+    );
+    expect(foreignWs.status).toBe(403);
+    expect(delivered).toHaveLength(1);
+    expect(server.sessionBinding.getBinding(sessionId).deckId).toBe('deck-a');
+
+    // A wrong issuer cannot renew; the live bearer is untouched by the attempt.
+    expect(grantStore.renewGrant(issued.grant.id, 'dispatcher-b')).toEqual({
+      ok: false,
+      reason: 'wrong_issuer',
+    });
+    expect(grantStore.authenticateToken(issued.token)).not.toBeNull();
+
+    // Renew before expiry extends access and rotates the secret: the old
+    // bearer is rejected on reuse, the new one initializes.
+    now += 4 * 60_000;
+    const renewed = grantStore.renewGrant(issued.grant.id, 'dispatcher-a');
+    expect(renewed.ok).toBe(true);
+    const renewedToken = renewed.ok ? renewed.token : '';
+    expect(renewedToken).not.toBe(issued.token);
+    if (renewed.ok) {
+      expect(Date.parse(renewed.grant.expiresAt!)).toBe(now + 5 * 60_000);
+    }
+    const reuse = await postMcp(server, initializeBody(6), { ...auth, ...ws });
+    expect(reuse.status).toBe(401);
+    expect(established).toHaveLength(1);
+    const renewedAuth = { authorization: `Bearer ${renewedToken}` };
+    await postMcp(server, initializeBody(7), { ...renewedAuth, ...ws });
+    expect(established).toHaveLength(2);
+
+    // Past the renewed expiry the bearer fails closed and renewal is refused.
+    now += 6 * 60_000;
+    const expiredFollowUp = await postMcp(
+      server,
+      { jsonrpc: '2.0', id: 8, method: 'tools/list', params: {} },
+      { ...renewedAuth, ...ws, 'mcp-session-id': established[1] },
+    );
+    expect(expiredFollowUp.status).toBe(401);
+    expect(delivered).toHaveLength(1);
+    expect(grantStore.renewGrant(issued.grant.id, 'dispatcher-a')).toEqual({
+      ok: false,
+      reason: 'expired',
+    });
+
+    // Revocation is terminal: no renewal, no initialize, no reuse.
+    expect(grantStore.revokeGrant(issued.grant.id)).toBe(true);
+    expect(grantStore.renewGrant(issued.grant.id, 'dispatcher-a')).toEqual({
+      ok: false,
+      reason: 'revoked',
+    });
+    const afterRevoke = await postMcp(server, initializeBody(9), { ...renewedAuth, ...ws });
+    expect(afterRevoke.status).toBe(401);
+    expect(established).toHaveLength(2);
+
+    // Audit rows carry ids/tool names only — never a bearer or Authorization value.
+    const serializedAudit = JSON.stringify(auditStore.list({ limit: 50 }));
+    expect(serializedAudit).not.toContain(issued.token);
+    expect(serializedAudit).not.toContain(renewedToken);
+    expect(serializedAudit).not.toContain(parseGrantToken(issued.token)!.secret);
+    expect(serializedAudit).not.toContain('Bearer');
+    expect(
+      auditStore
+        .list({ limit: 50 })
+        .filter((row) => row.event === 'grant.tool_denied'),
+    ).toMatchObject([{ actor: issued.grant.id, targetId: 'run_with_credentials', outcome: 'denied' }]);
   });
 });
