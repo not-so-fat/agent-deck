@@ -201,7 +201,7 @@ at launch), `pid`, `startedAt`, `state` (`running`|`ended`|`error`), plus
 `trustOverride` only when the launch bypassed a client
 workspace-trust guard, `resumedFrom` (`runId`, `sessionId`, `tools` of the
 run that started the session) only on a codex resume, and `wakeTarget` only
-on a run started with a terminal wake (NOT-750). A memory-contained VPS run
+on a run started with a terminal wake (NOT-750). A locally contained VPS run
 also records `workerUnit`, the transient user service that owns its process
 tree. New fields are only ever
 added; existing ones keep their names and meaning, so external readers of
@@ -218,8 +218,20 @@ shows recent runs newest first (default limit 20).
 
 ## VPS worker memory containment (NOT-837)
 
-Agent Box configures both `AGENT_DECK_WORKER_MEMORY_HIGH` and
-`AGENT_DECK_WORKER_MEMORY_MAX` on the Agent Deck service. Agent Deck supplies
+> **Deprecated (NOT-1286):** the Deck-side variables in this section
+> (`AGENT_DECK_WORKER_MEMORY_MAX`, `AGENT_DECK_WORKER_MEMORY_HIGH`,
+> `AGENT_DECK_WORKER_SLICE`) are legacy. Configure the **node budget** on
+> the Runner node instead. When any of them is set, Agent Deck logs one
+> startup notice naming the configured variables and pointing here; the
+> values still bound *local fallback* runs only (with the isolation probe
+> below still gating every local launch), and are ignored for runs
+> forwarded to the Runner, which the node budget governs — forwarding
+> never applies this wrapper a second time. Unset the variables once the
+> node budget is in place.
+
+For local fallback runs, Agent Box configures both
+`AGENT_DECK_WORKER_MEMORY_HIGH` and `AGENT_DECK_WORKER_MEMORY_MAX` on the
+Agent Deck service. Agent Deck supplies
 no default cap: both values must come from the host configuration, and setting
 only one makes startup fail. Values use systemd size syntax (for example
 `2500M` or `3G`). The existing host swap and simulation admission guard remain

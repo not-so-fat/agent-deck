@@ -2,9 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import type { AdapterStartArgs, ClientAdapter } from './adapter';
+import type { RunnerExecutorTransport, RunnerSubmitInput } from './runner';
+import { createAgentRunService } from './service';
 import {
+  legacyWorkerLimitsNotice,
   requestWorkerUnitsStopNow,
   resolveWorkerMemoryLimits,
   workerUnitName,
@@ -294,6 +298,160 @@ describe('synchronous worker stop at daemon shutdown (NOT-837)', () => {
       expect(result).toEqual({ queued: false, killed: [], failed: ['hidden.service'] });
     } finally {
       fs.chmodSync(unreadable, 0o755);
+    }
+  });
+});
+
+describe('deprecated Deck worker limits (NOT-1286)', () => {
+  it('logs one node-budget notice, keeps local fallback, and never wraps forwarded runs', async () => {
+    // Detection edges the service phases below rely on: whitespace-only is
+    // unset, and the slice alone still counts as configured (but resolves
+    // to no limits, as before).
+    expect(legacyWorkerLimitsNotice({ AGENT_DECK_WORKER_MEMORY_MAX: ' ' })).toBeNull();
+    expect(
+      legacyWorkerLimitsNotice({ AGENT_DECK_WORKER_SLICE: 'agent-deck-workers.slice' }),
+    ).toContain('AGENT_DECK_WORKER_SLICE');
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-1286-home-'));
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ad-1286-cwd-'));
+    const deck = { id: 'deck-1286', name: 'api' };
+    const starts: AdapterStartArgs[] = [];
+    const adapter: ClientAdapter = {
+      id: 'codex',
+      async preflight() {
+        return { ok: true };
+      },
+      planStart() {
+        return { ok: true, trustOverride: false };
+      },
+      profileEnforcement() {
+        return { ok: true };
+      },
+      async *start(args) {
+        starts.push(args);
+        yield { kind: 'text', text: 'local text', sessionId: 'ses_local' };
+        yield { kind: 'result', subtype: 'success', result: 'done', sessionId: 'ses_local' };
+      },
+    };
+    const createAdapter = vi.fn(() => adapter);
+    let isolationOk = false;
+    const verify = vi.fn(() =>
+      isolationOk
+        ? ({ ok: true } as const)
+        : ({ ok: false, reason: 'still in supervisor cgroup' } as const),
+    );
+    const submits: RunnerSubmitInput[] = [];
+    const transport: RunnerExecutorTransport = {
+      async submit(input) {
+        submits.push(input);
+        return { runId: input.runId, state: 'ended', sessionId: 'ses_runner', events: [] };
+      },
+      async lookupBySubmitKey() {
+        return null;
+      },
+      async getRun() {
+        return null;
+      },
+      async cancelRun() {
+        return null;
+      },
+    };
+    const flag = { on: false };
+    const makeService = (env: NodeJS.ProcessEnv, logs: string[]) =>
+      createAgentRunService({
+        homeDir: home,
+        resolveDeck: async () => ({ ...deck }),
+        resolveDeckBinding: async () => ({ deckId: deck.id, deckName: deck.name }),
+        createAdapter,
+        verifyWorkerMemoryIsolation: verify,
+        workerMemoryEnv: env,
+        workerMemoryLog: (message) => logs.push(message),
+        runnerExecutor: transport,
+        runnerExecutorEnabled: () => flag.on,
+        runnerSleep: async () => undefined,
+      });
+    const request = { deckRef: 'api', client: 'codex' as const, cwd, prompt: 'brief', tools: 'readonly' as const };
+    const services: Array<ReturnType<typeof makeService>> = [];
+    try {
+      // Unset variables emit no notice on startup.
+      const unsetLogs: string[] = [];
+      services.push(makeService({}, unsetLogs));
+      expect(unsetLogs).toEqual([]);
+
+      const legacyEnv = {
+        AGENT_DECK_WORKER_MEMORY_MAX: '3G',
+        AGENT_DECK_WORKER_MEMORY_HIGH: '2500M',
+        AGENT_DECK_WORKER_SLICE: 'agent-deck-workers.slice',
+      };
+
+      // A local isolation failure still prevents launch (the adapter is not
+      // even created), while the configured variables log their one notice.
+      const failingLogs: string[] = [];
+      const failing = makeService(legacyEnv, failingLogs);
+      services.push(failing);
+      expect(failingLogs).toHaveLength(1);
+      expect(await failing.start(request)).toEqual({
+        kind: 'rejected',
+        code: 'client_unavailable',
+        message:
+          'Worker memory isolation unavailable: still in supervisor cgroup. No worker was started.',
+      });
+      expect(starts).toEqual([]);
+      expect(createAdapter).not.toHaveBeenCalled();
+
+      // Configured variables log exactly one actionable notice on startup
+      // and still constrain the local fallback run.
+      isolationOk = true;
+      const logs: string[] = [];
+      const configured = makeService(legacyEnv, logs);
+      services.push(configured);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain('AGENT_DECK_WORKER_MEMORY_MAX');
+      expect(logs[0]).toContain('AGENT_DECK_WORKER_MEMORY_HIGH');
+      expect(logs[0]).toContain('AGENT_DECK_WORKER_SLICE');
+      expect(logs[0]).toContain('node budget');
+      expect(logs[0]).toContain('local fallback');
+      const local = await configured.start(request);
+      if (local.kind !== 'finished') throw new Error(local.message);
+      expect(local).toMatchObject({ state: 'ended' });
+      expect(starts[0].workerMemory).toEqual({
+        unit: `agent-deck-worker-${local.runId}.service`,
+        limits: { max: '3G', high: '2500M', slice: 'agent-deck-workers.slice' },
+      });
+      expect(configured.record(local.runId)).toMatchObject({
+        workerUnit: `agent-deck-worker-${local.runId}.service`,
+      });
+
+      // Forwarding never applies a second wrapper: no isolation probe, no
+      // local adapter, no worker unit, and no Deck limits in the submit.
+      flag.on = true;
+      verify.mockClear();
+      const adapterCalls = createAdapter.mock.calls.length;
+      const forwarded = await configured.start(request);
+      if (forwarded.kind !== 'finished') throw new Error(forwarded.message);
+      expect(forwarded).toMatchObject({ state: 'ended' });
+      expect(verify).not.toHaveBeenCalled();
+      expect(createAdapter.mock.calls.length).toBe(adapterCalls);
+      expect(starts).toHaveLength(1);
+      expect(configured.record(forwarded.runId)).toMatchObject({ executorRoute: 'runner' });
+      expect(configured.record(forwarded.runId)).not.toHaveProperty('workerUnit');
+      expect(submits).toHaveLength(1);
+      expect(Object.keys(submits[0]).sort()).toEqual([
+        'client',
+        'cwd',
+        'deckId',
+        'deckName',
+        'prompt',
+        'runId',
+        'submitKey',
+        'tools',
+      ]);
+      expect(JSON.stringify(submits[0])).not.toContain('2500M');
+      expect(JSON.stringify(submits[0])).not.toContain('agent-deck-workers.slice');
+    } finally {
+      for (const service of services) service.shutdown();
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(cwd, { recursive: true, force: true });
     }
   });
 });

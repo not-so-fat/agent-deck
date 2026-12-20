@@ -5,6 +5,11 @@
  * system service would remain below `agent-deck.service`, while the user
  * manager creates the worker in its own hierarchy. Each unit is unique to a
  * run and owns the client plus every descendant it starts.
+ *
+ * NOT-1286: the Deck-side limits below are deprecated. Operators should set
+ * the node budget on the Runner node instead; these values now only bound
+ * local fallback runs (see {@link legacyWorkerLimitsNotice}). Forwarded
+ * (Runner) runs never get this wrapper — the node's budget governs them.
  */
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -14,6 +19,39 @@ export const WORKER_MEMORY_HIGH_ENV = 'AGENT_DECK_WORKER_MEMORY_HIGH';
 /** Optional user-manager slice (Agent Box: agent-deck-workers.slice) holding all workers. */
 export const WORKER_SLICE_ENV = 'AGENT_DECK_WORKER_SLICE';
 export const WORKER_MEMORY_LIMIT_EXCEEDED = 'Worker memory limit exceeded';
+
+/** NOT-1286: every deprecated Deck worker-limit variable, in detection order. */
+export const LEGACY_WORKER_ENV_VARS = [
+  WORKER_MEMORY_MAX_ENV,
+  WORKER_MEMORY_HIGH_ENV,
+  WORKER_SLICE_ENV,
+] as const;
+
+/** Legacy variables actually configured (non-empty after trimming) in `env`. */
+export function configuredLegacyWorkerEnvVars(
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  return LEGACY_WORKER_ENV_VARS.filter((name) => env[name]?.trim());
+}
+
+/**
+ * NOT-1286: the single actionable startup notice for configured legacy Deck
+ * worker limits, or null when none are set. Detection covers all three
+ * variables; the limits themselves still resolve for local fallback via
+ * {@link resolveWorkerMemoryLimits} — this notice only points operators at
+ * the node budget that replaces them.
+ */
+export function legacyWorkerLimitsNotice(
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  const configured = configuredLegacyWorkerEnvVars(env);
+  if (configured.length === 0) return null;
+  return (
+    `Deprecated Deck worker limits configured (${configured.join(', ')}): ` +
+    'set the node budget on the Runner node instead of these Deck variables. ' +
+    'They still bound local fallback runs only; unset them once the node budget is in place.'
+  );
+}
 
 export type WorkerMemoryLimits = { max: string; high: string; slice?: string };
 
