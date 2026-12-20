@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -28,12 +29,17 @@ import {
   type RunClient,
   type RunMeta,
   type RunQueryFn,
+  type RunnerExecutorTransport,
+  type RunnerGrantProvider,
+  type RunnerRunState,
   type RunnerSubmitTransport,
   createRunnerExecutorFromEnv,
   createSubmitRunnerExecutor,
 } from './index';
 import { createFixtureTransport } from './runner-submit/fixture';
 import { backendAgentRunDeps } from '../agent-run-api/host';
+import { createStoreRunnerGrantProvider } from '../agent-run-api/runner-grant';
+import { ClientGrantStore } from '../auth/client-grants';
 import { buildCursorArgv } from './cursor';
 import { buildMuseArgv } from './muse';
 import { collectRunStatus } from './records';
@@ -1535,13 +1541,19 @@ describe('runner executor forwarding (NOT-1279)', () => {
     type ProtocolMessage = {
       id: string;
       type: string;
-      payload?: { jobId?: string; job?: { id?: string }; replyTo?: string };
+      payload?: {
+        jobId?: string;
+        job?: { id?: string; grantId?: string };
+        replyTo?: string;
+        auth?: { ownerId?: string; grantId?: string; reference?: string };
+      };
     };
     const calls = {
       submit: [] as string[],
       status: [] as string[],
       resume: [] as string[],
       cancel: [] as string[],
+      auth: [] as Array<{ type: string; grantId: string; reference: string; jobGrantId?: string }>,
     };
     const handlers = new Set<(message: unknown) => void>();
     const finished = new Set<string>();
@@ -1607,6 +1619,14 @@ describe('runner executor forwarding (NOT-1279)', () => {
       send(message) {
         const request = message as ProtocolMessage;
         const jobId = request.payload?.job?.id ?? request.payload?.jobId ?? '';
+        if (request.payload?.auth) {
+          calls.auth.push({
+            type: request.type,
+            grantId: request.payload.auth.grantId ?? '',
+            reference: request.payload.auth.reference ?? '',
+            jobGrantId: request.payload.job?.grantId,
+          });
+        }
         if (request.type === 'job.request') {
           calls.submit.push(jobId);
         } else if (request.type === 'job.status') {
@@ -1647,12 +1667,15 @@ describe('runner executor forwarding (NOT-1279)', () => {
         };
       },
     };
-    const executor = (options: { authReference?: string; timeoutMs?: number } = {}) =>
+    const executor = (
+      options: { authReference?: string; timeoutMs?: number; grantProvider?: RunnerGrantProvider } = {},
+    ) =>
       createSubmitRunnerExecutor({
         transport,
         ownerId: 'owner-deck-1',
         grantId: 'grant-deck-readonly-1',
         authReference: options.authReference ?? 'grant-ref-deck-readonly-1',
+        ...(options.grantProvider ? { grantProvider: options.grantProvider } : {}),
         timeoutMs: options.timeoutMs ?? 250,
         now: () => NOW,
       });
@@ -1678,7 +1701,18 @@ describe('runner executor forwarding (NOT-1279)', () => {
     const verifyIsolation = vi.fn(() => ({ ok: true as const }));
     const flag = { on: true };
     const runner = fakeRunner();
-    const transport = runner.executor();
+    // Provider-backed transport (the production wiring): every submit
+    // resolves its credential through the provider, bound to that run.
+    const issuedForRun: Array<{ runId: string; deckId: string; cwd: string; tools: string }> = [];
+    const transport = runner.executor({
+      grantProvider: {
+        issueForRun(input) {
+          issuedForRun.push({ runId: input.runId, deckId: input.deckId, cwd: input.cwd, tools: input.tools });
+          return { grantId: 'grant-deck-readonly-1', authReference: 'grant-ref-deck-readonly-1' };
+        },
+        credentialForRun: () => null,
+      },
+    });
     const badTransport = runner.executor({ authReference: 'wrong-ref' });
     // Virtual time: the poller parks in runnerSleep until the test releases
     // it — the 60 s poll cadence never elapses in real time.
@@ -1734,6 +1768,57 @@ describe('runner executor forwarding (NOT-1279)', () => {
     await expect(badTransport.submit(submitInput('run-wrong-grant'))).rejects.toBeInstanceOf(
       RunnerPreSubmitError,
     );
+    // A renewed credential is picked up by the next operation (resolved
+    // per operation, never captured at executor construction): the
+    // submit presents the issued pair, the following read presents the
+    // rotated reference the provider handed back.
+    const renewingTransport = runner.executor({
+      grantProvider: {
+        issueForRun: () => ({ grantId: 'grant-deck-readonly-1', authReference: 'grant-ref-deck-readonly-1' }),
+        credentialForRun: () => ({ grantId: 'grant-deck-readonly-1', authReference: 'grant-ref-renewed-1' }),
+      },
+    });
+    await renewingTransport.submit(submitInput('run-renew'));
+    const authBeforeRenewal = runner.calls.auth.length;
+    await expect(renewingTransport.getRun('run-renew')).rejects.toThrow();
+    expect(runner.calls.auth.slice(authBeforeRenewal)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ grantId: 'grant-deck-readonly-1', reference: 'grant-ref-renewed-1' }),
+      ]),
+    );
+    // The store-backed provider (production factory) mints a real
+    // NOT-1268 grant bound to run/workspace/deck/profile, keeps it while
+    // comfortably valid, and renews it (same id, rotated bearer, later
+    // expiry) once inside the renewal margin.
+    let grantClock = 1_700_000_000_000;
+    const grantDb = new Database(':memory:');
+    try {
+      const grantStore = new ClientGrantStore(grantDb, undefined, () => grantClock);
+      const storeProvider = createStoreRunnerGrantProvider(grantStore, {
+        issuer: 'local-dispatcher',
+        submitter: 'owner-deck-1',
+        now: () => grantClock,
+      });
+      const bound = await storeProvider.issueForRun(submitInput('run-bound'));
+      expect(grantStore.getGrant(bound.grantId)).toMatchObject({
+        grantKind: 'runner',
+        runId: 'run-bound',
+        workspaceRoot: cwd,
+        defaultDeck: DECK.id,
+        profile: 'readonly',
+        submitter: 'owner-deck-1',
+        issuer: 'local-dispatcher',
+      });
+      expect(bound.authReference).toMatch(/^adg_ag_/);
+      expect(await storeProvider.credentialForRun('run-bound', bound)).toBeNull();
+      grantClock += 4 * 60_000 + 30_000;
+      const renewed = await storeProvider.credentialForRun('run-bound', bound);
+      expect(renewed?.grantId).toBe(bound.grantId);
+      expect(renewed?.authReference).not.toBe(bound.authReference);
+      expect(Date.parse(renewed!.expiresAt!)).toBeGreaterThan(Date.parse(bound.expiresAt!));
+    } finally {
+      grantDb.close();
+    }
     // Production host wiring supplies the transport itself; incomplete
     // Runner env refuses before send (confirmed pre-submit).
     const runnerEnvVars = [
@@ -1795,6 +1880,19 @@ describe('runner executor forwarding (NOT-1279)', () => {
       runnerRunId: routedId,
       state: 'running',
     });
+    // The submit minted this run's own scoped grant (bound to run,
+    // workspace, deck, profile) and bound the job + envelope to it.
+    expect(issuedForRun).toContainEqual({ runId: routedId, deckId: DECK.id, cwd, tools: 'readonly' });
+    expect(runner.calls.auth).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'job.request',
+          grantId: 'grant-deck-readonly-1',
+          reference: 'grant-ref-deck-readonly-1',
+          jobGrantId: 'grant-deck-readonly-1',
+        }),
+      ]),
+    );
     expect(service.record(routedId)).not.toHaveProperty('wakeTarget');
     expect(service.events(routedId)?.events).toEqual([]);
     expect(service.liveRunIds()).toContain(routedId);
@@ -1858,6 +1956,9 @@ describe('runner executor forwarding (NOT-1279)', () => {
     await expect(launched2.completion).resolves.toMatchObject({ state: 'canceled' });
     const canceledStatus = service.status(launched2.runId);
     expect(canceledStatus.found && canceledStatus.info.state).toBe('canceled');
+    // The terminal event arrived with the cancel snapshot: no synthesized duplicate.
+    expect(service.events(launched2.runId)?.events.map((entry) => entry.event.t)).toEqual(['canceled']);
+    expect(issuedForRun).toContainEqual({ runId: launched2.runId, deckId: DECK.id, cwd, tools: 'readonly' });
     expect(adapter.starts).toEqual([]);
     expect(createAdapter).not.toHaveBeenCalled();
 
@@ -1901,6 +2002,75 @@ describe('runner executor forwarding (NOT-1279)', () => {
     expect(runner.calls.submit).toHaveLength(submitsBefore);
     expect(adapter.starts).toHaveLength(2);
 
+    // A status-only terminal snapshot (no events at all, as when resume
+    // is unavailable and the transport falls back to status) still
+    // finalizes WITH its terminal log event — never a terminal state
+    // public readers can see but no event proves.
+    const bareStates = new Map<string, RunnerRunState>();
+    const bareTransport: RunnerExecutorTransport = {
+      async submit(input) {
+        return { runId: input.runId, state: 'running', sessionId: null, events: [] };
+      },
+      async lookupBySubmitKey(key) {
+        const state = bareStates.get(key);
+        return state ? { runId: key, state, sessionId: null, events: [] } : null;
+      },
+      async getRun(runId) {
+        const state = bareStates.get(runId);
+        return state ? { runId, state, sessionId: null, events: [] } : null;
+      },
+      async cancelRun() {
+        return null;
+      },
+    };
+    const bareService = makeService(home, adapter, {
+      runnerExecutor: bareTransport,
+      runnerExecutorEnabled: () => true,
+      runnerPollMs: 60_000,
+      runnerSleep,
+    }).service;
+    // Released pollers may sit ahead of this run's in the shared queue
+    // (parked sleepers from already-cancelled runs); release until the
+    // completion settles instead of assuming exactly one turn.
+    const releaseUntilSettled = async (promise: Promise<unknown>): Promise<void> => {
+      let settled = false;
+      void promise.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      for (let guard = 0; guard < 10 && !settled; guard += 1) {
+        await releasePolls(1);
+      }
+    };
+    const bareEnded = await bareService.launch(request(cwd));
+    if (bareEnded.kind !== 'launched') {
+      throw new Error(bareEnded.message);
+    }
+    bareStates.set(bareEnded.runId, 'ended');
+    await releaseUntilSettled(bareEnded.completion);
+    await expect(bareEnded.completion).resolves.toMatchObject({ state: 'ended' });
+    expect(bareService.events(bareEnded.runId)?.events.map((entry) => entry.event.t)).toEqual(['result', 'end']);
+    const bareFailed = await bareService.launch(request(cwd));
+    if (bareFailed.kind !== 'launched') {
+      throw new Error(bareFailed.message);
+    }
+    bareStates.set(bareFailed.runId, 'error');
+    await releaseUntilSettled(bareFailed.completion);
+    await expect(bareFailed.completion).resolves.toMatchObject({ state: 'error', failure: 'Runner run failed' });
+    expect(bareService.events(bareFailed.runId)?.events.map((entry) => entry.event.t)).toEqual(['error']);
+    const bareCanceled = await bareService.launch(request(cwd));
+    if (bareCanceled.kind !== 'launched') {
+      throw new Error(bareCanceled.message);
+    }
+    bareStates.set(bareCanceled.runId, 'canceled');
+    await releaseUntilSettled(bareCanceled.completion);
+    await expect(bareCanceled.completion).resolves.toMatchObject({ state: 'canceled' });
+    expect(bareService.events(bareCanceled.runId)?.events.map((entry) => entry.event.t)).toEqual(['canceled']);
+
     // A fresh service over the same home reads every record back: routed
     // runs keep their route, local runs stay local.
     const restarted = makeService(home, adapter, {
@@ -1916,6 +2086,10 @@ describe('runner executor forwarding (NOT-1279)', () => {
     expect(restartedLocal.found && restartedLocal.info.state).toBe('ended');
     const restartedPlain = restarted.status(plain.runId);
     expect(restartedPlain.found && restartedPlain.info.state).toBe('ended');
+    expect(restarted.record(bareEnded.runId)).toMatchObject({ executorRoute: 'runner', state: 'ended' });
+    expect(restarted.events(bareEnded.runId)?.events.map((entry) => entry.event.t)).toEqual(['result', 'end']);
+    expect(restarted.record(bareFailed.runId)).toMatchObject({ executorRoute: 'runner', state: 'error' });
+    expect(restarted.events(bareCanceled.runId)?.events.map((entry) => entry.event.t)).toEqual(['canceled']);
   });
 });
 
