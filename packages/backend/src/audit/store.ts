@@ -10,6 +10,10 @@ export const AUDIT_EVENTS = [
   'grant.created',
   'grant.used',
   'grant.revoked',
+  // NOT-1268: issuer renewal (secret rotated, never logged) and scoped
+  // runner-grant tool denials (tool name only, never payloads or bearers).
+  'grant.renewed',
+  'grant.tool_denied',
   'deck.selection_denied',
   'owner.sign_in_succeeded',
   'owner.sign_in_failed',

@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { AGENT_DECK_SESSION_HEADER } from '@agent-deck/shared';
 
-import { ClientGrantStore, parseGrantToken } from '../auth/client-grants';
+import { ClientGrantStore, JOB_GRANT_DISPATCHER_HEADER, parseGrantToken } from '../auth/client-grants';
 import { AuditStore } from '../audit/store';
 import { DatabaseManager } from '../models/database';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
@@ -204,7 +204,7 @@ describe('owner-only agent grants (NOT-318)', () => {
     expect(response.json().data.grant.defaultDeck).toBeTruthy();
   });
 
-  it('grants are MCP-only by default; only the owner enables runs (NOT-480)', async () => {
+  it('grants are MCP-only by default; only the owner enables runs (NOT-480); runner grants stay capability-locked (NOT-1268)', async () => {
     const { fastify, store, grants, audit, deckA } = await buildApp();
     const auth = dashboardAuthHeaders(store);
 
@@ -272,6 +272,191 @@ describe('owner-only agent grants (NOT-318)', () => {
       payload: { runsEnabled: true },
     });
     expect(unknown.statusCode).toBe(404);
+
+    // NOT-1268 runner phase, folded into this scenario to hold the
+    // +1-scenario test budget: runner issuance derives its issuer from
+    // the authenticated dispatcher, renewal refuses body issuers and
+    // legacy grants, and the capabilities endpoint stays locked (409).
+    {
+    const adminSecret = `route-test-admin-secret-${'0'.repeat(24)}`;
+    const savedSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+    process.env.AGENT_DECK_ADMIN_SECRET = adminSecret;
+    try {
+      const { fastify, store, grants, deckA, deckB } = await buildApp();
+      const ownerAuth = dashboardAuthHeaders(store);
+      const dispatcherAuth = {
+        authorization: `Bearer ${adminSecret}`,
+        [JOB_GRANT_DISPATCHER_HEADER]: 'dispatcher-a',
+      };
+      const runnerPayload = {
+        label: 'route-runner',
+        defaultDeck: deckA.id,
+        runId: 'run-route-1268',
+        workspaceRoot: '/ws/runner',
+        profile: 'edit',
+        submitter: 'submitter-1',
+      };
+
+      // The local dispatcher issues under its authenticated identity.
+      const issued = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: runnerPayload,
+      });
+      expect(issued.statusCode).toBe(201);
+      const issuedBody = issued.json();
+      expect(issuedBody.data.grant).toMatchObject({
+        grantKind: 'runner',
+        issuer: 'dispatcher-a',
+        submitter: 'submitter-1',
+        profile: 'edit',
+      });
+      const runnerGrantId = issuedBody.data.grant.id as string;
+      const runnerToken = issuedBody.data.token as string;
+      // Single-deck binding: the persisted allowlist is exactly the
+      // default deck, and both run capabilities stay off.
+      expect(issuedBody.data.grant.allowedDecks).toEqual([deckA.id]);
+      expect(issuedBody.data.grant).toMatchObject({ runsEnabled: false, finalizationEnabled: false });
+
+      // An extra deck in allowedDecks is rejected at issuance (400), never
+      // persisted for the bearer to switch to later; the store throws on
+      // the same input as defense in depth. Exactly-the-default is fine.
+      const extraDeck = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, label: 'extra-deck-runner', runId: 'run-extra-deck-1268', allowedDecks: [deckA.id, deckB.id] },
+      });
+      expect(extraDeck.statusCode).toBe(400);
+      expect(grants.listGrants().some((grant) => grant.label === 'extra-deck-runner')).toBe(false);
+      expect(() =>
+        grants.issueRunnerGrant({
+          label: 'store-extra-deck',
+          defaultDeck: deckA.id,
+          allowedDecks: [deckA.id, deckB.id],
+          runId: 'run-store-extra',
+          workspaceRoot: '/ws/runner',
+          profile: 'edit',
+          submitter: 'submitter-1',
+          issuer: 'dispatcher-a',
+        }),
+      ).toThrow(/single deck/);
+      const singleDeck = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, label: 'single-deck-runner', runId: 'run-single-deck-1268', allowedDecks: [deckA.id] },
+      });
+      expect(singleDeck.statusCode).toBe(201);
+      expect(singleDeck.json().data.grant.allowedDecks).toEqual([deckA.id]);
+
+      // Runs/finalization cannot be enabled at runner issuance either.
+      const runsAtIssue = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, label: 'runs-at-issue', runId: 'run-runs-issue-1268', runsEnabled: true },
+      });
+      expect(runsAtIssue.statusCode).toBe(400);
+      expect(grants.listGrants().some((grant) => grant.label === 'runs-at-issue')).toBe(false);
+
+      // A body-supplied issuer is refused on issuance and renewal alike:
+      // the stored issuer string is never the caller's proof of identity.
+      const spoofedCreate = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, issuer: 'dispatcher-b' },
+      });
+      expect(spoofedCreate.statusCode).toBe(400);
+      const spoofedRenew = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${runnerGrantId}/renew`,
+        headers: ownerAuth,
+        payload: { issuer: 'dispatcher-a' },
+      });
+      expect(spoofedRenew.statusCode).toBe(400);
+      expect(grants.authenticateToken(runnerToken)).not.toBeNull();
+
+      // The owner dashboard is a different authenticated issuer: it cannot
+      // renew the dispatcher's grant, but the dispatcher itself can.
+      const ownerRenew = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${runnerGrantId}/renew`,
+        headers: ownerAuth,
+      });
+      expect(ownerRenew.statusCode).toBe(403);
+      const renewed = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${runnerGrantId}/renew`,
+        headers: dispatcherAuth,
+      });
+      expect(renewed.statusCode).toBe(200);
+      expect(renewed.json().data.token).not.toBe(runnerToken);
+      expect(grants.authenticateToken(runnerToken)).toBeNull();
+      expect(grants.authenticateToken(renewed.json().data.token)).not.toBeNull();
+      expect(JSON.stringify(renewed.json().data.grant)).not.toContain(renewed.json().data.token);
+
+      // The legacy capabilities endpoint cannot turn this scoped runner
+      // grant into a general run grant: every mutation is rejected (409)
+      // for runner grants, and the store refuses to enable either flag —
+      // so the bearer can never present on /api/agent-runs (which requires
+      // runsEnabled) with a caller-supplied run/cwd/profile.
+      for (const payload of [
+        { runsEnabled: true },
+        { finalizationEnabled: true },
+        { runsEnabled: false },
+      ]) {
+        const capabilityMutation = await fastify.inject({
+          method: 'PUT',
+          url: `/api/agent-grants/${runnerGrantId}/capabilities`,
+          headers: ownerAuth,
+          payload,
+        });
+        expect(capabilityMutation.statusCode).toBe(409);
+      }
+      expect(grants.setRunsEnabled(runnerGrantId, true)).toBe(false);
+      expect(grants.setFinalizationEnabled(runnerGrantId, true)).toBe(false);
+      expect(grants.getGrant(runnerGrantId)).toMatchObject({
+        allowedDecks: [deckA.id],
+        runsEnabled: false,
+        finalizationEnabled: false,
+      });
+      expect(grants.authenticateToken(renewed.json().data.token)).toMatchObject({
+        allowedDecks: [deckA.id],
+        runsEnabled: false,
+        finalizationEnabled: false,
+      });
+
+      // Owner-dashboard issuance derives `owner` the same way.
+      const ownerIssued = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: ownerAuth,
+        payload: { ...runnerPayload, label: 'owner-runner', runId: 'run-owner-1268' },
+      });
+      expect(ownerIssued.statusCode).toBe(201);
+      expect(ownerIssued.json().data.grant).toMatchObject({ grantKind: 'runner', issuer: 'owner' });
+
+      // Legacy agent grants are never renewed into five-minute credentials.
+      const legacy = grants.issueGrant({ label: 'legacy-route', defaultDeck: deckA.id });
+      const legacyRenew = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${legacy.grant.id}/renew`,
+        headers: ownerAuth,
+      });
+      expect(legacyRenew.statusCode).toBe(409);
+      expect(grants.getGrant(legacy.grant.id)?.expiresAt).toBeNull();
+      expect(grants.authenticateToken(legacy.token)).not.toBeNull();
+    } finally {
+      if (savedSecret === undefined) {
+        delete process.env.AGENT_DECK_ADMIN_SECRET;
+      } else {
+        process.env.AGENT_DECK_ADMIN_SECRET = savedSecret;
+      }
+    }
+    }
   });
 
   it('finalization is a separate opt-in capability toggled by the owner (NOT-486)', async () => {
