@@ -130,11 +130,19 @@ describe('CredentialManager', () => {
     const OTHER_VAULT_ID = 'vault-someone-else';
 
     class MockOnePasswordClient implements OnePasswordVaultClient {
+      // Keyed by item id, like the real provider: titles are not unique,
+      // so a repeated create for one title yields two items.
       readonly items = new Map<string, OnePasswordVaultItem>();
       readonly vaultIdsSeen: string[] = [];
       calls = 0;
+      createCalls = 0;
+      // When set, the next create commits the item and then loses the
+      // response (retryable network error), modelling a POST that
+      // Connect applied before the client saw the reply.
+      dropNextCreateResponse = false;
       failMode: 'none' | 'throttle' | 'auth' = 'none';
       foreignItem: OnePasswordVaultItem | null = null;
+      private createSeq = 0;
 
       private gate(vaultId: string): void {
         this.calls += 1;
@@ -161,7 +169,9 @@ describe('CredentialManager', () => {
         if (this.foreignItem && this.foreignItem.title === title) {
           return { ...this.foreignItem };
         }
-        const item = this.items.get(`${vaultId}::${title}`);
+        const item = [...this.items.values()].find(
+          (candidate) => candidate.vaultId === vaultId && candidate.title === title,
+        );
         return item ? { ...item } : null;
       }
 
@@ -171,13 +181,21 @@ describe('CredentialManager', () => {
         value: string,
       ): Promise<OnePasswordVaultItem> {
         this.gate(vaultId);
+        this.createCalls += 1;
         const item: OnePasswordVaultItem = {
-          id: `item-${title}`,
+          id: `item-${title}-${++this.createSeq}`,
           vaultId,
           title,
           value,
         };
-        this.items.set(`${vaultId}::${title}`, item);
+        this.items.set(item.id, item);
+        if (this.dropNextCreateResponse) {
+          this.dropNextCreateResponse = false;
+          throw new OnePasswordProviderError(
+            '1Password provider request failed (network error).',
+            { retryable: true },
+          );
+        }
         return { ...item };
       }
 
@@ -189,7 +207,7 @@ describe('CredentialManager', () => {
       ): Promise<OnePasswordVaultItem> {
         this.gate(vaultId);
         const item: OnePasswordVaultItem = { id: itemId, vaultId, title, value };
-        this.items.set(`${vaultId}::${title}`, item);
+        this.items.set(item.id, item);
         return { ...item };
       }
 
@@ -341,6 +359,24 @@ describe('CredentialManager', () => {
       expect(mock.vaultIdsSeen.length).toBeGreaterThan(0);
       expect(mock.vaultIdsSeen.every((vaultId) => vaultId === VAULT_ID)).toBe(true);
 
+      // Ambiguous create: the provider commits the POST but the response
+      // is lost. The retry must reconcile by title lookup and adopt the
+      // committed item — a blind second POST would leave a duplicate
+      // secret behind that delete() (first title match only) misses.
+      mock.dropNextCreateResponse = true;
+      const createsBeforeAmbiguous = mock.createCalls;
+      await store.set('cred_ambiguous', CARD_SECRET);
+      expect(mock.createCalls - createsBeforeAmbiguous).toBe(1);
+      expect(
+        [...mock.items.values()].filter((item) => item.title === 'cred_ambiguous'),
+      ).toHaveLength(1);
+      expect(await store.get('cred_ambiguous')).toBe(CARD_SECRET);
+      await store.delete('cred_ambiguous');
+      expect(await store.has('cred_ambiguous')).toBe(false);
+      expect(
+        [...mock.items.values()].filter((item) => item.title === 'cred_ambiguous'),
+      ).toHaveLength(0);
+
       // Default Connect client against a fetch double: the real config
       // shape (Connect URL + Connect token + pinned vault) round-trips,
       // title lookup lists first and addresses details by UUID only, and
@@ -354,6 +390,11 @@ describe('CredentialManager', () => {
         string,
         { id: string; vaultId: string; title: string; value: string }
       >();
+      let connectCreateSeq = 0;
+      let connectPostCount = 0;
+      // When set, the next POST commits the item and then loses the
+      // response (fetch rejects), modelling response loss after commit.
+      let dropNextConnectPost = false;
       const connectFetch = (async (
         input: unknown,
         init?: {
@@ -394,18 +435,23 @@ describe('CredentialManager', () => {
           return item ? respond(200, detailsOf(item)) : respond(404);
         }
         if (method === 'POST') {
+          connectPostCount += 1;
           const body = JSON.parse(init?.body ?? '{}') as {
             title: string;
             vault: { id: string };
             fields: Array<{ value: string }>;
           };
           const item = {
-            id: `uuid-${body.title}`,
+            id: `uuid-${body.title}-${++connectCreateSeq}`,
             vaultId: body.vault.id,
             title: body.title,
             value: body.fields[0].value,
           };
           connectItems.set(item.id, item);
+          if (dropNextConnectPost) {
+            dropNextConnectPost = false;
+            throw new TypeError('network error: response lost after commit');
+          }
           return respond(200, detailsOf(item));
         }
         if (method === 'PUT' && itemId !== null) {
@@ -454,7 +500,7 @@ describe('CredentialManager', () => {
         connectRequests.some((r) => r.url.endsWith('/items/cred_connect')),
       ).toBe(false);
       expect(
-        connectRequests.some((r) => r.url.endsWith('/items/uuid-cred_connect')),
+        connectRequests.some((r) => r.url.includes('/items/uuid-cred_connect-')),
       ).toBe(true);
       const firstList = connectRequests.findIndex(
         (r) => r.method === 'GET' && r.url.endsWith(`/vaults/${VAULT_ID}/items`),
@@ -464,6 +510,27 @@ describe('CredentialManager', () => {
       );
       expect(firstList).toBeGreaterThanOrEqual(0);
       expect(firstDetails).toBeGreaterThan(firstList);
+
+      // Ambiguous create through the real Connect client: the POST
+      // commits but its response is lost. Reconciliation must adopt the
+      // committed item instead of POSTing a duplicate.
+      dropNextConnectPost = true;
+      const postsBeforeAmbiguous = connectPostCount;
+      await connectStore.set('cred_connect_ambiguous', CARD_SECRET);
+      expect(connectPostCount - postsBeforeAmbiguous).toBe(1);
+      expect(
+        [...connectItems.values()].filter(
+          (item) => item.title === 'cred_connect_ambiguous',
+        ),
+      ).toHaveLength(1);
+      expect(await connectStore.get('cred_connect_ambiguous')).toBe(CARD_SECRET);
+      await connectStore.delete('cred_connect_ambiguous');
+      expect(await connectStore.has('cred_connect_ambiguous')).toBe(false);
+      expect(
+        [...connectItems.values()].filter(
+          (item) => item.title === 'cred_connect_ambiguous',
+        ),
+      ).toHaveLength(0);
 
       // An item belonging to another vault is rejected fail-closed.
       mock.foreignItem = {
@@ -476,6 +543,9 @@ describe('CredentialManager', () => {
       expect(mismatch).toBeInstanceOf(OnePasswordVaultMismatchError);
       expect(mismatch.message).not.toContain(FOREIGN_SECRET);
       expect(mismatch.message).not.toContain(TOKEN_SENTINEL);
+      // No provider-returned field is echoed into the error either.
+      expect(mismatch.message).not.toContain(OTHER_VAULT_ID);
+      expect(mismatch.message).not.toContain('cred_foreign');
       await expect(store.has('cred_foreign')).rejects.toBeInstanceOf(
         OnePasswordVaultMismatchError,
       );
@@ -543,7 +613,7 @@ describe('CredentialManager', () => {
         'cred_op',
       ]);
       expect(
-        [...mock.items.keys()].some((key) => key.endsWith('::cred_op_new')),
+        [...mock.items.values()].some((item) => item.title === 'cred_op_new'),
       ).toBe(false);
 
       // Diagnostics boundary: metadata listings and the /readyz readiness

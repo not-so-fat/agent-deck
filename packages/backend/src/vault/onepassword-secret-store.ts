@@ -32,6 +32,9 @@ import type { SecretStore } from './secret-store';
  * provider/network failures are retried at most 2 times after the first
  * attempt (3 attempts total) with backoff, then surfaced as
  * {@link OnePasswordThrottledError} / {@link OnePasswordProviderError}.
+ * A create whose response was lost after the provider committed it is
+ * reconciled by title lookup before any retry, so a retry never POSTs a
+ * second item for the same title (titles are not an idempotency key).
  * Missing or invalid credentials (401/403, or absent env) surface
  * immediately as {@link OnePasswordAuthError} /
  * {@link OnePasswordConfigError}. Error messages never echo the token, a
@@ -468,12 +471,17 @@ export class OnePasswordSecretStore implements SecretStore {
     }
   }
 
-  /** Fail closed when the provider returns an item from another vault. */
+  /**
+   * Fail closed when the provider returns an item from another vault.
+   * The message is a fixed string: provider-returned fields (title,
+   * vault ID) are untrusted and must never be echoed into an error that
+   * normal API logging may record.
+   */
   private assertVault(item: OnePasswordVaultItem): OnePasswordVaultItem {
     if (item.vaultId !== this.vaultId) {
       throw new OnePasswordVaultMismatchError(
-        `1Password item "${item.title}" belongs to vault ${item.vaultId || '(unknown)'}, ` +
-          `not the configured dedicated vault ${this.vaultId}. Refusing to use it.`,
+        '1Password item belongs to a different vault than the configured ' +
+          'dedicated vault. Refusing to use it.',
       );
     }
     return item;
@@ -540,6 +548,61 @@ export class OnePasswordSecretStore implements SecretStore {
     return item === null ? null : this.assertVault(item);
   }
 
+  /**
+   * Create an item without ever blindly re-POSTing. A network error or
+   * 5xx can lose the response after Connect committed the item, and item
+   * titles are not an idempotency key — a second POST would leave a
+   * duplicate secret that `delete()` (first title match only) misses.
+   * So after an ambiguous failure, reconcile by title lookup first:
+   * adopt the committed item (updating it by UUID if its value differs)
+   * and only POST again when no such item exists. A 429 is unambiguous
+   * (the request was rejected before processing) and retries directly.
+   * Updates and deletes address items by UUID and stay plainly idempotent.
+   */
+  private async createItemIdempotent(
+    account: string,
+    value: string,
+  ): Promise<void> {
+    let retriesUsed = 0;
+    for (;;) {
+      try {
+        const created = await this.client.createItem(
+          this.vaultId,
+          account,
+          value,
+        );
+        this.assertVault(created);
+        return;
+      } catch (error) {
+        const providerError =
+          error instanceof OnePasswordProviderError ? error : undefined;
+        const retryable =
+          providerError?.retryable === true &&
+          !(error instanceof OnePasswordThrottledError);
+        if (!retryable || retriesUsed >= this.maxRetries) {
+          this.surface(error, retriesUsed + 1);
+        }
+        const delay =
+          providerError?.retryAfterMs ?? this.baseDelayMs * 2 ** retriesUsed;
+        retriesUsed += 1;
+        await this.sleep(delay);
+        if (providerError?.status === 429) {
+          continue;
+        }
+        const committed = await this.findItem(account);
+        if (committed) {
+          if (committed.value !== value) {
+            const updated = await this.withRetry(() =>
+              this.client.updateItem(this.vaultId, committed.id, account, value),
+            );
+            this.assertVault(updated);
+          }
+          return;
+        }
+      }
+    }
+  }
+
   async set(account: string, value: string): Promise<void> {
     this.assertAccount(account);
     const existing = await this.findItem(account);
@@ -550,10 +613,7 @@ export class OnePasswordSecretStore implements SecretStore {
       this.assertVault(updated);
       return;
     }
-    const created = await this.withRetry(() =>
-      this.client.createItem(this.vaultId, account, value),
-    );
-    this.assertVault(created);
+    await this.createItemIdempotent(account, value);
   }
 
   async get(account: string): Promise<string | null> {

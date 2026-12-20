@@ -68,6 +68,13 @@ item-details route is only ever addressed by UUID, never by title.
   `OnePasswordProviderError`. Missing or invalid credentials (absent env,
   HTTP 401/403) surface immediately as `OnePasswordConfigError` /
   `OnePasswordAuthError` without retries.
+- Creates are never blindly re-POSTed: a network error or 5xx can lose
+  the response after Connect committed the item, and titles are not an
+  idempotency key, so a second POST would leave a duplicate secret
+  behind. After such an ambiguous failure the store reconciles by title
+  lookup and adopts the committed item (updating it by UUID if needed)
+  before retrying; a 429 was rejected before processing and retries
+  directly.
 - There is **no plaintext or local fallback**: a failed operation leaves
   existing stores untouched. A credential create/rotate that cannot reach
   1Password does not write the secret anywhere else and does not commit
