@@ -1,5 +1,6 @@
 import {
   createAgentRunService,
+  isRunnerExecutorEnabled,
   type AgentRunService,
   type AgentRunServiceDeps,
 } from '../agent-run';
@@ -25,6 +26,10 @@ export function createBackendAgentRunService(
 export function backendAgentRunDeps(db: DatabaseManager, homeDir: string): AgentRunServiceDeps {
   return {
     homeDir,
+    // NOT-1279: reversible executor flag (per submission). No Runner
+    // transport is wired on this host yet, so the flag alone never routes:
+    // submissions stay local until a transport is injected.
+    runnerExecutorEnabled: () => isRunnerExecutorEnabled(),
     async resolveDeck(ref) {
       const deck = await resolveDeckRef(db, ref);
       return deck ? { id: deck.id, name: deck.name } : null;
