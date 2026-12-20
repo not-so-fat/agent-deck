@@ -939,6 +939,46 @@ describe('MCP worker profiles (NOT-669)', () => {
     await staleBearerless.arrayBuffer();
     expect((await workerHealth()).liveSessions).toBe(sessionsAtStart);
 
+    // An initialize carrying a stale id never recovers its lineage on this
+    // surface: seed an approved override (deckB, owned by the runner grant)
+    // for the presented id — invoking recovery would answer a denial
+    // instead of minting a fresh grant-bound session.
+    const staleInitId = randomUUID();
+    ctx.db
+      .getSqliteDatabase()
+      .prepare(
+        'INSERT INTO session_deck_overrides (origin_mcp_session_id, deck_id, grant_id, approved_at) VALUES (?, ?, ?, ?)',
+      )
+      .run(staleInitId, ctx.deckB.id, runner.grant.id, new Date(nowMs).toISOString());
+    const staleInit = await workerInit({
+      ...bearer,
+      'mcp-session-id': staleInitId,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_WORKSPACE_HEADER]: wt,
+    });
+    expect(staleInit.status).toBe(200);
+    const freshSessionId = staleInit.headers.get('mcp-session-id');
+    expect(freshSessionId).toBeTruthy();
+    expect(freshSessionId).not.toBe(staleInitId);
+    await staleInit.arrayBuffer();
+    expect((await workerHealth()).liveSessions).toBe(sessionsAtStart + 1);
+    // No alias was installed for the stale id, and the fresh session serves.
+    rpcId += 1;
+    const staleAliasFollowUp = await workerRawPost(
+      { ...bearer, 'mcp-session-id': staleInitId },
+      { jsonrpc: '2.0', id: rpcId, method: 'tools/list', params: {} },
+    );
+    expect(staleAliasFollowUp.status).toBe(404);
+    await staleAliasFollowUp.arrayBuffer();
+    rpcId += 1;
+    const freshFollowUp = await workerRawPost(
+      { ...bearer, 'mcp-session-id': freshSessionId as string },
+      { jsonrpc: '2.0', id: rpcId, method: 'tools/list', params: {} },
+    );
+    expect(freshFollowUp.status).toBe(200);
+    await freshFollowUp.arrayBuffer();
+    await expectInitDenied({ 'mcp-session-id': randomUUID() }, 401, 'GRANT_REQUIRED'); // bearerless stale init
+
     // Valid worker: fetch a playbook, submit feedback, use a permitted card.
     const correlationId = randomUUID();
     const init = await workerInit({
@@ -1036,6 +1076,32 @@ describe('MCP worker profiles (NOT-669)', () => {
         [MCP_WORKER_PORT_ENV_VAR]: 'nope',
       }),
     ).toBeNull();
+    // Tailnet-only allowlist: public, LAN, just-outside-CGNAT, loopback
+    // aliases, and non-tailnet DNS names never enable the surface.
+    for (const host of [
+      '203.0.113.10',
+      '8.8.8.8',
+      '192.168.1.5',
+      '100.63.0.1',
+      '100.128.0.1',
+      'localhost',
+      '::1',
+      'example.com',
+      'worker.example.com',
+    ]) {
+      expect(resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: host })).toBeNull();
+    }
+    expect(resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: '100.127.255.255' })).toEqual({
+      host: '100.127.255.255',
+      port: 3002,
+    });
+    expect(resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: 'fd7a:115c:a1e0::1' })).toEqual({
+      host: 'fd7a:115c:a1e0::1',
+      port: 3002,
+    });
+    expect(
+      resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: 'worker.tailnet.ts.net' }),
+    ).toEqual({ host: 'worker.tailnet.ts.net', port: 3002 });
 
     // Owner loopback behavior is unchanged: deck-header initialize still works.
     rpcId += 1;
