@@ -642,6 +642,11 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
   for (const row of service.reconcile()) {
     reconcileAudit(row);
   }
+  // NOT-1279: re-adopt Runner-routed records by submit key (one refresh
+  // pass; mirroring continues in the background) before serving reads.
+  for (const row of await service.reconcileRunnerRuns()) {
+    reconcileAudit(row);
+  }
   // NOT-486: a finalization interrupted by a crash either moved the ref to
   // its recorded commit (finalized) or did not (released, staging removed).
   for (const record of finalizations.listInProgress()) {
@@ -801,7 +806,8 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
       const actor = actorOf(callerOf(request));
       // NOT-486: cancel also stops an in-flight finalization (honored only before its commit).
       finalizing.get(entry.runId)?.controller.abort();
-      const outcome = service.cancel(entry.runId);
+      // NOT-1279: a Runner-routed cancel resolves only once the Runner confirms.
+      const outcome = await service.cancel(entry.runId);
       if (outcome.kind === 'not_cancelable') {
         audit(actor, 'agent_run.denied', entry.runId, 'denied', 'run_not_cancelable');
         return reply
@@ -1445,7 +1451,7 @@ export async function registerAgentRunRoutes(fastify: FastifyInstance, options: 
       }
       const runId = found.record.runId;
       finalizing.get(runId)?.controller.abort();
-      const outcome = service.cancel(runId);
+      const outcome = await service.cancel(runId);
       if (outcome.kind === 'not_cancelable') {
         audit('local-launch', 'agent_run.denied', runId, 'denied', 'run_not_cancelable');
         return reply

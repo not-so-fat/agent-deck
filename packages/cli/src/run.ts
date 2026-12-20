@@ -21,6 +21,8 @@ import path from 'node:path';
 import {
   createAgentRunService,
   createRunAdapter,
+  createRunnerExecutorFromEnv,
+  isRunnerExecutorEnabled,
   defaultClaudeClientProbe,
   missingRunClientMessage,
   runClientMessage,
@@ -45,7 +47,7 @@ import {
 } from '@agent-deck/backend/agent-run';
 import { normalizePlaybookPin, type PlaybookPin } from '@agent-deck/shared';
 
-import { createCollectionAdmin } from './backend-runtime';
+import { createCliRunnerGrantProvider, createCollectionAdmin } from './backend-runtime';
 import { agentDeckHome } from './managed/paths';
 import { resolveMcpLaunchPlan } from './mcp-launcher';
 import { getCliPackageRoot } from './paths';
@@ -375,6 +377,13 @@ export function createCliRunService(deps: RunDeps = {}): AgentRunService {
   const fakeBypassesGate = !deps.createAdapter && !deps.query && !deps.claude?.query && loadRunFakeBehavior();
   return createAgentRunService({
     homeDir: deps.homeDir ?? agentDeckHome(),
+    // NOT-1279: same reversible executor flag + NOT-1272 submit-client
+    // Runner transport as the backend host, so `agent-deck run` forwards
+    // identically — including per-run NOT-1268 scoped grants minted
+    // through the lazy store-backed provider. The flag defaults off;
+    // incomplete Runner configuration fails confirmed pre-submit to local.
+    runnerExecutor: createRunnerExecutorFromEnv(process.env, createCliRunnerGrantProvider()),
+    runnerExecutorEnabled: () => isRunnerExecutorEnabled(),
     resolveDeck: selectResolveDeck(deps),
     resolvePlaybookPin:
       deps.resolvePlaybookPin ?? ((input) => createCollectionAdmin().resolvePlaybookPin(input)),

@@ -151,6 +151,20 @@ export type RunMeta = {
   model?: string;
   /** NOT-767: client-reported effective model when observed; never inferred. */
   actualModel?: string;
+  /**
+   * NOT-1279: executor that owns this run. `'runner'` only on runs forwarded
+   * to a Runner; absent on local runs (including every record written before
+   * NOT-1279, which stays readable as local). Once a run is accepted the
+   * route never changes when the executor flag flips — get/cancel/drain keep
+   * following it. The service persists it before submit and only a confirmed
+   * pre-submit failure (acceptance impossible) may supersede the provisional
+   * record with a local launch.
+   */
+  executorRoute?: 'local' | 'runner';
+  /** NOT-1279: idempotency key the run was submitted under (the Deck run id). */
+  runnerSubmitKey?: string;
+  /** NOT-1279: Runner-side run id once known; absent until acceptance is observed. */
+  runnerRunId?: string;
 };
 
 export type RunInspectState = RunMetaState;
@@ -174,6 +188,8 @@ export type RunStatusInfo = {
   model?: string | null;
   /** NOT-767: client-reported effective model; absent until observed. */
   actualModel?: string | null;
+  /** NOT-1279: `'runner'` on forwarded runs; absent on local and pre-NOT-1279 records. */
+  executorRoute?: 'local' | 'runner';
 };
 
 export function newRunId(): string {
@@ -770,6 +786,11 @@ export function reconcileRunState(
   if (meta.state !== 'running') {
     return meta.state;
   }
+  // NOT-1279: pid liveness is local-only. A Runner run's persisted state is
+  // mirrored from the Runner, so a dead/absent Deck pid says nothing here.
+  if (meta.executorRoute === 'runner') {
+    return 'running';
+  }
   if (isAlive(meta.pid, meta.startedAt)) {
     return 'running';
   }
@@ -813,6 +834,7 @@ export function collectRunStatus(runId: string, homeDir: string): CollectedStatu
         denials: meta.denials ?? [],
         ...(meta.model !== undefined ? { model: meta.model } : {}),
         ...(meta.actualModel !== undefined ? { actualModel: meta.actualModel } : {}),
+        ...(meta.executorRoute === 'runner' ? { executorRoute: 'runner' as const } : {}),
       },
     };
   }

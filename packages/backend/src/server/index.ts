@@ -262,7 +262,7 @@ export async function createServer(options: CreateServerOptions = {}) {
   await fastify.register(registerAgentGrantRoutes, { prefix: '/api' });
   await fastify.register(registerAgentRunRoutes, {
     prefix: '/api',
-    service: createBackendAgentRunService(db, resolveAgentDeckHome()),
+    service: createBackendAgentRunService(db, resolveAgentDeckHome(), {}, grantStore),
   });
   await fastify.register(registerDashboardAuthRoutes, { prefix: '/api/dashboard-auth' });
   await fastify.register(registerLaunchRoutes, { prefix: '/api/launch' });

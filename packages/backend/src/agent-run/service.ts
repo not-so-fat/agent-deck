@@ -66,6 +66,12 @@ import {
   type RunResumeOrigin,
   type RunStatusInfo,
 } from './records';
+import {
+  RunnerPreSubmitError,
+  isRunnerTerminalState,
+  type RunnerExecutorTransport,
+  type RunnerRunSnapshot,
+} from './runner';
 import { enqueueRunWake, isRunWakeTarget, removeRunWake } from './wake';
 import {
   cleanupRunScratch,
@@ -207,6 +213,23 @@ export type AgentRunServiceDeps = {
   requestWorkerUnitsStopNow?: (units: string[]) => WorkerStopNowResult;
   /** NOT-837: clock for the isolation re-probe interval (tests). */
   now?: () => number;
+  /**
+   * NOT-1279: Runner executor transport. Production hosts wire the
+   * NOT-1272 submit-client transport from the environment
+   * (`createRunnerExecutorFromEnv`); absent (embedders/tests that never
+   * opt in) every run stays local.
+   */
+  runnerExecutor?: RunnerExecutorTransport;
+  /**
+   * NOT-1279: reversible executor flag, evaluated per submission only.
+   * Defaults to off (local). Flipping it never re-routes a run whose route
+   * is already persisted; get/cancel/drain follow the persisted route.
+   */
+  runnerExecutorEnabled?: boolean | (() => boolean);
+  /** NOT-1279: Runner snapshot poll cadence for routed runs. Defaults to 1000 ms. */
+  runnerPollMs?: number;
+  /** NOT-1279: poll delay seam (virtual time in tests). Defaults to a real timer. */
+  runnerSleep?: (ms: number) => Promise<void>;
 };
 
 export type AgentRunRequest = {
@@ -390,7 +413,9 @@ export type AgentRunService = {
   readonly homeDir: string;
   /**
    * NOT-750: ids of runs this service is streaming right now (canceled or
-   * abandoned runs leave once their stream has stopped).
+   * abandoned runs leave once their stream has stopped). NOT-1279: Runner
+   * runs mirrored by this service count too, so an operator drain keeps
+   * waiting on them after the executor flag flips.
    */
   liveRunIds(): string[];
   /** Allocate a run id and record paths without starting anything. */
@@ -404,15 +429,25 @@ export type AgentRunService = {
   /**
    * Idempotent cancel (NOT-481): records a terminal `canceled` line and state,
    * suppresses anything the stream would write afterwards, and signals only
-   * the run-owned process group.
+   * the run-owned process group. NOT-1279: a Runner-routed run forwards the
+   * cancel to the Runner instead and resolves asynchronously; local cancels
+   * keep the synchronous return.
    */
-  cancel(runId: string): RunCancelOutcome;
+  cancel(runId: string): RunCancelOutcome | Promise<RunCancelOutcome>;
   /**
    * Restart recovery: every `running` record not owned by this service is
    * re-derived from its owner process and canonical log; terminal results are
    * persisted and orphaned process groups signaled. Still-live runs stay.
    */
   reconcile(): RunReconciliation[];
+  /**
+   * NOT-1279: restart recovery for Runner-routed records: re-adopt each
+   * still-running routed run by submit key (one immediate refresh, then
+   * mirroring continues in the background). Routed runs are never derived
+   * from local pid liveness. Resolves with the runs this pass already moved
+   * to a terminal state.
+   */
+  reconcileRunnerRuns(): Promise<RunReconciliation[]>;
   /** Clients whose real preflight passes on this host (no model call). */
   capabilities(): Promise<RunClientCapability[]>;
   /** Stop owned process groups without recording an outcome; they reconcile as `died`. */
@@ -427,6 +462,25 @@ type LiveRun = {
   controller: AbortController;
   sessionId: string | null;
   stopped: 'canceled' | 'abandoned' | null;
+};
+
+/** NOT-1279: a Runner run this service mirrors into its local shadow record. */
+type RunnerLive = {
+  meta: RunMeta;
+  metaPath: string;
+  logPath: string;
+  /** Runner-side id once known; null until acceptance is observed. */
+  runnerRunId: string | null;
+  submitKey: string;
+  stopped: 'canceled' | 'abandoned' | null;
+  /** Local log lines already mirrored from the Runner (its events are append-only). */
+  mirrored: number;
+  /** True while this run's background poller is active (never two per run). */
+  polling: boolean;
+  /** The active poller's promise, so a racing ensure can re-check after it settles. */
+  pollDone: Promise<void> | null;
+  completion: Promise<FinishedRun>;
+  resolve: (finished: FinishedRun) => void;
 };
 
 function recordCanceled(
@@ -480,6 +534,21 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
   };
   let memoryIsolationCheck: { result: WorkerIsolationCheck; at: number } | undefined;
   const liveRuns = new Map<string, LiveRun>();
+  /** NOT-1279: Runner runs this service currently mirrors (counted by drain). */
+  const runnerLiveRuns = new Map<string, RunnerLive>();
+  const runnerPollMs = deps.runnerPollMs ?? 1000;
+  const runnerSleep =
+    deps.runnerSleep ??
+    ((ms: number): Promise<void> =>
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        timer.unref();
+      }));
+  /** NOT-1279: the reversible flag gates new submissions only, never a persisted route. */
+  const runnerFlagOn = (): boolean => {
+    const flag = deps.runnerExecutorEnabled;
+    return typeof flag === 'function' ? flag() : (flag ?? false);
+  };
   // NOT-727: per-run scratch lives directly under the daemon tmp dir, so the
   // existing tmpdir sandbox allowances already cover it.
   const daemonTmpDir = deps.tmpDir ?? os.tmpdir();
@@ -710,11 +779,395 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     };
   };
 
+  // ---- NOT-1279: Runner forwarding -------------------------------------
+  // A routed run keeps a local shadow record (meta + mirrored log) under its
+  // Deck run id, so the synchronous status/events/list readers and the
+  // operator drain serve it unchanged; a background poller mirrors Runner
+  // snapshots into the shadow. Deck wake delivery, the worker-memory
+  // wrapper, and pid liveness stay local-only: routed runs never enqueue a
+  // wake, never verify memory isolation, and never pid-check.
+
+  const makeRunnerLive = (input: {
+    meta: RunMeta;
+    metaPath: string;
+    logPath: string;
+    runnerRunId: string | null;
+    submitKey: string;
+    mirrored: number;
+  }): RunnerLive => {
+    let resolve!: (finished: FinishedRun) => void;
+    const completion = new Promise<FinishedRun>((resolvePromise) => {
+      resolve = resolvePromise;
+    });
+    return { ...input, stopped: null, polling: false, pollDone: null, completion, resolve };
+  };
+
+  /** Mirror one snapshot into the shadow; returns the terminal result when the run ended. */
+  const applyRunnerSnapshot = (live: RunnerLive, snapshot: RunnerRunSnapshot): FinishedRun | null => {
+    const events = snapshot.events ?? [];
+    let dirty = false;
+    if (events.length > live.mirrored) {
+      for (const line of events.slice(live.mirrored)) {
+        appendRunLogLine(live.logPath, line);
+      }
+      live.mirrored = events.length;
+    }
+    if (snapshot.runId && live.meta.runnerRunId !== snapshot.runId) {
+      live.runnerRunId = snapshot.runId;
+      live.meta.runnerRunId = snapshot.runId;
+      dirty = true;
+    }
+    if (snapshot.sessionId && snapshot.sessionId !== live.meta.sessionId) {
+      live.meta.sessionId = snapshot.sessionId;
+      dirty = true;
+    }
+    if (snapshot.startedAt && snapshot.startedAt !== live.meta.startedAt) {
+      live.meta.startedAt = snapshot.startedAt;
+      dirty = true;
+    }
+    if (!isRunnerTerminalState(snapshot.state)) {
+      if (dirty) {
+        writeRunMeta(live.metaPath, live.meta);
+      }
+      return null;
+    }
+    // A terminal status must never finalize the record without its
+    // terminal log event: a status-only snapshot (e.g. resume
+    // unavailable, so the transport fell back to status) carries no
+    // terminal line, and public readers are promised the event before
+    // they can observe the terminal state. Synthesize the missing line
+    // (mirroring the transport's terminal-event mapping) unless the log
+    // already proves this outcome.
+    const errorLine = [...events].reverse().find((line) => line.t === 'error');
+    const failureMessage =
+      snapshot.state === 'error'
+        ? errorLine && errorLine.t === 'error'
+          ? errorLine.message
+          : 'Runner run failed'
+        : snapshot.state === 'died'
+          ? 'Runner run lost'
+          : null;
+    const log = readRunLog(live.logPath);
+    const hasTerminalLine =
+      (snapshot.state === 'ended' && log.sawEnd) ||
+      (snapshot.state === 'canceled' && log.sawCanceled) ||
+      ((snapshot.state === 'error' || snapshot.state === 'died') && log.sawError);
+    if (!hasTerminalLine) {
+      const ts = new Date().toISOString();
+      const sessionId = live.meta.sessionId ?? snapshot.sessionId ?? null;
+      if (snapshot.state === 'ended') {
+        appendRunLogLine(live.logPath, { t: 'result', ts, sessionId, subtype: 'success', result: 'completed' });
+        appendRunLogLine(live.logPath, { t: 'end', ts, sessionId });
+      } else if (snapshot.state === 'canceled') {
+        appendRunLogLine(live.logPath, { t: 'canceled', ts, sessionId });
+      } else {
+        appendRunLogLine(live.logPath, { t: 'error', ts, message: failureMessage ?? 'Runner run failed', sessionId });
+      }
+    }
+    live.meta.state = snapshot.state;
+    writeRunMeta(live.metaPath, live.meta);
+    runnerLiveRuns.delete(live.meta.runId);
+    return {
+      kind: 'finished',
+      runId: live.meta.runId,
+      logPath: live.logPath,
+      metaPath: live.metaPath,
+      state: snapshot.state,
+      sessionId: live.meta.sessionId ?? snapshot.sessionId ?? null,
+      receiptMismatch: null,
+      failure: snapshot.state === 'error' ? failureMessage : null,
+    };
+  };
+
+  const fetchRunnerSnapshot = async (
+    transport: RunnerExecutorTransport,
+    live: RunnerLive,
+  ): Promise<RunnerRunSnapshot | null> => {
+    if (live.runnerRunId) {
+      const byId = await transport.getRun(live.runnerRunId);
+      if (byId) {
+        return byId;
+      }
+    }
+    return transport.lookupBySubmitKey(live.submitKey);
+  };
+
+  /**
+   * Mirror Runner snapshots into the shadow until the Runner reports a
+   * terminal state (or cancel/shutdown stops mirroring). Absent/failed
+   * polls are transport uncertainty, never a terminal outcome: including
+   * runs with confirmed acceptance and a `runnerRunId`, the local record
+   * stays `running`, the run stays in `runnerLiveRuns` (drain keeps
+   * counting it), and a later cancel still reaches the Runner. Only a
+   * Runner snapshot may end a routed run.
+   */
+  const pollRunnerLive = async (transport: RunnerExecutorTransport, live: RunnerLive): Promise<void> => {
+    try {
+      while (!live.stopped && runnerLiveRuns.has(live.meta.runId)) {
+        await runnerSleep(runnerPollMs);
+        if (live.stopped || !runnerLiveRuns.has(live.meta.runId)) {
+          return;
+        }
+        let snapshot: RunnerRunSnapshot | null = null;
+        try {
+          snapshot = await fetchRunnerSnapshot(transport, live);
+        } catch {
+          snapshot = null;
+        }
+        // A cancel/shutdown that landed during the fetch owns the outcome.
+        if (live.stopped) {
+          return;
+        }
+        if (!snapshot) {
+          continue;
+        }
+        const finished = applyRunnerSnapshot(live, snapshot);
+        if (finished) {
+          live.resolve(finished);
+          return;
+        }
+      }
+    } finally {
+      live.polling = false;
+    }
+  };
+
+  /** Start the run's poller unless one is already running; registers the run for drain. */
+  const ensureRunnerPoller = (transport: RunnerExecutorTransport, live: RunnerLive): void => {
+    runnerLiveRuns.set(live.meta.runId, live);
+    if (live.polling) {
+      // The active poller may be exiting on the transient cancel stop taken
+      // above; once it settles, re-ensure so mirroring is never stranded.
+      const done = live.pollDone;
+      if (done) {
+        void done.then(() => {
+          if (!live.stopped && !live.polling && runnerLiveRuns.has(live.meta.runId)) {
+            ensureRunnerPoller(transport, live);
+          }
+        });
+      }
+      return;
+    }
+    live.polling = true;
+    live.pollDone = pollRunnerLive(transport, live).catch(() => undefined);
+  };
+
+  /**
+   * Forward one validated run to the Runner. The route record is persisted
+   * before submit (the Deck run id is the submit key); only a confirmed
+   * pre-submit failure may supersede it with the local path. An uncertain
+   * submit reconciles by key and never falls back.
+   */
+  const beginRunner = async (
+    prepared: PreparedRun,
+    launch: RunLaunchOptions = {},
+    transport: RunnerExecutorTransport,
+  ): Promise<RejectedRun | LaunchedRun> => {
+    const { request, deck, resumedFrom } = prepared;
+    const runId = launch.runId ?? newRunId();
+    const scratchDir = scratchDirForRun(daemonTmpDir, runId);
+    if (request.wakeTarget !== undefined && !isRunWakeTarget(request.wakeTarget)) {
+      throw new Error('Internal: wakeTarget must be 64 lowercase hex characters');
+    }
+    if (launch.beforeStart) {
+      const gate = await launch.beforeStart();
+      if (!gate.ok) {
+        dropUnrecordedScratch(runId, scratchDir);
+        return { kind: 'rejected', code: gate.code, message: gate.message };
+      }
+    }
+    const logPath = launch.logPath ?? runPaths(deps.homeDir, runId).logPath;
+    const metaPath = metaPathForLog(logPath);
+    const submitKey = runId;
+    const canonical = canonicalCwd(request.cwd);
+    const meta: RunMeta = {
+      runId,
+      deck: deck.id,
+      deckName: deck.name,
+      client: request.client,
+      tools: request.tools,
+      cwd: request.cwd,
+      ...(canonical ? { canonicalCwd: canonical } : {}),
+      pid: launch.pid ?? process.pid,
+      startedAt: new Date().toISOString(),
+      state: 'running',
+      executorRoute: 'runner',
+      runnerSubmitKey: submitKey,
+      ...(resumedFrom ? { resumedFrom } : {}),
+      ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
+      ...(request.startedBySessionId ? { startedBySessionId: request.startedBySessionId } : {}),
+      ...(request.launcherDeckId ? { launcherDeckId: request.launcherDeckId } : {}),
+      ...(request.resumeId ? { sessionId: request.resumeId } : {}),
+      ...(request.model !== undefined ? { model: request.model } : {}),
+    };
+    let snapshot: RunnerRunSnapshot | null = null;
+    try {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      writeRunMeta(metaPath, meta);
+      try {
+        snapshot = await transport.submit({
+          runId,
+          submitKey,
+          deckId: deck.id,
+          deckName: deck.name,
+          client: request.client,
+          cwd: request.cwd,
+          prompt: request.prompt,
+          tools: request.tools,
+          ...(request.resumeId ? { resumeId: request.resumeId } : {}),
+          ...(request.model !== undefined ? { model: request.model } : {}),
+          ...(request.playbookPin ? { playbookPin: request.playbookPin } : {}),
+          ...(request.launcherDeckId ? { launcherDeckId: request.launcherDeckId } : {}),
+          ...(request.startedBySessionId ? { startedBySessionId: request.startedBySessionId } : {}),
+        });
+      } catch (error) {
+        if (error instanceof RunnerPreSubmitError) {
+          // Acceptance is confirmed impossible: drop the provisional route
+          // record and let the local path own this run id (isolation + wake).
+          // The `beforeStart` gate above already succeeded for this launch,
+          // so the local entry must not run it again (gates capture and
+          // store baselines and are not guaranteed idempotent).
+          try {
+            fs.unlinkSync(metaPath);
+          } catch {
+            // Already gone: the local launch writes its own record.
+          }
+          return beginLocal(prepared, { ...launch, beforeStart: undefined });
+        }
+        // Uncertain: acceptance is possible, so reconcile by submit key now
+        // and let the poller keep looking if the Runner is not visible yet.
+        try {
+          snapshot = await transport.lookupBySubmitKey(submitKey);
+        } catch {
+          snapshot = null;
+        }
+      }
+    } catch (error) {
+      dropUnrecordedScratch(runId, scratchDir);
+      try {
+        fs.unlinkSync(metaPath);
+      } catch {
+        // The record may not exist yet; the throw still propagates fail-closed.
+      }
+      throw error;
+    }
+    const live = makeRunnerLive({
+      meta,
+      metaPath,
+      logPath,
+      runnerRunId: snapshot?.runId ?? null,
+      submitKey,
+      mirrored: 0,
+    });
+    runnerLiveRuns.set(runId, live);
+    if (snapshot) {
+      const finished = applyRunnerSnapshot(live, snapshot);
+      if (finished) {
+        live.resolve(finished);
+      } else {
+        ensureRunnerPoller(transport, live);
+      }
+    } else {
+      ensureRunnerPoller(transport, live);
+    }
+    // No local scratch is used by a routed run; drop the pre-allocated dir.
+    dropUnrecordedScratch(runId, scratchDir);
+    return { kind: 'launched', runId, logPath, metaPath, completion: live.completion };
+  };
+
+  /**
+   * NOT-1279: forward a cancel to the Runner for one mirrored run. The
+   * Runner's post-cancel snapshot is authoritative; a still-running
+   * snapshot means the cancel did not take, so mirroring resumes.
+   */
+  const cancelRunnerLive = async (
+    transport: RunnerExecutorTransport,
+    live: RunnerLive,
+  ): Promise<RunCancelOutcome> => {
+    live.stopped = 'canceled';
+    let snapshot: RunnerRunSnapshot | null = null;
+    try {
+      snapshot = await transport.cancelRun(live.runnerRunId ?? live.submitKey);
+    } catch {
+      snapshot = null;
+    }
+    if (snapshot) {
+      const finished = applyRunnerSnapshot(live, snapshot);
+      if (finished) {
+        live.resolve(finished);
+        return finished.state === 'canceled'
+          ? { kind: 'canceled' }
+          : { kind: 'already_terminal', state: finished.state };
+      }
+      live.stopped = null;
+      ensureRunnerPoller(transport, live);
+      return { kind: 'not_cancelable' };
+    }
+    // No snapshot: the Runner did not confirm the cancel, so say so and
+    // keep mirroring — the poller will reflect whatever the Runner decides.
+    // Register first: an adopted (cross-process) live was never in the map,
+    // and its poller refuses to run unregistered.
+    live.stopped = null;
+    ensureRunnerPoller(transport, live);
+    return { kind: 'not_cancelable' };
+  };
+
+  /** Re-adopt still-running routed records after a restart (see the service type). */
+  const reconcileRunnerRuns = async (): Promise<RunReconciliation[]> => {
+    const transport = deps.runnerExecutor;
+    if (!transport) {
+      return [];
+    }
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(runsRoot(deps.homeDir));
+    } catch {
+      return [];
+    }
+    const reconciled: RunReconciliation[] = [];
+    for (const runId of entries.sort()) {
+      if (liveRuns.has(runId) || runnerLiveRuns.has(runId)) {
+        continue;
+      }
+      const { metaPath, logPath } = runPaths(deps.homeDir, runId);
+      const read = readRunMeta(metaPath);
+      if (!read.ok || read.meta.executorRoute !== 'runner' || read.meta.state !== 'running') {
+        continue;
+      }
+      const meta = read.meta;
+      const live = makeRunnerLive({
+        meta,
+        metaPath,
+        logPath,
+        runnerRunId: meta.runnerRunId ?? null,
+        submitKey: meta.runnerSubmitKey ?? runId,
+        mirrored: readRunLog(logPath).events.length,
+      });
+      runnerLiveRuns.set(runId, live);
+      let snapshot: RunnerRunSnapshot | null = null;
+      try {
+        snapshot = await fetchRunnerSnapshot(transport, live);
+      } catch {
+        snapshot = null;
+      }
+      if (snapshot) {
+        const finished = applyRunnerSnapshot(live, snapshot);
+        if (finished) {
+          live.resolve(finished);
+          reconciled.push({ runId, state: finished.state, orphanSignaled: false });
+          continue;
+        }
+      }
+      ensureRunnerPoller(transport, live);
+    }
+    return reconciled;
+  };
+
   /**
    * Client preflight, start plan, and the `running` record; the returned
    * completion streams the run to its terminal state.
    */
-  const begin = async (
+  const beginLocal = async (
     { request, deck, resumedFrom, launchDeckId }: PreparedRun,
     launch: RunLaunchOptions = {},
   ): Promise<RejectedRun | LaunchedRun> => {
@@ -1083,6 +1536,23 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     return { kind: 'launched', runId, logPath, metaPath, completion };
   };
 
+  /**
+   * NOT-1279: the flag is consulted here, once per submission. A run that
+   * does not go to the Runner (flag off, no transport configured, or a
+   * confirmed pre-submit failure routed back by {@link beginRunner}) runs
+   * the unchanged local path.
+   */
+  const begin = async (
+    prepared: PreparedRun,
+    launch: RunLaunchOptions = {},
+  ): Promise<RejectedRun | LaunchedRun> => {
+    const transport = deps.runnerExecutor;
+    if (transport && runnerFlagOn()) {
+      return beginRunner(prepared, launch, transport);
+    }
+    return beginLocal(prepared, launch);
+  };
+
   const execute: AgentRunService['execute'] = async (prepared, launch) => {
     const begun = await begin(prepared, launch);
     return begun.kind === 'rejected' ? begun : begun.completion;
@@ -1157,7 +1627,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       );
     },
     homeDir: deps.homeDir,
-    liveRunIds: () => [...liveRuns.keys()],
+    liveRunIds: () => [...liveRuns.keys(), ...runnerLiveRuns.keys()],
     allocate,
     status: (runId) => collectRunStatus(runId, deps.homeDir),
     record(runId) {
@@ -1174,6 +1644,16 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       return fs.existsSync(metaPath) ? readRunLog(logPath) : null;
     },
     cancel(runId) {
+      // NOT-1279: a Runner-routed run forwards to the Runner whatever the
+      // executor flag says now; the persisted route decides.
+      const runnerLive = runnerLiveRuns.get(runId);
+      if (runnerLive?.stopped === 'canceled') {
+        return { kind: 'already_terminal', state: 'canceled' };
+      }
+      if (runnerLive && !runnerLive.stopped) {
+        const transport = deps.runnerExecutor;
+        return transport ? cancelRunnerLive(transport, runnerLive) : { kind: 'not_cancelable' };
+      }
       const live = liveRuns.get(runId);
       if (live?.stopped === 'canceled') {
         return { kind: 'already_terminal', state: 'canceled' };
@@ -1208,6 +1688,23 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       if (state !== 'running') {
         return { kind: 'already_terminal', state };
       }
+      // NOT-1279: a routed run owned by no live poller here (restart,
+      // cross-process) still cancels on the Runner, never by local signal.
+      if (meta.executorRoute === 'runner') {
+        const transport = deps.runnerExecutor;
+        if (!transport) {
+          return { kind: 'not_cancelable' };
+        }
+        const adopted = makeRunnerLive({
+          meta,
+          metaPath,
+          logPath,
+          runnerRunId: meta.runnerRunId ?? null,
+          submitKey: meta.runnerSubmitKey ?? runId,
+          mirrored: log.events.length,
+        });
+        return cancelRunnerLive(transport, adopted);
+      }
       // Live under another process: a configured worker is owned by its
       // transient unit; legacy/unconfigured workers are owned by their group.
       if (
@@ -1230,6 +1727,9 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       return { kind: 'not_cancelable' };
     },
     reconcile() {
+      // NOT-1279: routed records re-adopt asynchronously by submit key;
+      // the pid-derived pass below skips them (their state is the Runner's).
+      void reconcileRunnerRuns();
       let entries: string[];
       try {
         entries = fs.readdirSync(runsRoot(deps.homeDir));
@@ -1238,7 +1738,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       }
       const reconciled: RunReconciliation[] = [];
       for (const runId of entries.sort()) {
-        if (liveRuns.has(runId)) {
+        if (liveRuns.has(runId) || runnerLiveRuns.has(runId)) {
           continue;
         }
         const { metaPath, logPath } = runPaths(deps.homeDir, runId);
@@ -1287,6 +1787,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       }
       return reconciled;
     },
+    reconcileRunnerRuns,
     async capabilities() {
       const available: RunClientCapability[] = [];
       for (const client of RUN_SUPPORTED_CLIENTS) {
@@ -1302,6 +1803,25 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       return available;
     },
     shutdown() {
+      // NOT-1279: routed runs are not stopped locally — the Runner keeps
+      // them; only mirroring stops. Their records stay `running` so a
+      // restart re-adopts them by submit key instead of pid-deriving `died`.
+      for (const live of [...runnerLiveRuns.values()]) {
+        if (!live.stopped) {
+          live.stopped = 'abandoned';
+          live.resolve({
+            kind: 'finished',
+            runId: live.meta.runId,
+            logPath: live.logPath,
+            metaPath: live.metaPath,
+            state: 'died',
+            sessionId: live.meta.sessionId ?? null,
+            receiptMismatch: null,
+            failure: null,
+          });
+        }
+      }
+      runnerLiveRuns.clear();
       // Every live run with a contained worker, including runs already
       // canceled or stopped whose async settle may still be pending.
       const units: string[] = [];
