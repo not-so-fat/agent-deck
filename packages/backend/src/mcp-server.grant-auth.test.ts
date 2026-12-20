@@ -18,6 +18,7 @@
  * - logs/responses carry grant ids but never secrets or Authorization values
  */
 import fs from 'node:fs';
+import { generateKeyPairSync, verify as verifySignature } from 'node:crypto';
 
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,10 +28,18 @@ import { AGENT_DECK_DECK_ID_HEADER, AGENT_DECK_WORKSPACE_HEADER } from '@agent-d
 import {
   ClientGrantStore,
   JOB_GRANT_CONTRACT_VERSION,
+  JOB_GRANT_REPOSITORY_EXTENSION_VERSION,
   RUNNER_GRANT_TTL_MS,
   parseGrantToken,
 } from './auth/client-grants';
+import {
+  GITHUB_APP_ID_ACCOUNT,
+  GITHUB_APP_PRIVATE_KEY_ACCOUNT,
+  GitHubRepositoryTokenService,
+  HttpGitHubInstallationProvider,
+} from './auth/github-repository-token';
 import { AuditStore } from './audit/store';
+import { MemorySecretStore, type SecretStore } from './vault/secret-store';
 import {
   AgentDeckMCPServer,
   MCP_INITIALIZE_RATE_LIMIT,
@@ -924,5 +933,515 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       ]),
     );
     expect(toolDenials.filter((row) => row.targetId === fx.editProfile.deniedTools[0])).toHaveLength(2);
+  });
+
+  it('NOT-1289 repository grant: one approved repo at least privilege, approval/expiry/revoke denials mint nothing', async () => {
+    // NOT-1289 extension fixture: versioned scope values come from the
+    // fixture, and the compatibility case (a v1 grant with no repository
+    // request) must behave exactly as before the extension existed.
+    const fixture = JSON.parse(
+      fs.readFileSync(
+        new URL('./auth/job-grant-repository-v1.fixture.json', import.meta.url),
+        'utf8',
+      ),
+    ) as {
+      contractVersion: string;
+      extensionVersion: string;
+      compatibility: {
+        issue: {
+          label: string; defaultDeck: string; runId: string; workspaceRoot: string;
+          profile: 'readonly' | 'edit'; submitter: string; issuer: string;
+        };
+      };
+      approvedRead: {
+        issue: {
+          label: string; defaultDeck: string; runId: string; workspaceRoot: string;
+          profile: 'readonly' | 'edit'; submitter: string; issuer: string;
+        };
+        repository: { owner: string; repo: string; operation: 'read'; installationId: string };
+      };
+      approvedPush: {
+        issue: {
+          label: string; defaultDeck: string; runId: string; workspaceRoot: string;
+          profile: 'readonly' | 'edit'; submitter: string; issuer: string;
+        };
+        repository: { owner: string; repo: string; operation: 'push'; installationId: string };
+      };
+      wrongRepository: { owner: string; repo: string };
+      provider: {
+        repositoryId: number;
+        unrelatedRepositoryId: number;
+        token: string;
+        expiredToken: string;
+      };
+    };
+    expect(fixture.contractVersion).toBe(JOB_GRANT_CONTRACT_VERSION);
+    expect(fixture.extensionVersion).toBe(JOB_GRANT_REPOSITORY_EXTENSION_VERSION);
+    const fx = fixture;
+
+    const logLines: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      logLines.push(args.map((arg) => String(arg)).join(' '));
+    });
+
+    let now = Date.now();
+    const { server, grantStore, auditStore } = buildServer(() => now);
+    stubBackend();
+    const { established } = fakeTransport(server as McpServerInternals & { [k: string]: unknown });
+
+    // Signing material lives only in the (mock) configured secret store.
+    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+    const appIdSentinel = '987654';
+    const secretStore = new MemorySecretStore();
+    await secretStore.set(GITHUB_APP_ID_ACCOUNT, appIdSentinel);
+    await secretStore.set(GITHUB_APP_PRIVATE_KEY_ACCOUNT, privateKeyPem);
+
+    // Mock GitHub installation: token creation must name exactly the
+    // one approved repository. Only App-JWT-supported endpoints exist
+    // here (`POST .../access_tokens`, `DELETE /installation/token`) —
+    // a JWT-authenticated repository listing is not a real GitHub
+    // route, so any other call (including the former invented listing
+    // path) throws and fails the scenario.
+    type GhCall = { method: string; url: string; authorization: string; body: string };
+    const ghCalls: GhCall[] = [];
+    let providerMode: 'ok' | 'expired' | 'wide' = 'ok';
+    // Token the mock installation returns for a successful create;
+    // the renewal-cleanup block below rotates it so the superseded
+    // and replacement credentials are distinguishable.
+    let mintedToken = fx.provider.token;
+    // When set, `DELETE /installation/token` for this token fails (500).
+    let failRevokeForToken: string | null = null;
+    const ghFetch = async (
+      url: string,
+      init?: { method?: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      ghCalls.push({
+        method: init?.method ?? 'GET',
+        url,
+        authorization: init?.headers?.Authorization ?? '',
+        body: init?.body ?? '',
+      });
+      const respond = (body: unknown) => ({
+        ok: true,
+        status: 200,
+        headers: { get: (_name: string) => null },
+        json: async () => body,
+      });
+      if (url.endsWith('/installation/token')) {
+        if (
+          failRevokeForToken &&
+          init?.headers?.Authorization === `Bearer ${failRevokeForToken}`
+        ) {
+          return {
+            ok: false,
+            status: 500,
+            headers: { get: (_name: string) => null },
+            json: async () => ({}),
+          };
+        }
+        return respond({});
+      }
+      if (url.endsWith('/access_tokens')) {
+        const requested = JSON.parse(init?.body ?? '{}') as {
+          repositories?: string[];
+          repository_ids?: number[];
+          permissions: { contents: string };
+        };
+        const approvedFullName = `${fx.approvedRead.repository.owner}/${fx.approvedRead.repository.repo}`;
+        // Model GitHub's contract faithfully: only `repositories`
+        // (names) or `repository_ids` select the token's scope. Any
+        // other shape — including an unsupported `repository_names`
+        // field, which GitHub ignores — grants every repository the
+        // installation can access, i.e. a wider-than-approved token.
+        const nameOk =
+          Array.isArray(requested.repositories) &&
+          requested.repositories.length === 1 &&
+          requested.repositories[0].toLowerCase() ===
+            fx.approvedRead.repository.repo.toLowerCase();
+        const idOk =
+          Array.isArray(requested.repository_ids) &&
+          requested.repository_ids.length === 1 &&
+          requested.repository_ids[0] === fx.provider.repositoryId;
+        const wideResponse = !(nameOk || idOk) || providerMode === 'wide';
+        return respond({
+          token: providerMode === 'expired' ? fx.provider.expiredToken : mintedToken,
+          expires_at:
+            providerMode === 'expired'
+              ? new Date(now - 1000).toISOString()
+              : new Date(now + 3_600_000).toISOString(),
+          permissions:
+            wideResponse
+              ? { contents: requested.permissions.contents, issues: 'write' }
+              : requested.permissions,
+          repository_selection: 'selected',
+          repositories: wideResponse
+            ? [
+                { id: fx.provider.repositoryId, full_name: approvedFullName },
+                { id: fx.provider.unrelatedRepositoryId, full_name: 'octo-owner/unrelated-repo' },
+              ]
+            : [{ id: fx.provider.repositoryId, full_name: approvedFullName }],
+        });
+      }
+      throw new Error(`unexpected GitHub mock call: ${url}`);
+    };
+    const mint = new GitHubRepositoryTokenService(
+      secretStore,
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
+    const createCalls = () => ghCalls.filter((call) => call.method === 'POST');
+    const deleteCalls = () => ghCalls.filter((call) => call.method === 'DELETE');
+
+    // Compatibility: a v1 grant with no repository request carries a
+    // null scope on the row and the principal, and minting denies for
+    // missing approval with zero provider calls (no PAT fallback).
+    const compat = grantStore.issueRunnerGrant({ ...fx.compatibility.issue });
+    expect(compat.grant.repositoryScope).toBeNull();
+    expect(grantStore.authenticateToken(compat.token)).toMatchObject({
+      kind: 'grant',
+      repositoryScope: null,
+    });
+    expect(await mint.mintForGrant(compat.grant)).toEqual({
+      ok: false,
+      reason: 'missing_repository_approval',
+    });
+    expect(ghCalls).toHaveLength(0);
+
+    // Approved read: persisted scope is exactly the fixture request, and
+    // the mock installation sees exactly one repository at read.
+    const readIssued = grantStore.issueRunnerGrant({
+      ...fx.approvedRead.issue,
+      repository: fx.approvedRead.repository,
+    });
+    expect(readIssued.grant.repositoryScope).toEqual({
+      extensionVersion: JOB_GRANT_REPOSITORY_EXTENSION_VERSION,
+      owner: fx.approvedRead.repository.owner,
+      repo: fx.approvedRead.repository.repo,
+      operation: 'read',
+      installationId: fx.approvedRead.repository.installationId,
+    });
+    expect(() =>
+      grantStore.issueRunnerGrant({
+        ...fx.approvedRead.issue,
+        label: 'repo-1289-readonly-push',
+        runId: 'run-1289-readonly-push',
+        repository: { ...fx.approvedRead.repository, operation: 'push' },
+      }),
+    ).toThrow(/push requires the edit profile/);
+
+    const readMint = await mint.mintForGrant(readIssued.grant);
+    expect(readMint).toEqual({
+      ok: true,
+      token: fx.provider.token,
+      expiresAt: new Date(now + 3_600_000).toISOString(),
+      repositoryId: fx.provider.repositoryId,
+      permissions: { contents: 'read' },
+    });
+    // Exactly one provider call: the App-JWT token creation restricted
+    // via GitHub's supported `repositories` name selection — no
+    // repository listing at all. (An unsupported field such as
+    // `repository_names` would be ignored by GitHub and widen the
+    // token to every installation repository; the mock models that,
+    // and the exact-body assertion pins the supported field.)
+    expect(ghCalls).toHaveLength(1);
+    expect(ghCalls.every((call) => call.method !== 'GET')).toBe(true);
+    expect(createCalls()).toHaveLength(1);
+    expect(JSON.parse(createCalls()[0].body)).toEqual({
+      repositories: [fx.approvedRead.repository.repo],
+      permissions: { contents: 'read' },
+    });
+    // The provider call is JWT-authenticated (never a PAT) and the JWT
+    // verifies against the secret-store key with the store's app id.
+    for (const call of ghCalls) {
+      expect(call.authorization.startsWith('Bearer eyJ')).toBe(true);
+      expect(call.authorization).not.toContain(fx.provider.token);
+    }
+    const jwtParts = createCalls()[0].authorization.replace('Bearer ', '').split('.');
+    expect(jwtParts).toHaveLength(3);
+    expect(
+      verifySignature(
+        'RSA-SHA256',
+        Buffer.from(`${jwtParts[0]}.${jwtParts[1]}`),
+        publicKey,
+        Buffer.from(jwtParts[2], 'base64url'),
+      ),
+    ).toBe(true);
+    const jwtPayload = JSON.parse(Buffer.from(jwtParts[1], 'base64url').toString('utf8')) as {
+      iss: string;
+      iat: number;
+      exp: number;
+    };
+    expect(jwtPayload.iss).toBe(appIdSentinel);
+    expect(jwtPayload.exp - jwtPayload.iat).toBe(600);
+
+    // Wrong repository, wrong installation, and a push request on the
+    // readonly/read grant all deny with no token and no provider call.
+    const callsBeforeDenials = ghCalls.length;
+    expect(
+      await mint.mintForGrant(readIssued.grant, {
+        owner: fx.wrongRepository.owner,
+        repo: fx.wrongRepository.repo,
+      }),
+    ).toEqual({ ok: false, reason: 'repository_mismatch' });
+    expect(
+      await mint.mintForGrant(readIssued.grant, { installationId: '654321' }),
+    ).toEqual({ ok: false, reason: 'installation_mismatch' });
+    expect(await mint.mintForGrant(readIssued.grant, { operation: 'push' })).toEqual({
+      ok: false,
+      reason: 'operation_not_approved',
+    });
+    expect(ghCalls).toHaveLength(callsBeforeDenials);
+
+    // Missing signing material denies the same way: no provider call,
+    // no fallback credential of any kind.
+    const unkeyedMint = new GitHubRepositoryTokenService(
+      new MemorySecretStore(),
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
+    expect(await unkeyedMint.mintForGrant(readIssued.grant)).toEqual({
+      ok: false,
+      reason: 'signing_material_unavailable',
+    });
+    expect(ghCalls).toHaveLength(callsBeforeDenials);
+
+    // Approved push: edit profile + push scope mints contents write —
+    // and still exactly one repository, exactly one permission key.
+    const pushIssued = grantStore.issueRunnerGrant({
+      ...fx.approvedPush.issue,
+      repository: fx.approvedPush.repository,
+    });
+    const pushMint = await mint.mintForGrant(pushIssued.grant);
+    expect(pushMint.ok && pushMint.permissions).toEqual({ contents: 'write' });
+    expect(JSON.parse(createCalls()[createCalls().length - 1].body)).toEqual({
+      repositories: [fx.approvedPush.repository.repo],
+      permissions: { contents: 'write' },
+    });
+
+    // Provider expiry is respected: an already-expired provider token
+    // and a scope-widened provider response both deny, and the created
+    // token is revoked at the provider before being dropped.
+    const deletesBeforeDiscards = deleteCalls().length;
+    providerMode = 'expired';
+    const expiredMint = await mint.mintForGrant(readIssued.grant);
+    expect(expiredMint).toEqual({ ok: false, reason: 'provider_token_expired' });
+    providerMode = 'wide';
+    const wideMint = await mint.mintForGrant(readIssued.grant);
+    expect(wideMint).toEqual({ ok: false, reason: 'provider_scope_mismatch' });
+    providerMode = 'ok';
+    expect(deleteCalls()).toHaveLength(deletesBeforeDiscards + 2);
+    expect(deleteCalls()[deletesBeforeDiscards].url.endsWith('/installation/token')).toBe(true);
+    expect(deleteCalls()[deletesBeforeDiscards].authorization).toBe(
+      `Bearer ${fx.provider.expiredToken}`,
+    );
+    expect(deleteCalls()[deletesBeforeDiscards + 1].authorization).toBe(
+      `Bearer ${fx.provider.token}`,
+    );
+    expect(JSON.stringify([expiredMint, wideMint])).not.toContain(fx.provider.token);
+    expect(JSON.stringify([expiredMint, wideMint])).not.toContain(fx.provider.expiredToken);
+
+    // The grant bearer authenticates with its repository scope intact
+    // through MCP, and a repository token never enters MCP/audit rows.
+    await postMcp(server, initializeBody(21), {
+      authorization: `Bearer ${readIssued.token}`,
+      [AGENT_DECK_WORKSPACE_HEADER]: fx.approvedRead.issue.workspaceRoot,
+    });
+    expect(established).toHaveLength(1);
+    expect(grantStore.authenticateToken(readIssued.token)).toMatchObject({
+      repositoryScope: readIssued.grant.repositoryScope,
+    });
+
+    // Renewal before expiry rotates the bearer, preserves the scope,
+    // and re-mints; past expiry renewal and minting both refuse.
+    now += 240_000;
+    const renewed = grantStore.renewGrant(readIssued.grant.id, fx.approvedRead.issue.issuer);
+    expect(renewed.ok).toBe(true);
+    if (renewed.ok) {
+      expect(renewed.grant.repositoryScope).toEqual(readIssued.grant.repositoryScope);
+      expect(grantStore.authenticateToken(readIssued.token)).toBeNull();
+      const renewedMint = await mint.mintForGrant(renewed.grant);
+      expect(renewedMint.ok).toBe(true);
+    }
+    now += 360_000;
+    expect(grantStore.renewGrant(readIssued.grant.id, fx.approvedRead.issue.issuer)).toEqual({
+      ok: false,
+      reason: 'expired',
+    });
+    const callsBeforeExpiredMint = ghCalls.length;
+    expect(
+      await mint.mintForGrant({ ...readIssued.grant, expiresAt: new Date(now - 1000).toISOString() }),
+    ).toEqual({ ok: false, reason: 'grant_expired' });
+    expect(ghCalls).toHaveLength(callsBeforeExpiredMint);
+
+    // Revocation invalidates issued access immediately: authentication,
+    // minting, and MCP initialize all refuse — and the already-issued
+    // repository credential is revoked at the provider itself
+    // (`DELETE /installation/token` with the issued token), not merely
+    // blocked from re-minting. A repeat revoke is a provider-free no-op.
+    //
+    // The revoke is driven by a fresh service instance over the same
+    // configured secret store — a simulated VPS process restart. It
+    // still finds and revokes the credential minted by its predecessor
+    // because the revocable reference was persisted in the secret
+    // store at mint time, not held only in the old process's memory.
+    const restartedMint = new GitHubRepositoryTokenService(
+      secretStore,
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
+    expect(grantStore.revokeGrant(pushIssued.grant.id)).toBe(true);
+    expect(grantStore.authenticateToken(pushIssued.token)).toBeNull();
+    const deletesBeforeRevoke = deleteCalls().length;
+    expect(await restartedMint.revokeForGrant(pushIssued.grant.id)).toBe(true);
+    expect(deleteCalls()).toHaveLength(deletesBeforeRevoke + 1);
+    expect(deleteCalls()[deleteCalls().length - 1].url.endsWith('/installation/token')).toBe(true);
+    expect(deleteCalls()[deleteCalls().length - 1].authorization).toBe(
+      `Bearer ${fx.provider.token}`,
+    );
+    // The pre-restart instance shares the persisted registry: the
+    // revocation is not repeated, and a repeat revoke is a no-op.
+    expect(await mint.revokeForGrant(pushIssued.grant.id)).toBe(false);
+    expect(await restartedMint.revokeForGrant(pushIssued.grant.id)).toBe(false);
+    expect(deleteCalls()).toHaveLength(deletesBeforeRevoke + 1);
+    const callsBeforeRevokedMint = ghCalls.length;
+    expect(await mint.mintForGrant(grantStore.getGrant(pushIssued.grant.id)!)).toEqual({
+      ok: false,
+      reason: 'grant_revoked',
+    });
+    expect(ghCalls).toHaveLength(callsBeforeRevokedMint);
+    const afterRevoke = await postMcp(server, initializeBody(22), {
+      authorization: `Bearer ${pushIssued.token}`,
+      [AGENT_DECK_WORKSPACE_HEADER]: fx.approvedPush.issue.workspaceRoot,
+    });
+    expect(afterRevoke.status).toBe(401);
+    expect(JSON.stringify(afterRevoke.body)).not.toContain(fx.provider.token);
+    expect(established).toHaveLength(1);
+
+    // Failed renewal cleanup is atomic and retryable: when revoking
+    // the superseded token fails, the renewal denies without handing
+    // out the new token (which is revoked at the provider), the old
+    // credential's reference is preserved — including across a
+    // restart — and a later revoke retries and completes it. The
+    // grant never ends up with a second live credential it cannot
+    // revoke, nor loses track of the first.
+    const trackedIssued = grantStore.issueRunnerGrant({
+      ...fx.approvedRead.issue,
+      label: 'repo-1289-renew-cleanup',
+      runId: 'run-1289-renew-cleanup',
+      repository: fx.approvedRead.repository,
+    });
+    mintedToken = 'gho_renew_old_token';
+    const trackedMint = await mint.mintForGrant(trackedIssued.grant);
+    expect(trackedMint.ok).toBe(true);
+    mintedToken = 'gho_renew_new_token';
+    failRevokeForToken = 'gho_renew_old_token';
+    const failedRenewalMint = await mint.mintForGrant(trackedIssued.grant);
+    expect(failedRenewalMint).toEqual({ ok: false, reason: 'provider_denied' });
+    expect(JSON.stringify(failedRenewalMint)).not.toContain('gho_renew_new_token');
+    const deletesFor = (token: string) =>
+      deleteCalls().filter((call) => call.authorization === `Bearer ${token}`);
+    // The replacement was revoked exactly once and never handed out;
+    // the superseded token's failed revocation was attempted once.
+    expect(deletesFor('gho_renew_new_token')).toHaveLength(1);
+    expect(deletesFor('gho_renew_old_token')).toHaveLength(1);
+    // After a simulated restart the preserved reference is still
+    // there: revoke retries it (still failing → false, entry kept)…
+    const restartedTrackedMint = new GitHubRepositoryTokenService(
+      secretStore,
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
+    expect(await restartedTrackedMint.revokeForGrant(trackedIssued.grant.id)).toBe(false);
+    expect(deletesFor('gho_renew_old_token')).toHaveLength(2);
+    // …and once the provider recovers, the retry revokes it for real.
+    failRevokeForToken = null;
+    expect(await restartedTrackedMint.revokeForGrant(trackedIssued.grant.id)).toBe(true);
+    expect(deletesFor('gho_renew_old_token')).toHaveLength(3);
+    expect(deletesFor('gho_renew_new_token')).toHaveLength(1);
+    mintedToken = fx.provider.token;
+
+    // A secret-store write failure is fail-closed: when the
+    // issued-token registry cannot be persisted, the created token is
+    // revoked at the provider and the mint denies — it is never handed
+    // out as an unrecoverable credential (a restart would lose the
+    // only revocation reference). The issuance path, which retains
+    // after minting via rememberIssuedToken, denies the same way.
+    const failingStore: SecretStore = {
+      get: (account) => secretStore.get(account),
+      set: async (account, value) => {
+        if (account.includes('issued-token')) {
+          throw new Error('registry write failed');
+        }
+        await secretStore.set(account, value);
+      },
+      delete: (account) => secretStore.delete(account),
+      has: (account) => secretStore.has(account),
+    };
+    const failingMint = new GitHubRepositoryTokenService(
+      failingStore,
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
+    const persistIssued = grantStore.issueRunnerGrant({
+      ...fx.approvedRead.issue,
+      label: 'repo-1289-persist-failure',
+      runId: 'run-1289-persist-failure',
+      repository: fx.approvedRead.repository,
+    });
+    mintedToken = 'persist-denied-sentinel';
+    const persistDeniedMint = await failingMint.mintForGrant(persistIssued.grant);
+    expect(persistDeniedMint).toEqual({ ok: false, reason: 'provider_denied' });
+    expect(JSON.stringify(persistDeniedMint)).not.toContain('persist-denied-sentinel');
+    expect(deletesFor('persist-denied-sentinel')).toHaveLength(1);
+    mintedToken = 'persist-remember-sentinel';
+    const issuanceMint = await failingMint.mintForScope({
+      scope: persistIssued.grant.repositoryScope,
+      profile: 'readonly',
+    });
+    expect(issuanceMint.ok).toBe(true);
+    if (issuanceMint.ok) {
+      expect(
+        await failingMint.rememberIssuedToken(
+          persistIssued.grant.id,
+          issuanceMint.token,
+          issuanceMint.expiresAt,
+        ),
+      ).toBe(false);
+    }
+    expect(deletesFor('persist-remember-sentinel')).toHaveLength(1);
+    mintedToken = fx.provider.token;
+
+    // Boundary assertions: no signing key, no repository token, and no
+    // grant secret appears in audit rows, logs, or MCP responses.
+    const serializedAudit = JSON.stringify(auditStore.list({ limit: 50 }));
+    const serializedLogs = logLines.join('\n');
+    for (const secret of [
+      fx.provider.token,
+      fx.provider.expiredToken,
+      'gho_renew_old_token',
+      'gho_renew_new_token',
+      privateKeyPem,
+      readIssued.token,
+      pushIssued.token,
+      parseGrantToken(readIssued.token)!.secret,
+    ]) {
+      expect(serializedAudit).not.toContain(secret);
+      expect(serializedLogs).not.toContain(secret);
+    }
+    expect(JSON.stringify(readIssued.grant)).not.toContain(fx.provider.token);
+    expect(JSON.stringify(pushIssued.grant)).not.toContain(privateKeyPem);
+    for (const secret of [
+      'persist-denied-sentinel',
+      'persist-remember-sentinel',
+      persistIssued.token,
+    ]) {
+      expect(serializedAudit).not.toContain(secret);
+      expect(serializedLogs).not.toContain(secret);
+    }
+    expect(JSON.stringify(persistIssued.grant)).not.toContain('persist-denied-sentinel');
+    expect(JSON.stringify(persistIssued.grant)).not.toContain('persist-remember-sentinel');
+    expect(JSON.stringify(trackedIssued.grant)).not.toContain('gho_renew_old_token');
+    expect(JSON.stringify(trackedIssued.grant)).not.toContain('gho_renew_new_token');
   });
 });

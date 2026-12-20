@@ -8,7 +8,11 @@ import {
   RUNNER_GRANT_KIND,
   RUNNER_GRANT_TTL_MS,
   isValidJobGrantIdentity,
+  normalizeJobGrantRepositoryScope,
+  parseJobGrantRepositoryScope,
   runnerGrantAllowedDecks,
+  type JobGrantRepositoryRequest,
+  type JobGrantRepositoryScope,
   type RunnerGrantProfile,
 } from './job-grant-contract';
 
@@ -19,12 +23,20 @@ export {
   JOB_GRANT_DISPATCHER_HEADER,
   JOB_GRANT_OWNER_ISSUER,
   JOB_GRANT_PROFILES,
+  JOB_GRANT_REPOSITORY_EXTENSION_VERSION,
+  JOB_GRANT_REPOSITORY_OPERATIONS,
   RUNNER_GRANT_CREDENTIAL_TOOLS,
   RUNNER_GRANT_KIND,
   RUNNER_GRANT_TTL_MS,
   RUNNER_GRANT_WORKSPACE_TOOLS,
   isValidJobGrantIdentity,
+  normalizeJobGrantRepositoryScope,
+  parseJobGrantRepositoryScope,
+  repositoryContentsPermission,
   runnerGrantAllowedDecks,
+  type JobGrantRepositoryOperation,
+  type JobGrantRepositoryRequest,
+  type JobGrantRepositoryScope,
   type RunnerGrantProfile,
 } from './job-grant-contract';
 
@@ -82,6 +94,13 @@ export type ClientPrincipal =
       issuer?: string | null;
       /** Explicit tool allowlist; null = the bound profile decides. */
       allowedTools?: string[] | null;
+      /**
+       * NOT-1289 optional repository extension: the one repository this
+       * grant may mint a GitHub App installation token for. Null on
+       * legacy grants and on runner grants issued without a repository
+       * request (the compatibility case) — never a partial scope.
+       */
+      repositoryScope?: JobGrantRepositoryScope | null;
     };
 
 /**
@@ -120,6 +139,8 @@ export type ClientGrant = {
   submitter: string | null;
   issuer: string | null;
   allowedTools: string[] | null;
+  /** NOT-1289 optional repository extension; null = no repository authorized. */
+  repositoryScope: JobGrantRepositoryScope | null;
 };
 
 /** Owner-visible grant view: metadata only, never the persisted verifier. */
@@ -153,11 +174,12 @@ type GrantRow = {
   submitter: string | null;
   issuer: string | null;
   allowed_tools: string | null;
+  repository_scope: string | null;
 };
 
 const GRANT_COLUMNS = `id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
   finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at,
-  grant_kind, run_id, workspace_root, profile, submitter, issuer, allowed_tools`;
+  grant_kind, run_id, workspace_root, profile, submitter, issuer, allowed_tools, repository_scope`;
 
 function hashSecret(secret: string): string {
   return createHash('sha256').update(secret, 'utf8').digest('hex');
@@ -248,6 +270,13 @@ export type IssueRunnerGrantInput = {
   /** Explicit per-grant tool allowlist; omitted = the profile decides. */
   allowedTools?: string[];
   installationId?: string;
+  /**
+   * NOT-1289: optional repository request — one owner/repo, one
+   * installation, one operation (`read` by default; `push` requires the
+   * `edit` profile). Omitted = no repository authorized (v1 shape).
+   * Invalid or unsupported requests fail closed at issuance.
+   */
+  repository?: JobGrantRepositoryRequest;
 };
 
 /** NOT-1268: outcome of an issuer renewal attempt. `not_runner` = legacy grant. */
@@ -307,6 +336,9 @@ export class ClientGrantStore {
       ['submitter', `ALTER TABLE agent_grants ADD COLUMN submitter TEXT`],
       ['issuer', `ALTER TABLE agent_grants ADD COLUMN issuer TEXT`],
       ['allowed_tools', `ALTER TABLE agent_grants ADD COLUMN allowed_tools TEXT`],
+      // NOT-1289: optional versioned repository extension (JSON scope);
+      // existing grants keep NULL = no repository authorized.
+      ['repository_scope', `ALTER TABLE agent_grants ADD COLUMN repository_scope TEXT`],
     ];
     for (const [name, ddl] of runnerColumns) {
       if (!columns.some((column) => column.name === name)) {
@@ -345,6 +377,7 @@ export class ClientGrantStore {
       submitter: null,
       issuer: input.issuer?.trim() || OWNER_INSTALLATION_ID,
       allowedTools: null,
+      repositoryScope: null,
     });
   }
 
@@ -383,6 +416,25 @@ export class ClientGrantStore {
     if (!RUNNER_GRANT_PROFILES.includes(input.profile)) {
       throw new Error('profile must be an owner-approved worker profile');
     }
+    // NOT-1289: the optional repository extension is normalized against
+    // the bound profile here so a persisted scope can never authorize
+    // contents write on a readonly grant, and an unknown extension
+    // version or malformed owner/repo/installation fails issuance
+    // closed instead of minting a partially scoped grant.
+    let repositoryScope: JobGrantRepositoryScope | null = null;
+    if (input.repository !== undefined && input.repository !== null) {
+      const normalized = normalizeJobGrantRepositoryScope(input.repository, input.profile);
+      if (!normalized.ok) {
+        throw new Error(
+          normalized.reason === 'push_requires_edit'
+            ? 'repository push requires the edit profile'
+            : normalized.reason === 'unsupported_extension_version'
+              ? 'unsupported repository extension version'
+              : 'repository owner, repo, operation and installationId are invalid',
+        );
+      }
+      repositoryScope = normalized.scope;
+    }
     const allowedTools =
       input.allowedTools === undefined
         ? null
@@ -403,6 +455,7 @@ export class ClientGrantStore {
       submitter,
       issuer,
       allowedTools,
+      repositoryScope,
     });
   }
 
@@ -421,6 +474,7 @@ export class ClientGrantStore {
     submitter: string | null;
     issuer: string;
     allowedTools: string[] | null;
+    repositoryScope: JobGrantRepositoryScope | null;
   }): IssuedGrant {
     // Defense in depth: a runner row can never be inserted with run or
     // finalization authority, whatever a future caller passes in.
@@ -432,8 +486,8 @@ export class ClientGrantStore {
         `INSERT INTO agent_grants
          (id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
           finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at,
-          grant_kind, run_id, workspace_root, profile, submitter, issuer, allowed_tools)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+          grant_kind, run_id, workspace_root, profile, submitter, issuer, allowed_tools, repository_scope)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -454,6 +508,8 @@ export class ClientGrantStore {
         row.submitter,
         row.issuer,
         row.allowedTools ? JSON.stringify(row.allowedTools) : null,
+        // Defense in depth: only runner rows may carry a repository scope.
+        isRunner && row.repositoryScope ? JSON.stringify(row.repositoryScope) : null,
       );
     return {
       grant: this.getGrant(id)!,
@@ -575,6 +631,9 @@ export class ClientGrantStore {
       submitter: row.submitter,
       issuer: row.issuer,
       allowedTools: parseAllowedTools(row.allowed_tools),
+      repositoryScope: isRunner
+        ? parseJobGrantRepositoryScope(row.repository_scope)
+        : null,
     };
   }
 
@@ -670,6 +729,10 @@ function toPublicGrant(row: GrantRow): ClientGrantPublic {
     submitter: row.submitter,
     issuer: row.issuer,
     allowedTools: parseAllowedTools(row.allowed_tools),
+    repositoryScope:
+      (row.grant_kind ?? AGENT_GRANT_KIND) === RUNNER_GRANT_KIND
+        ? parseJobGrantRepositoryScope(row.repository_scope)
+        : null,
   };
 }
 

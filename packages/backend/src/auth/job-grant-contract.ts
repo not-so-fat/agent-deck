@@ -91,6 +91,146 @@ export type JobGrantScope = {
   profile: JobGrantProfile;
 };
 
+/**
+ * NOT-1289: versioned optional repository extension on a v1 job grant.
+ *
+ * A runner grant may additionally authorize exactly one GitHub repository
+ * for exactly one installation, for one operation. The extension is
+ * optional end to end: grants issued without it keep the v1 shape
+ * (`repositoryScope: null`) and consumers that never look at the field
+ * are unaffected (compatibility fixture:
+ * `job-grant-repository-v1.fixture.json`). When present, its
+ * `extensionVersion` names the extension revision — unknown versions
+ * fail closed (null) instead of being partially honored.
+ */
+export const JOB_GRANT_REPOSITORY_EXTENSION_VERSION = 'v1';
+
+/** Repository operations a grant extension may authorize. Default: read. */
+export type JobGrantRepositoryOperation = 'read' | 'push';
+export const JOB_GRANT_REPOSITORY_OPERATIONS: readonly JobGrantRepositoryOperation[] = [
+  'read',
+  'push',
+];
+
+/** The one repository + installation + operation one grant may authorize. */
+export type JobGrantRepositoryScope = {
+  extensionVersion: typeof JOB_GRANT_REPOSITORY_EXTENSION_VERSION;
+  owner: string;
+  repo: string;
+  operation: JobGrantRepositoryOperation;
+  installationId: string;
+};
+
+/** Caller-supplied repository request before normalization. */
+export type JobGrantRepositoryRequest = {
+  owner?: unknown;
+  repo?: unknown;
+  /** Omitted = `read` (least privilege by default). */
+  operation?: unknown;
+  installationId?: unknown;
+  /** Omitted = the current extension version; anything else is refused. */
+  extensionVersion?: unknown;
+};
+
+export type NormalizeRepositoryScopeResult =
+  | { ok: true; scope: JobGrantRepositoryScope }
+  | { ok: false; reason: 'unsupported_extension_version' | 'invalid_repository' | 'push_requires_edit' };
+
+const REPOSITORY_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const REPOSITORY_NAME_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
+const INSTALLATION_ID_PATTERN = /^\d{1,20}$/;
+
+function trimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Least-privilege GitHub `contents` permission for an operation: `read`
+ * maps to contents read, `push` (edit only) to contents write. Nothing
+ * broader is ever requested — no other permission keys exist here.
+ */
+export function repositoryContentsPermission(
+  operation: JobGrantRepositoryOperation,
+): 'read' | 'write' {
+  return operation === 'push' ? 'write' : 'read';
+}
+
+/**
+ * NOT-1289: normalize a requested repository scope against the grant's
+ * worker profile, failing closed. `push` requires the owner-approved
+ * `edit` profile — a readonly grant can never carry contents-write
+ * authority, and a request that asks for it is refused outright rather
+ * than downgraded silently.
+ */
+export function normalizeJobGrantRepositoryScope(
+  request: JobGrantRepositoryRequest,
+  profile: JobGrantProfile,
+): NormalizeRepositoryScopeResult {
+  const extensionVersion =
+    request.extensionVersion === undefined || request.extensionVersion === null
+      ? JOB_GRANT_REPOSITORY_EXTENSION_VERSION
+      : trimmedString(request.extensionVersion);
+  if (extensionVersion !== JOB_GRANT_REPOSITORY_EXTENSION_VERSION) {
+    return { ok: false, reason: 'unsupported_extension_version' };
+  }
+  const owner = trimmedString(request.owner);
+  const repo = trimmedString(request.repo);
+  const installationId = trimmedString(request.installationId);
+  const operation =
+    request.operation === undefined || request.operation === null
+      ? 'read'
+      : trimmedString(request.operation);
+  if (
+    !REPOSITORY_OWNER_PATTERN.test(owner) ||
+    !REPOSITORY_NAME_PATTERN.test(repo) ||
+    repo === '.' ||
+    repo === '..' ||
+    !INSTALLATION_ID_PATTERN.test(installationId) ||
+    (operation !== 'read' && operation !== 'push')
+  ) {
+    return { ok: false, reason: 'invalid_repository' };
+  }
+  if (operation === 'push' && profile !== 'edit') {
+    return { ok: false, reason: 'push_requires_edit' };
+  }
+  return {
+    ok: true,
+    scope: {
+      extensionVersion: JOB_GRANT_REPOSITORY_EXTENSION_VERSION,
+      owner,
+      repo,
+      operation: operation as JobGrantRepositoryOperation,
+      installationId,
+    },
+  };
+}
+
+/**
+ * Parse a persisted repository-scope JSON value fail-closed: malformed
+ * JSON, an unknown extension version, or any invalid field reads as "no
+ * repository authorized" (null), never as a partially honored scope.
+ */
+export function parseJobGrantRepositoryScope(raw: string | null): JobGrantRepositoryScope | null {
+  if (!raw) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return null;
+  }
+  // Profile was enforced at issuance; parse validates shape/version only.
+  const normalized = normalizeJobGrantRepositoryScope(
+    parsed as JobGrantRepositoryRequest,
+    'edit',
+  );
+  return normalized.ok ? normalized.scope : null;
+}
+
 /** Identities recorded on a v1 job grant; issuer is authentication-derived. */
 export type JobGrantIdentity = {
   issuer: string;

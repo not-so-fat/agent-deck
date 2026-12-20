@@ -1,9 +1,10 @@
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
 import { resolveAgentDeckHome } from '@agent-deck/shared';
 
 import { readRunMeta, runPaths } from '../agent-run/records';
 import type { ClientGrantStore, RunnerGrantProfile } from '../auth/client-grants';
+import type { GitHubRepositoryTokenService, RepositoryTokenResult } from '../auth/github-repository-token';
 import {
   DEFAULT_DISPATCHER_ID,
   JOB_GRANT_DISPATCHER_HEADER,
@@ -11,7 +12,10 @@ import {
   RUNNER_GRANT_KIND,
   RUNNER_GRANT_PROFILES,
   isValidJobGrantIdentity,
+  normalizeJobGrantRepositoryScope,
   runnerGrantAllowedDecks,
+  type JobGrantRepositoryRequest,
+  type JobGrantRepositoryScope,
 } from '../auth/job-grant-contract';
 import { parseBearerToken } from '../lib/http-auth';
 import { resolveDeckRef } from '../lib/deck-resolve';
@@ -49,6 +53,13 @@ type CreateGrantBody = {
   submitter?: string;
   /** Explicit per-grant tool allowlist (runner grants only). */
   allowedTools?: string[];
+  /**
+   * NOT-1289 optional repository request (runner grants only):
+   * `{ owner, repo, operation?, installationId, extensionVersion? }`.
+   * Presenting it makes issuance mint a scoped GitHub App installation
+   * token first — a mint denial issues no grant at all.
+   */
+  repository?: unknown;
   /**
    * NOT-1267 v1: issuer is never request data. Supplying it is rejected —
    * the issuer is derived from the caller's authenticated credential
@@ -88,6 +99,39 @@ function bodySuppliesIssuer(value: unknown): boolean {
   return value !== undefined && value !== null && String(value).trim() !== '';
 }
 
+/** The NOT-1289 repository-token service when server wiring provided one. */
+function repositoryTokenServiceOf(fastify: FastifyInstance): GitHubRepositoryTokenService | null {
+  return (fastify as unknown as { repositoryTokenService?: GitHubRepositoryTokenService })
+    .repositoryTokenService ?? null;
+}
+
+/**
+ * NOT-1289: answer a repository-token mint denial. The response and the
+ * audit row carry only the fixed reason code and the target id — never
+ * signing material, a provider token, or a grant bearer. Unavailable
+ * signing material is a server configuration failure (503); every
+ * scope/approval denial is 403. Callers mint before persisting or
+ * rotating anything, so a denial here changes no grant state.
+ */
+function denyRepositoryMint(
+  fastify: FastifyInstance,
+  reply: FastifyReply,
+  mint: Extract<RepositoryTokenResult, { ok: false }>,
+  targetId: string,
+): FastifyReply {
+  fastify.auditStore?.append({
+    actor: 'owner',
+    event: 'grant.repository_token_denied',
+    targetId,
+    outcome: 'denied',
+    reasonCode: 'repository_token_denied',
+  });
+  const status = mint.reason === 'signing_material_unavailable' ? 503 : 403;
+  return reply
+    .status(status)
+    .send({ success: false, error: `repository credential denied (${mint.reason})` });
+}
+
 /**
  * NOT-1267 v1 submitter check: the submitter is asserted by the
  * authenticated dispatcher, and slug-validated. When `runId` names a
@@ -121,8 +165,16 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
   fastify.post<{ Body: CreateGrantBody }>('/agent-grants', async (request, reply) => {
     const { label, defaultDeck, allowedDecks, runsEnabled, finalizationEnabled, expiresAt } = request.body ?? {};
     const { runId, workspaceRoot, profile, submitter, allowedTools } = request.body ?? {};
+    const repositoryRequest = request.body?.repository;
     const wantsRunner =
-      runId !== undefined || workspaceRoot !== undefined || profile !== undefined || submitter !== undefined;
+      runId !== undefined ||
+      workspaceRoot !== undefined ||
+      profile !== undefined ||
+      submitter !== undefined ||
+      // NOT-1289: a repository request is runner scope too — presenting
+      // one without the runner binding fails closed below instead of
+      // being silently ignored by legacy issuance.
+      (repositoryRequest !== undefined && repositoryRequest !== null);
 
     if (!label?.trim()) {
       return reply.status(400).send({ success: false, error: 'label required' });
@@ -221,6 +273,57 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         return reply.status(400).send({ success: false, error: 'allowedTools must be an array of tool names' });
       }
 
+      // NOT-1289: optional repository extension. The request is
+      // normalized against the bound profile (push requires edit,
+      // unknown extension versions and malformed fields fail closed),
+      // then the installation token is minted BEFORE the grant is
+      // persisted — a mint denial issues no grant and returns no
+      // credential of either kind. This dashboard-authenticated
+      // issuance is the approval act for the named repository.
+      let repositoryScope: JobGrantRepositoryScope | null = null;
+      let repositoryMint: Extract<RepositoryTokenResult, { ok: true }> | null = null;
+      if (repositoryRequest !== undefined && repositoryRequest !== null) {
+        if (typeof repositoryRequest !== 'object' || Array.isArray(repositoryRequest)) {
+          return reply
+            .status(400)
+            .send({ success: false, error: 'repository must be an object with owner, repo, operation and installationId' });
+        }
+        const normalized = normalizeJobGrantRepositoryScope(
+          repositoryRequest as JobGrantRepositoryRequest,
+          profile as RunnerGrantProfile,
+        );
+        if (!normalized.ok) {
+          return reply.status(400).send({
+            success: false,
+            error:
+              normalized.reason === 'push_requires_edit'
+                ? 'repository push requires the edit profile'
+                : normalized.reason === 'unsupported_extension_version'
+                  ? 'unsupported repository extension version'
+                  : 'repository owner, repo, operation and installationId are invalid',
+          });
+        }
+        repositoryScope = normalized.scope;
+        const mintService = repositoryTokenServiceOf(fastify);
+        if (!mintService) {
+          return denyRepositoryMint(
+            fastify,
+            reply,
+            { ok: false, reason: 'signing_material_unavailable' },
+            runId.trim(),
+          );
+        }
+        const mint = await mintService.mintForScope({
+          scope: repositoryScope,
+          profile: profile as RunnerGrantProfile,
+          requested: repositoryScope,
+        });
+        if (!mint.ok) {
+          return denyRepositoryMint(fastify, reply, mint, runId.trim());
+        }
+        repositoryMint = mint;
+      }
+
       const issuer = await resolveRunnerIssuer(request);
       const issuedRunner = grants.issueRunnerGrant({
         label: label.trim(),
@@ -232,7 +335,38 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         submitter: submitter.trim(),
         issuer,
         ...(allowedTools ? { allowedTools } : {}),
+        ...(repositoryScope ? { repository: repositoryScope } : {}),
       });
+      // NOT-1289: the token was minted before the grant existed; retain
+      // it under the new grant id (in the configured secret store, so
+      // the reference survives a restart) so a later revoke can
+      // invalidate the issued credential at GitHub, not just block new
+      // mints. Renewal mints retain under the existing id directly.
+      if (repositoryMint) {
+        const mintService = repositoryTokenServiceOf(fastify);
+        const retained =
+          (await mintService?.rememberIssuedToken(
+            issuedRunner.grant.id,
+            repositoryMint.token,
+            repositoryMint.expiresAt,
+          )) ?? false;
+        if (!retained) {
+          // The revocable reference could not be retained (registry
+          // write failure, or a superseded credential could not be
+          // revoked): the minted token must not be handed out. Revoke
+          // the just-issued grant locally and invalidate the
+          // credential at the provider, then deny — no bearer and no
+          // repository token leave this handler.
+          grants.revokeGrant(issuedRunner.grant.id);
+          await mintService?.revokeForGrant(issuedRunner.grant.id);
+          return denyRepositoryMint(
+            fastify,
+            reply,
+            { ok: false, reason: 'provider_denied' },
+            issuedRunner.grant.id,
+          );
+        }
+      }
 
       fastify.auditStore?.append({
         actor: 'owner',
@@ -248,6 +382,20 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         data: {
           grant: issuedRunner.grant,
           token: issuedRunner.token,
+          // NOT-1289: the installation token rides this one no-store
+          // issuance response only — never on the grant row, logged, or
+          // audited; its sole retained copy is the secret-store entry
+          // that lets a later revoke invalidate it at GitHub.
+          ...(repositoryMint
+            ? {
+                repositoryToken: {
+                  token: repositoryMint.token,
+                  expiresAt: repositoryMint.expiresAt,
+                  repositoryId: repositoryMint.repositoryId,
+                  permissions: repositoryMint.permissions,
+                },
+              }
+            : {}),
         },
       });
     }
@@ -364,6 +512,16 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
     // Fail closed immediately: established runtime sessions bound to this
     // grant end now (the MCP per-request revalidation is the second layer).
     const sessionsRevoked = fastify.trustedSessionStore.revokeRuntimeSessionsByGrant(id);
+    // NOT-1289: revoking the local grant alone leaves the issued GitHub
+    // installation token valid at the provider until its expiry, so a
+    // job holding it could keep repository access after revocation.
+    // Invalidate that credential too (`DELETE /installation/token` via
+    // the service's secret-store-backed registry, so this also works
+    // after a process restart); the outcome is reported as a boolean
+    // only — never the token. A provider failure keeps the registry
+    // entry so a repeated revoke can retry, and reports false.
+    const repositoryRevoked =
+      (await repositoryTokenServiceOf(fastify)?.revokeForGrant(id)) ?? false;
 
     if (!existing.revokedAt) {
       fastify.auditStore?.append({
@@ -375,9 +533,9 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       });
     }
 
-    fastify.log.info({ grantId: id, sessionsRevoked }, 'agent grant revoked');
+    fastify.log.info({ grantId: id, sessionsRevoked, repositoryRevoked }, 'agent grant revoked');
 
-    return reply.send({ success: true, data: { revoked: true, sessionsRevoked } });
+    return reply.send({ success: true, data: { revoked: true, sessionsRevoked, repositoryRevoked } });
   });
 
   // NOT-1267 v1/NOT-1268: issuer renewal. Only the grant's issuer may
@@ -404,8 +562,48 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
           .send({ success: false, error: 'issuer is derived from the authenticated dispatcher and must not be supplied' });
       }
       const presentedIssuer = await resolveRunnerIssuer(request);
+      // NOT-1289: a grant carrying a repository scope re-mints its
+      // installation token on renewal, respecting the provider expiry
+      // (an already-expired provider token denies). The mint runs
+      // before rotation so a denial leaves the current bearer and
+      // expiry untouched; grants that would fail renewal anyway
+      // (unknown, legacy, wrong issuer, revoked, expired) skip the
+      // mint and keep the canonical renewal denial mapping below.
+      let renewedRepositoryMint: Extract<RepositoryTokenResult, { ok: true }> | null = null;
+      const existingForMint = grants.getGrant(id);
+      if (
+        existingForMint?.repositoryScope &&
+        existingForMint.grantKind === RUNNER_GRANT_KIND &&
+        existingForMint.issuer === presentedIssuer &&
+        !existingForMint.revokedAt &&
+        !(existingForMint.expiresAt && Date.parse(existingForMint.expiresAt) <= Date.now())
+      ) {
+        const mintService = repositoryTokenServiceOf(fastify);
+        if (!mintService) {
+          return denyRepositoryMint(
+            fastify,
+            reply,
+            { ok: false, reason: 'signing_material_unavailable' },
+            id,
+          );
+        }
+        const mint = await mintService.mintForGrant(existingForMint);
+        if (!mint.ok) {
+          return denyRepositoryMint(fastify, reply, mint, id);
+        }
+        renewedRepositoryMint = mint;
+      }
       const renewed = grants.renewGrant(id, presentedIssuer);
       if (!renewed.ok) {
+        if (renewedRepositoryMint) {
+          // A revoke (or expiry) landed while the provider mint was
+          // in flight: the minted credential was retained under this
+          // grant id by the mint, but the rotation will not happen,
+          // so it must not stay live at the provider. Invalidate it —
+          // revokeForGrant keeps a retryable reference if the
+          // provider call itself fails.
+          await repositoryTokenServiceOf(fastify)?.revokeForGrant(id);
+        }
         if (renewed.reason === 'unknown') {
           return reply.status(404).send({ success: false, error: 'Grant not found' });
         }
@@ -436,6 +634,16 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         data: {
           grant: renewed.grant,
           token: renewed.token,
+          ...(renewedRepositoryMint
+            ? {
+                repositoryToken: {
+                  token: renewedRepositoryMint.token,
+                  expiresAt: renewedRepositoryMint.expiresAt,
+                  repositoryId: renewedRepositoryMint.repositoryId,
+                  permissions: renewedRepositoryMint.permissions,
+                },
+              }
+            : {}),
         },
       });
     },
@@ -453,5 +661,11 @@ function grantStoreOf(fastify: FastifyInstance): ClientGrantStore {
 declare module 'fastify' {
   interface FastifyInstance {
     grantStore: ClientGrantStore;
+    /**
+     * NOT-1289 repository-token minting service. Decorated by server
+     * startup; absent in minimal embeddings, where repository requests
+     * deny as signing-material-unavailable (fail closed, no fallback).
+     */
+    repositoryTokenService: GitHubRepositoryTokenService;
   }
 }

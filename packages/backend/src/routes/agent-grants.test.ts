@@ -4,13 +4,23 @@
  * Covers create/list/revoke, dashboard-only enforcement (a remote Bearer [REDACTED]
  * can never mint grants), and API redaction (ids/labels visible, secrets never).
  */
+import { generateKeyPairSync } from 'node:crypto';
+
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { AGENT_DECK_SESSION_HEADER } from '@agent-deck/shared';
 
 import { ClientGrantStore, JOB_GRANT_DISPATCHER_HEADER, parseGrantToken } from '../auth/client-grants';
+import {
+  GITHUB_APP_ID_ACCOUNT,
+  GITHUB_APP_PRIVATE_KEY_ACCOUNT,
+  GitHubRepositoryTokenService,
+  type CreateInstallationTokenInput,
+  type GitHubInstallationProvider,
+} from '../auth/github-repository-token';
 import { AuditStore } from '../audit/store';
+import { MemorySecretStore, type SecretStore } from '../vault/secret-store';
 import { DatabaseManager } from '../models/database';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
@@ -26,7 +36,7 @@ describe('owner-only agent grants (NOT-318)', () => {
     }
   });
 
-  async function buildApp() {
+  async function buildApp(repositoryTokenService?: GitHubRepositoryTokenService) {
     const db = new DatabaseManager(':memory:');
     const deckA = await db.createDeck({ name: 'grant-deck-a' });
     const deckB = await db.createDeck({ name: 'grant-deck-b' });
@@ -39,6 +49,9 @@ describe('owner-only agent grants (NOT-318)', () => {
     fastify.decorate('trustedSessionStore', store);
     fastify.decorate('grantStore', grants);
     fastify.decorate('auditStore', audit);
+    if (repositoryTokenService) {
+      fastify.decorate('repositoryTokenService', repositoryTokenService);
+    }
     registerHttpPolicyHook(fastify);
     await fastify.register(registerAgentGrantRoutes, { prefix: '/api' });
     await fastify.ready();
@@ -457,6 +470,291 @@ describe('owner-only agent grants (NOT-318)', () => {
       }
     }
     }
+
+    // NOT-1289 phase, folded into this scenario to hold the +1-scenario
+    // test budget: repository-scoped runner issuance mints before
+    // persisting (denials issue no grant), renewal re-mints, and a
+    // revoked grant never reaches the provider again.
+    {
+      const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+      const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+      const secretStore = new MemorySecretStore();
+      await secretStore.set(GITHUB_APP_ID_ACCOUNT, '987654');
+      await secretStore.set(GITHUB_APP_PRIVATE_KEY_ACCOUNT, privateKeyPem);
+      const createInputs: CreateInstallationTokenInput[] = [];
+      const revokeInputs: string[] = [];
+      const provider: GitHubInstallationProvider = {
+        async createInstallationToken(input) {
+          createInputs.push(input);
+          // The mock installation only holds `worker-repo`: asking for
+          // any other name comes back wider than approved, which the
+          // service must deny (and revoke the discarded token).
+          const approved = input.repositoryName === 'worker-repo';
+          return {
+            token: 'ghs_route_mock_token_do_not_leak',
+            expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+            repositories: approved
+              ? [{ id: 424242, fullName: `octo-owner/${input.repositoryName}` }]
+              : [
+                  { id: 424242, fullName: 'octo-owner/worker-repo' },
+                  { id: 777001, fullName: 'octo-owner/unrelated-repo' },
+                ],
+            permissions: approved
+              ? input.permissions
+              : { contents: input.permissions.contents, issues: 'write' },
+          };
+        },
+        async revokeInstallationToken(input) {
+          revokeInputs.push(input.token);
+        },
+      };
+      const { fastify, store, grants, audit, deckA } = await buildApp(
+        new GitHubRepositoryTokenService(secretStore, provider),
+      );
+      const ownerAuth = dashboardAuthHeaders(store);
+      const repoPayload = {
+        label: 'repo-route-runner',
+        defaultDeck: deckA.id,
+        runId: 'run-route-1289',
+        workspaceRoot: '/ws/runner',
+        profile: 'readonly',
+        submitter: 'submitter-1',
+        repository: { owner: 'octo-owner', repo: 'worker-repo', installationId: '123456' },
+      };
+
+      // Readonly push and unknown extension versions fail at the route
+      // before any mint or persistence.
+      const readonlyPush = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: ownerAuth,
+        payload: {
+          ...repoPayload,
+          label: 'repo-readonly-push',
+          runId: 'run-route-1289-push',
+          repository: { ...repoPayload.repository, operation: 'push' },
+        },
+      });
+      expect(readonlyPush.statusCode).toBe(400);
+      const badVersion = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: ownerAuth,
+        payload: {
+          ...repoPayload,
+          label: 'repo-bad-version',
+          runId: 'run-route-1289-v9',
+          repository: { ...repoPayload.repository, extensionVersion: 'v9' },
+        },
+      });
+      expect(badVersion.statusCode).toBe(400);
+      // A repository outside the installation denies at mint (403) and
+      // issues no grant — the provider's wider-than-approved selection
+      // is a scope mismatch, and its token is revoked before dropping.
+      const wrongRepo = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: ownerAuth,
+        payload: {
+          ...repoPayload,
+          label: 'repo-wrong-repo',
+          runId: 'run-route-1289-wrong',
+          repository: { ...repoPayload.repository, repo: 'other-repo' },
+        },
+      });
+      expect(wrongRepo.statusCode).toBe(403);
+      expect(wrongRepo.json().error).toContain('provider_scope_mismatch');
+      expect(createInputs).toHaveLength(1);
+      expect(createInputs[0].repositoryName).toBe('other-repo');
+      expect(revokeInputs).toHaveLength(1);
+      expect(grants.listGrants()).toHaveLength(0);
+
+      // Approved read issuance (operation omitted = read default):
+      // 201 carries the grant bearer and the one repository token.
+      const issued = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: ownerAuth,
+        payload: repoPayload,
+      });
+      expect(issued.statusCode).toBe(201);
+      const issuedBody = issued.json();
+      expect(issuedBody.data.grant.repositoryScope).toEqual({
+        extensionVersion: 'v1',
+        owner: 'octo-owner',
+        repo: 'worker-repo',
+        operation: 'read',
+        installationId: '123456',
+      });
+      expect(issuedBody.data.repositoryToken).toMatchObject({
+        token: 'ghs_route_mock_token_do_not_leak',
+        repositoryId: 424242,
+        permissions: { contents: 'read' },
+      });
+      expect(createInputs).toHaveLength(2);
+      expect(createInputs[1].repositoryName).toBe('worker-repo');
+      expect(createInputs[0].permissions).toEqual({ contents: 'read' });
+      expect(issued.body).not.toContain(privateKeyPem);
+      const repoGrantId = issuedBody.data.grant.id as string;
+
+      // Renewal re-mints and rotates; revoke then blocks renewal with
+      // no further creates, and revokes the issued credential itself
+      // at the provider (second revoke input: the first was the
+      // discarded wrong-repo token above).
+      const renewed = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${repoGrantId}/renew`,
+        headers: ownerAuth,
+      });
+      expect(renewed.statusCode).toBe(200);
+      expect(renewed.json().data.repositoryToken.token).toBe('ghs_route_mock_token_do_not_leak');
+      expect(createInputs).toHaveLength(3);
+      expect(renewed.body).not.toContain(privateKeyPem);
+
+      const revoked = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${repoGrantId}/revoke`,
+        headers: ownerAuth,
+      });
+      expect(revoked.statusCode).toBe(200);
+      expect(revoked.json().data).toMatchObject({ revoked: true, repositoryRevoked: true });
+      expect(revokeInputs).toHaveLength(2);
+      expect(revokeInputs[1]).toBe(issuedBody.data.repositoryToken.token);
+      const renewAfterRevoke = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${repoGrantId}/renew`,
+        headers: ownerAuth,
+      });
+      expect(renewAfterRevoke.statusCode).toBe(409);
+      expect(createInputs).toHaveLength(3);
+      expect(JSON.stringify(audit.list({ limit: 20 }))).not.toContain('ghs_route_mock_token_do_not_leak');
+      expect(JSON.stringify(audit.list({ limit: 20 }))).not.toContain(privateKeyPem);
+      expect(
+        audit.list({ limit: 20 }).filter((row) => row.event === 'grant.repository_token_denied'),
+      ).toMatchObject([
+        expect.objectContaining({
+          targetId: 'run-route-1289-wrong',
+          outcome: 'denied',
+          reasonCode: 'repository_token_denied',
+        }),
+      ]);
+    }
+  });
+
+  it('NOT-1289 lifecycle fail-closed: registry write failure denies issuance without handing out a token; a revoke racing renewal revokes the minted token', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+    const baseStore = new MemorySecretStore();
+    await baseStore.set(GITHUB_APP_ID_ACCOUNT, '987654');
+    await baseStore.set(GITHUB_APP_PRIVATE_KEY_ACCOUNT, privateKeyPem);
+
+    const revokeInputs: string[] = [];
+    let mintedToken = 'route-persist-sentinel';
+    // When armed, the next provider create blocks until released, so a
+    // revoke can land while a renewal mint is in flight.
+    let createArmed = false;
+    const startSignal: { resolve: (() => void) | null } = { resolve: null };
+    const startedPromise = new Promise<void>((resolve) => {
+      startSignal.resolve = resolve;
+    });
+    const releaseSignal: { resolve: (() => void) | null } = { resolve: null };
+    const releasePromise = new Promise<void>((resolve) => {
+      releaseSignal.resolve = resolve;
+    });
+    const provider: GitHubInstallationProvider = {
+      async createInstallationToken(input) {
+        if (createArmed) {
+          createArmed = false;
+          startSignal.resolve?.();
+          await releasePromise;
+        }
+        return {
+          token: mintedToken,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          repositories: [{ id: 424242, fullName: `octo-owner/${input.repositoryName}` }],
+          permissions: input.permissions,
+        };
+      },
+      async revokeInstallationToken(input) {
+        revokeInputs.push(input.token);
+      },
+    };
+    const repoPayload = (label: string, runId: string) => ({
+      label,
+      defaultDeck: '',
+      runId,
+      workspaceRoot: '/ws/runner',
+      profile: 'readonly',
+      submitter: 'submitter-1',
+      repository: { owner: 'octo-owner', repo: 'worker-repo', installationId: '123456' },
+    });
+
+    // Phase 1: the secret store rejects the issued-token registry
+    // write. Issuance must deny without handing out either credential:
+    // the minted installation token is revoked at the provider and
+    // the just-persisted grant is revoked locally.
+    const failingStore: SecretStore = {
+      get: (account) => baseStore.get(account),
+      set: async (account, value) => {
+        if (account.includes('issued-token')) {
+          throw new Error('registry write failed');
+        }
+        await baseStore.set(account, value);
+      },
+      delete: (account) => baseStore.delete(account),
+      has: (account) => baseStore.has(account),
+    };
+    const deniedApp = await buildApp(new GitHubRepositoryTokenService(failingStore, provider));
+    const denied = await deniedApp.fastify.inject({
+      method: 'POST',
+      url: '/api/agent-grants',
+      headers: dashboardAuthHeaders(deniedApp.store),
+      payload: { ...repoPayload('repo-persist-failure', 'run-route-persist'), defaultDeck: deniedApp.deckA.id },
+    });
+    expect(denied.statusCode).toBe(403);
+    expect(denied.body).not.toContain('route-persist-sentinel');
+    expect(denied.body).not.toContain('repositoryToken');
+    expect(revokeInputs).toEqual(['route-persist-sentinel']);
+    const deniedGrants = deniedApp.grants.listGrants();
+    expect(deniedGrants).toHaveLength(1);
+    expect(deniedGrants[0].revokedAt).toBeTruthy();
+
+    // Phase 2: a revoke lands while the renewal mint is in flight.
+    // The renewal must refuse (409) and the token minted mid-race must
+    // be revoked at the provider, never left live or handed out.
+    mintedToken = 'route-issued-sentinel';
+    const raceApp = await buildApp(new GitHubRepositoryTokenService(baseStore, provider));
+    const raceAuth = dashboardAuthHeaders(raceApp.store);
+    const issued = await raceApp.fastify.inject({
+      method: 'POST',
+      url: '/api/agent-grants',
+      headers: raceAuth,
+      payload: { ...repoPayload('repo-renew-race', 'run-route-race'), defaultDeck: raceApp.deckA.id },
+    });
+    expect(issued.statusCode).toBe(201);
+    const raceGrantId = issued.json().data.grant.id as string;
+
+    mintedToken = 'route-renew-race-sentinel';
+    createArmed = true;
+    const renewPromise = raceApp.fastify.inject({
+      method: 'POST',
+      url: `/api/agent-grants/${raceGrantId}/renew`,
+      headers: raceAuth,
+    });
+    await startedPromise;
+    const revoked = await raceApp.fastify.inject({
+      method: 'POST',
+      url: `/api/agent-grants/${raceGrantId}/revoke`,
+      headers: raceAuth,
+    });
+    expect(revoked.statusCode).toBe(200);
+    expect(revoked.json().data).toMatchObject({ revoked: true, repositoryRevoked: true });
+    releaseSignal.resolve?.();
+    const renewed = await renewPromise;
+    expect(renewed.statusCode).toBe(409);
+    expect(renewed.body).not.toContain('route-renew-race-sentinel');
+    expect(revokeInputs.filter((token) => token === 'route-renew-race-sentinel')).toHaveLength(1);
+    expect(raceApp.grants.getGrant(raceGrantId)?.revokedAt).toBeTruthy();
   });
 
   it('finalization is a separate opt-in capability toggled by the owner (NOT-486)', async () => {

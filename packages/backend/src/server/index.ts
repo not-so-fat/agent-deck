@@ -29,6 +29,7 @@ import { registerAgentGrantRoutes } from '../routes/agent-grants';
 import { registerAgentRunRoutes } from '../routes/agent-runs';
 import { createBackendAgentRunService } from '../agent-run-api/host';
 import { ClientGrantStore } from '../auth/client-grants';
+import { GitHubRepositoryTokenService } from '../auth/github-repository-token';
 import { registerLaunchRoutes } from '../routes/launch';
 import { registerUsageRoutes } from '../routes/usage';
 import { PlaybookManager } from '../playbooks/playbook-manager';
@@ -127,6 +128,9 @@ export async function createServer(options: CreateServerOptions = {}) {
     process.env.AGENT_DECK_OWNER_BOOTSTRAP_SECRET,
   );
   const grantStore = new ClientGrantStore(db.getSqliteDatabase());
+  // NOT-1289: GitHub App signing material is read from the configured
+  // secret store per mint (the dedicated-vault store on the VPS).
+  const repositoryTokenService = new GitHubRepositoryTokenService(secretStore);
   const auditStore = new AuditStore(db.getSqliteDatabase());
   await ensureAdminSecret();
   const oauthClientSecretVault = new OAuthClientSecretVault(secretStore, db);
@@ -204,6 +208,7 @@ export async function createServer(options: CreateServerOptions = {}) {
   fastify.decorate('trustedSessionStore', trustedSessionStore);
   fastify.decorate('ownerAuthProvider', ownerAuthProvider);
   fastify.decorate('grantStore', grantStore);
+  fastify.decorate('repositoryTokenService', repositoryTokenService);
   fastify.decorate('auditStore', auditStore);
   registerHostedModeGuard(fastify, resolveHostedModeConfig(process.env));
   registerHttpPolicyHook(fastify);
