@@ -38,8 +38,8 @@ async function startMCPServer() {
     console.log('✅ Agent Deck MCP Server is ready to accept connections');
 
     // NOT-1284: separate run-token-only worker listener, default off.
-    // Only an explicit non-loopback `AGENT_DECK_MCP_WORKER_HOST` (a
-    // tailnet address) enables it; it accepts scoped runner-grant
+    // Only an explicit tailnet `AGENT_DECK_MCP_WORKER_HOST` (100.64.0.0/10,
+    // fd7a:115c:a1e0::/48, or *.ts.net) enables it; it accepts scoped runner-grant
     // bearers only and never shares the owner loopback trust. A bind
     // failure here is logged loudly and leaves the owner surface
     // serving — the worker surface simply stays absent.
@@ -68,7 +68,7 @@ async function startMCPServer() {
     } else if (process.env[MCP_WORKER_HOST_ENV_VAR]?.trim()) {
       console.warn(
         `[agent-deck] ${MCP_WORKER_HOST_ENV_VAR} is set but did not resolve to a usable ` +
-          'tailnet bind (loopback/wildcard host or invalid port); worker listener remains off.',
+          'tailnet bind (not 100.64.0.0/10, fd7a:115c:a1e0::/48, or *.ts.net, or invalid port); worker listener remains off.',
       );
     }
 

@@ -320,44 +320,59 @@ export const MCP_WORKER_DEFAULT_PORT = 3002;
 
 export type McpWorkerListenerConfig = { host: string; port: number };
 
-/** Loopback and wildcard binds can never host the worker surface (NOT-1284). */
-function isLoopbackOrWildcardHost(host: string): boolean {
+/**
+ * NOT-1284: the worker surface binds tailnet addresses only — an
+ * allowlist, so loopback, wildcard, LAN, public, and arbitrary DNS
+ * names all fail closed. Supported literals: Tailscale CGNAT IPv4
+ * (100.64.0.0/10), Tailscale ULA IPv6 (fd7a:115c:a1e0::/48, brackets
+ * optional), and MagicDNS names under `*.ts.net`.
+ */
+function isTailnetHost(host: string): boolean {
   const value = host.trim().toLowerCase();
-  if (
-    value === 'localhost' ||
-    value === '::1' ||
-    value === '[::1]' ||
-    value === '0.0.0.0' ||
-    value === '::' ||
-    value === '*'
-  ) {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
+  if (ipv4) {
+    const octets = ipv4.slice(1).map(Number);
+    return (
+      octets.every((octet) => octet <= 255) &&
+      octets[0] === 100 &&
+      octets[1] >= 64 &&
+      octets[1] <= 127
+    );
+  }
+  const ipv6 = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
+  if (ipv6 === 'fd7a:115c:a1e0' || ipv6.startsWith('fd7a:115c:a1e0:')) {
     return true;
   }
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
+  return (
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(value) &&
+    value.endsWith('.ts.net')
+  );
 }
 
 /**
  * NOT-1284: resolve the optional worker-listener bind. Default off:
  * without an explicit `AGENT_DECK_MCP_WORKER_HOST` there is no worker
- * surface at all. A loopback/wildcard host or an invalid port also
- * resolves to null (fail closed — the owner loopback keeps serving).
+ * surface at all. A non-tailnet host or an invalid port also resolves
+ * to null (fail closed — the owner loopback keeps serving).
  */
 export function resolveMcpWorkerListenerConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): McpWorkerListenerConfig | null {
   const host = env[MCP_WORKER_HOST_ENV_VAR]?.trim();
-  if (!host || isLoopbackOrWildcardHost(host)) {
+  if (!host || !isTailnetHost(host)) {
     return null;
   }
+  // Bracketed IPv6 literals bind unbracketed.
+  const boundHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   const rawPort = env[MCP_WORKER_PORT_ENV_VAR]?.trim();
   if (!rawPort) {
-    return { host, port: MCP_WORKER_DEFAULT_PORT };
+    return { host: boundHost, port: MCP_WORKER_DEFAULT_PORT };
   }
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     return null;
   }
-  return { host, port };
+  return { host: boundHost, port };
 }
 
 /** Extract the bearer secret without ever logging or echoing it. */
@@ -3384,11 +3399,22 @@ export class AgentDeckMCPServer {
       this.sendGrantRequired(res);
       return;
     }
+    // NOT-1284: the worker surface never recovers a presented pre-restart
+    // id — no override lookup, no lineage aliasing. The stale id is
+    // ignored and the session below is minted fresh from the grant.
+    const effectivePresentedSessionId = this.isWorkerListener ? undefined : presentedSessionId;
+    if (this.isWorkerListener && presentedSessionId) {
+      console.warn(
+        '[agent-deck] Worker listener ignored presented pre-restart session id (no recovery):',
+        `grantId=${principal.grantId}`,
+      );
+    }
     // NOT-634: only after the bearer authenticated, a presented pre-restart
     // id owned by this same grant recovers its approved session deck ahead
     // of the deck header / grant default. The backend re-checks the grant's
     // current state and allowlist; denials are answered, never fallen back.
-    if (presentedSessionId) {
+    if (effectivePresentedSessionId) {
+      const presentedSessionId = effectivePresentedSessionId;
       const recoveredSessionId = randomUUID();
       let recoveredDeck: string | undefined;
       try {
@@ -3458,7 +3484,7 @@ export class AgentDeckMCPServer {
     }
     const sessionId = randomUUID();
     try {
-      await this.authenticateGrantDeck(sessionId, req, principal, deckId, presentedSessionId);
+      await this.authenticateGrantDeck(sessionId, req, principal, deckId, effectivePresentedSessionId);
     } catch (error) {
       console.warn(
         '[agent-deck] Grant deck bind failed before MCP init (no session created):',
@@ -3739,8 +3765,13 @@ export class AgentDeckMCPServer {
     // A presented bearer always resolves as a remote grant — even in local
     // mode — while loopback launcher connections without one keep the
     // existing deck-header path with zero config change.
+    // NOT-1284: the worker surface ignores any presented session id on
+    // initialize — it never reaches grant recovery or lineage aliasing;
+    // a valid runner grant mints a fresh session instead.
     const presentedSessionIdForInit =
-      sessionIdHeader && !this.genericRecoveryBlocked(sessionIdHeader) ? sessionIdHeader : undefined;
+      sessionIdHeader && !this.isWorkerListener && !this.genericRecoveryBlocked(sessionIdHeader)
+        ? sessionIdHeader
+        : undefined;
     const presentedBearer = readBearerToken(req);
     if (presentedBearer) {
       await this.handleGrantInitialize(req, res, presentedBearer, presentedSessionIdForInit);
