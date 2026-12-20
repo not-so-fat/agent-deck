@@ -2,6 +2,30 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 
 import type Database from 'better-sqlite3';
 
+import {
+  AGENT_GRANT_KIND,
+  JOB_GRANT_PROFILES,
+  RUNNER_GRANT_KIND,
+  RUNNER_GRANT_TTL_MS,
+  isValidJobGrantIdentity,
+  type RunnerGrantProfile,
+} from './job-grant-contract';
+
+export {
+  AGENT_GRANT_KIND,
+  DEFAULT_DISPATCHER_ID,
+  JOB_GRANT_CONTRACT_VERSION,
+  JOB_GRANT_DISPATCHER_HEADER,
+  JOB_GRANT_OWNER_ISSUER,
+  JOB_GRANT_PROFILES,
+  RUNNER_GRANT_CREDENTIAL_TOOLS,
+  RUNNER_GRANT_KIND,
+  RUNNER_GRANT_TTL_MS,
+  RUNNER_GRANT_WORKSPACE_TOOLS,
+  isValidJobGrantIdentity,
+  type RunnerGrantProfile,
+} from './job-grant-contract';
+
 /**
  * NOT-318: per-agent remote grants for the single-owner hosted appliance.
  *
@@ -32,30 +56,12 @@ export const GRANT_VERIFIER_VERSION = 'v1';
 export const OWNER_INSTALLATION_ID = 'owner';
 
 /**
- * NOT-1268: runner grants are scoped, short-lived, and renewable by their
- * issuer. A runner grant binds one run, one workspace, and one
- * owner-approved worker profile to an opaque bearer that lives five
- * minutes per issuance/renewal. Legacy agent grants (`grantKind: 'agent'`)
- * keep their previous semantics and carry null runner fields.
+ * NOT-1267/NOT-1268: runner-grant constants and the profile type live in
+ * `job-grant-contract.ts` (the v1 producer contract) and are re-exported
+ * above for existing consumers. `RUNNER_GRANT_PROFILES` keeps its name as
+ * an alias of the contract list.
  */
-export const RUNNER_GRANT_TTL_MS = 5 * 60_000;
-export const RUNNER_GRANT_KIND = 'runner';
-export const AGENT_GRANT_KIND = 'agent';
-/** Mirrors `RunToolsProfile` (agent-run/profiles.ts) without a runtime import. */
-export type RunnerGrantProfile = 'readonly' | 'edit';
-export const RUNNER_GRANT_PROFILES: readonly RunnerGrantProfile[] = ['readonly', 'edit'];
-
-/**
- * Credential tools a runner grant can never use, whatever its profile or
- * explicit allowlist says: owner-approved credential execution and the
- * deprecated credential deck-card mutators (which link/unlink deck
- * credentials). Metadata-only credential listing stays profile-gated.
- */
-export const RUNNER_GRANT_CREDENTIAL_TOOLS: readonly string[] = [
-  'run_with_credentials',
-  'add_credential_to_bound_deck',
-  'remove_credential_from_bound_deck',
-];
+export const RUNNER_GRANT_PROFILES: readonly RunnerGrantProfile[] = JOB_GRANT_PROFILES;
 
 /** Unified authorization principal for one MCP session. */
 export type ClientPrincipal =
@@ -237,10 +243,10 @@ export type IssueRunnerGrantInput = {
   installationId?: string;
 };
 
-/** NOT-1268: outcome of an issuer renewal attempt. */
+/** NOT-1268: outcome of an issuer renewal attempt. `not_runner` = legacy grant. */
 export type RenewGrantResult =
   | { ok: true; grant: ClientGrantPublic; token: string }
-  | { ok: false; reason: 'unknown' | 'wrong_issuer' | 'revoked' | 'expired' };
+  | { ok: false; reason: 'unknown' | 'not_runner' | 'wrong_issuer' | 'revoked' | 'expired' };
 
 export class ClientGrantStore {
   constructor(
@@ -351,6 +357,15 @@ export class ClientGrantStore {
     const workspaceRoot = requireTrimmed(input.workspaceRoot, 'workspaceRoot required');
     const submitter = requireTrimmed(input.submitter, 'submitter required');
     const issuer = requireTrimmed(input.issuer, 'issuer required');
+    // NOT-1267 v1: identities are slugs asserted by the authenticated
+    // dispatcher (route layer derives issuer from its credential); the
+    // store fails closed on anything else instead of recording free text.
+    if (!isValidJobGrantIdentity(submitter)) {
+      throw new Error('submitter must be a dispatcher identity slug');
+    }
+    if (!isValidJobGrantIdentity(issuer)) {
+      throw new Error('issuer must be a dispatcher identity slug');
+    }
     if (!RUNNER_GRANT_PROFILES.includes(input.profile)) {
       throw new Error('profile must be an owner-approved worker profile');
     }
@@ -430,11 +445,18 @@ export class ClientGrantStore {
   }
 
   /**
-   * NOT-1268: renew a grant before expiry, by its issuer only. A successful
-   * renewal rotates the secret (the previous bearer is rejected from that
-   * moment) and extends access by one runner TTL from now. Every failure —
-   * unknown id, wrong issuer, revoked, already expired — mints nothing and
+   * NOT-1268: renew a runner grant before expiry, by its issuer only. A
+   * successful renewal rotates the secret (the previous bearer is rejected
+   * from that moment) and extends access by one runner TTL from now.
+   * Renewal is runner-only: a legacy agent grant (`grant_kind: 'agent'`)
+   * keeps its established lifetime semantics and is refused as
+   * `not_runner` without rotating its secret or touching its expiry —
+   * the five-minute TTL must never silently replace a permanent or
+   * custom-expiry legacy credential. Every failure — unknown id, legacy
+   * kind, wrong issuer, revoked, already expired — mints nothing and
    * changes nothing, so a rejected renewal can never resurrect a grant.
+   * `presentedIssuer` must be the caller's authenticated identity (the
+   * route derives it from the caller's credential, never request data).
    */
   renewGrant(id: string, presentedIssuer: string): RenewGrantResult {
     const row = this.db
@@ -443,8 +465,11 @@ export class ClientGrantStore {
     if (!row) {
       return { ok: false, reason: 'unknown' };
     }
+    if ((row.grant_kind ?? AGENT_GRANT_KIND) !== RUNNER_GRANT_KIND) {
+      return { ok: false, reason: 'not_runner' };
+    }
     const issuer = presentedIssuer?.trim() ?? '';
-    if (!issuer || issuer !== (row.issuer?.trim() || OWNER_INSTALLATION_ID)) {
+    if (!issuer || issuer !== (row.issuer?.trim() ?? '')) {
       return { ok: false, reason: 'wrong_issuer' };
     }
     if (row.revoked_at) {

@@ -1,0 +1,41 @@
+{
+  "contractVersion": "v1",
+  "ttlMs": 300000,
+  "scenario": {
+    "issue": {
+      "label": "runner-1268",
+      "defaultDeck": "deck-a",
+      "runId": "run-1268",
+      "workspaceRoot": "/ws/runner",
+      "profile": "readonly",
+      "submitter": "submitter-1",
+      "issuer": "dispatcher-a"
+    },
+    "allowedTools": ["get_playbook"],
+    "deniedTools": ["run_with_credentials"],
+    "crossDeck": "deck-b",
+    "foreignWorkspace": "/ws/other",
+    "editProfile": {
+      "issue": {
+        "label": "runner-1268-edit",
+        "defaultDeck": "deck-a",
+        "runId": "run-1268-edit",
+        "workspaceRoot": "/ws/runner-edit",
+        "profile": "edit",
+        "submitter": "submitter-1",
+        "issuer": "dispatcher-a"
+      },
+      "deniedTools": ["bind_workspace"],
+      "foreignWorkspace": "/ws/other-evil"
+    },
+    "renewal": {
+      "wrongIssuer": "dispatcher-b",
+      "renewAfterMs": 240000,
+      "expireAfterMs": 360000
+    },
+    "legacy": {
+      "label": "legacy-1268",
+      "defaultDeck": "deck-a"
+    }
+  }
+}

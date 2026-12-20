@@ -30,6 +30,7 @@ import { resolveLiveDisplayStaleMs } from './scope/live-display-registry';
 import {
   ClientGrantStore,
   RUNNER_GRANT_CREDENTIAL_TOOLS,
+  RUNNER_GRANT_WORKSPACE_TOOLS,
   parseGrantToken,
   principalAllowsDeck,
   resolveGrantDeck,
@@ -314,8 +315,13 @@ function readBearerToken(req: Request): string | null {
  * NOT-1268: why `toolName` is outside a runner grant's scope, or null when
  * the grant may call it. Fail closed in layers: credential tools are
  * denied for every runner grant (an explicit allowlist cannot re-enable
- * them), then the grant's own allowlist when present, then the bound
- * worker profile. Legacy agent grants carry no profile and are untouched.
+ * them), then workspace-rebinding tools — `bind_workspace` accepts an
+ * arbitrary `workspaceRoot` and rewrites the live session binding (with
+ * stub synchronization), so it is denied for every runner grant even
+ * though the `edit` worker profile allows it for local worker sessions;
+ * the grant's workspace is bound immutably at issuance. Then the grant's
+ * own allowlist when present, then the bound worker profile. Legacy
+ * agent grants carry no profile and are untouched.
  */
 function runnerGrantToolDenial(
   scope: { profile?: RunToolsProfile | string | null; allowedTools?: string[] | null },
@@ -327,6 +333,9 @@ function runnerGrantToolDenial(
   }
   if (RUNNER_GRANT_CREDENTIAL_TOOLS.includes(toolName)) {
     return `Tool "${toolName}" is a credential tool and is never available to a runner grant`;
+  }
+  if (RUNNER_GRANT_WORKSPACE_TOOLS.includes(toolName)) {
+    return `Tool "${toolName}" rebinds a session workspace and is never available to a runner grant`;
   }
   if (scope.allowedTools && !scope.allowedTools.includes(toolName)) {
     return `Tool "${toolName}" is not in this runner grant's allowlist`;
@@ -2723,6 +2732,31 @@ export class AgentDeckMCPServer {
       this.sendOutOfScope(res);
       return false;
     }
+    // NOT-1268: the live session binding itself must still sit on the
+    // grant-bound workspace — a presented-header check alone is not
+    // enough, because a call that rewrote the binding (e.g. a prior
+    // `bind_workspace`) would then pass headerless follow-ups forever.
+    // A moved binding is restored to the bound workspace and the request
+    // denied; `bind_workspace` is additionally denied outright above.
+    if (principal.workspaceRoot) {
+      const liveWorkspace = this.sessionBinding.getBinding(sessionId).workspaceRoot;
+      if (liveWorkspace && path.resolve(liveWorkspace) !== path.resolve(principal.workspaceRoot)) {
+        this.sessionBinding.setWorkspace(sessionId, principal.workspaceRoot);
+        this.getAuditStore()?.append({
+          actor: principal.grantId as AuditActor,
+          event: 'deck.selection_denied',
+          targetId: auditDeckTarget(boundDeck ?? ''),
+          outcome: 'denied',
+          reasonCode: 'workspace_mismatch',
+        });
+        console.warn(
+          '[agent-deck] Grant follow-up workspace binding denied (transport kept):',
+          `grantId=${principal.grantId}`,
+        );
+        this.sendOutOfScope(res);
+        return false;
+      }
+    }
     // NOT-1268: runner-grant tool scope is enforced here, before the
     // transport sees the call — a denied credential or out-of-profile tool
     // is never delivered, elicited, or recorded as a payload. Allowed
@@ -2754,9 +2788,16 @@ export class AgentDeckMCPServer {
         return false;
       }
     }
-    const workspaceRoot = readWorkspaceRootHeader(req);
-    if (workspaceRoot) {
-      this.sessionBinding.setWorkspace(sessionId, workspaceRoot);
+    // NOT-1268: a runner session's workspace is the grant-bound one —
+    // force it on every follow-up instead of adopting the presented
+    // header, so no headerless or tool-driven drift can stick.
+    if (principal.workspaceRoot) {
+      this.sessionBinding.setWorkspace(sessionId, principal.workspaceRoot);
+    } else {
+      const workspaceRoot = readWorkspaceRootHeader(req);
+      if (workspaceRoot) {
+        this.sessionBinding.setWorkspace(sessionId, workspaceRoot);
+      }
     }
     const followUpCorrelation = readCorrelationIdHeader(req);
     if (followUpCorrelation) {

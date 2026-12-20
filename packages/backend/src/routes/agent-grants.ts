@@ -1,11 +1,20 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
+import { resolveAgentDeckHome } from '@agent-deck/shared';
+
+import { readRunMeta, runPaths } from '../agent-run/records';
 import {
+  DEFAULT_DISPATCHER_ID,
+  JOB_GRANT_DISPATCHER_HEADER,
+  JOB_GRANT_OWNER_ISSUER,
   RUNNER_GRANT_PROFILES,
+  isValidJobGrantIdentity,
   type ClientGrantStore,
   type RunnerGrantProfile,
 } from '../auth/client-grants';
+import { parseBearerToken } from '../lib/http-auth';
 import { resolveDeckRef } from '../lib/deck-resolve';
+import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from '../trusted-session/admin-secret';
 
 /**
  * NOT-318: owner-only per-agent remote grant issuance.
@@ -39,7 +48,67 @@ type CreateGrantBody = {
   submitter?: string;
   /** Explicit per-grant tool allowlist (runner grants only). */
   allowedTools?: string[];
+  /**
+   * NOT-1267 v1: issuer is never request data. Supplying it is rejected —
+   * the issuer is derived from the caller's authenticated credential
+   * (`resolveRunnerIssuer`), so no dashboard caller can claim another
+   * dispatcher's identity (or renew under one) by naming it in the body.
+   */
+  issuer?: unknown;
 };
+
+/**
+ * NOT-1267 v1: derive the runner-grant issuer from the authenticated
+ * caller, never from request data. This route is dashboard-gated (owner
+ * cookie or admin-secret bearer — see the route-policy registry); the two
+ * credentials mint different issuers:
+ * - admin-secret bearer = the local trusted-writer dispatcher. Its
+ *   identity is the `x-agent-deck-dispatcher-id` header when slug-valid,
+ *   else `local-dispatcher`. The header is only honored because the
+ *   bearer was verified against the box admin secret first.
+ * - anything else that reached this dashboard-gated handler authenticated
+ *   as the owner (dashboard cookie) and issues as `owner`.
+ */
+export async function resolveRunnerIssuer(request: FastifyRequest): Promise<string> {
+  const bearer = parseBearerToken(request);
+  if (bearer) {
+    const expected = await readAdminSecretFromEnvOrFile();
+    if (expected && verifyAdminSecret(bearer, expected)) {
+      const header = request.headers[JOB_GRANT_DISPATCHER_HEADER];
+      const named = typeof header === 'string' ? header.trim() : '';
+      return isValidJobGrantIdentity(named) ? named : DEFAULT_DISPATCHER_ID;
+    }
+  }
+  return JOB_GRANT_OWNER_ISSUER;
+}
+
+/** True when the caller tried to supply the (derived-only) issuer in the body. */
+function bodySuppliesIssuer(value: unknown): boolean {
+  return value !== undefined && value !== null && String(value).trim() !== '';
+}
+
+/**
+ * NOT-1267 v1 submitter check: the submitter is asserted by the
+ * authenticated dispatcher, and slug-validated. When `runId` names a
+ * local run record whose submitting session is recorded, the asserted
+ * submitter must agree with that record — a dispatcher cannot bind a
+ * local run to a different submitter. Runner grants independent of
+ * local runs have no record; there the authenticated dispatcher's
+ * assertion (admin-secret or owner credential) is the authority.
+ */
+function submitterAgreesWithRunRecord(runId: string, submitter: string): boolean {
+  try {
+    const { metaPath } = runPaths(resolveAgentDeckHome(), runId);
+    const read = readRunMeta(metaPath);
+    if (!read.ok) {
+      return true;
+    }
+    const recorded = read.meta.startedBySessionId?.trim();
+    return !recorded || recorded === submitter;
+  } catch {
+    return true;
+  }
+}
 
 export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
   const grants = grantStoreOf(fastify);
@@ -100,6 +169,14 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
     // submitter/dispatcher binding is required — partial scope fails
     // closed instead of minting an unscoped grant.
     if (wantsRunner) {
+      // NOT-1267 v1: the issuer comes from the caller's authenticated
+      // credential (admin-secret dispatcher or owner dashboard). A body
+      // `issuer` is spoofable request data and is refused outright.
+      if (bodySuppliesIssuer(request.body?.issuer)) {
+        return reply
+          .status(400)
+          .send({ success: false, error: 'issuer is derived from the authenticated dispatcher and must not be supplied' });
+      }
       if (!runId?.trim()) {
         return reply.status(400).send({ success: false, error: 'runId required for a runner grant' });
       }
@@ -108,6 +185,12 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       }
       if (!submitter?.trim()) {
         return reply.status(400).send({ success: false, error: 'submitter required for a runner grant' });
+      }
+      if (!isValidJobGrantIdentity(submitter)) {
+        return reply.status(400).send({ success: false, error: 'submitter must be a dispatcher identity slug' });
+      }
+      if (!submitterAgreesWithRunRecord(runId.trim(), submitter.trim())) {
+        return reply.status(403).send({ success: false, error: 'submitter does not match the run record' });
       }
       if (!profile || !(RUNNER_GRANT_PROFILES as readonly string[]).includes(profile)) {
         return reply.status(400).send({ success: false, error: 'profile must be readonly or edit' });
@@ -119,6 +202,7 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         return reply.status(400).send({ success: false, error: 'allowedTools must be an array of tool names' });
       }
 
+      const issuer = await resolveRunnerIssuer(request);
       const issuedRunner = grants.issueRunnerGrant({
         label: label.trim(),
         defaultDeck: resolvedDefault.id,
@@ -127,7 +211,7 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         workspaceRoot: workspaceRoot.trim(),
         profile: profile as RunnerGrantProfile,
         submitter: submitter.trim(),
-        issuer: 'owner',
+        issuer,
         ...(allowedTools ? { allowedTools } : {}),
       });
 
@@ -268,12 +352,17 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
     return reply.send({ success: true, data: { revoked: true, sessionsRevoked } });
   });
 
-  // NOT-1268: issuer renewal. Only the grant's issuer may renew (the
-  // dashboard caller renews owner-issued grants by presenting 'owner', or
-  // an explicit issuer in the body); a wrong issuer, a revoked grant, or
-  // an already-expired grant is rejected without minting anything. A
-  // successful renewal rotates the secret — the new token appears in this
-  // response only, and the previous bearer stops working immediately.
+  // NOT-1267 v1/NOT-1268: issuer renewal. Only the grant's issuer may
+  // renew, and the issuer is the caller's authenticated identity —
+  // derived by `resolveRunnerIssuer` from its credential (admin-secret
+  // dispatcher header or owner dashboard), never from the request body.
+  // A body `issuer` is refused outright, so no dashboard caller can claim
+  // the stored issuer string. Renewal is runner-only: legacy agent grants
+  // keep their lifetime semantics and are refused without rotation. A
+  // wrong issuer, a revoked grant, or an already-expired grant is
+  // rejected without minting anything. A successful renewal rotates the
+  // secret — the new token appears in this response only, and the
+  // previous bearer stops working immediately.
   fastify.post<{ Params: { id: string }; Body: { issuer?: unknown } }>(
     '/agent-grants/:id/renew',
     async (request, reply) => {
@@ -281,14 +370,19 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       if (!id) {
         return reply.status(400).send({ success: false, error: 'id required' });
       }
-      const presentedIssuer =
-        typeof request.body?.issuer === 'string' && request.body.issuer.trim()
-          ? request.body.issuer.trim()
-          : 'owner';
+      if (bodySuppliesIssuer(request.body?.issuer)) {
+        return reply
+          .status(400)
+          .send({ success: false, error: 'issuer is derived from the authenticated dispatcher and must not be supplied' });
+      }
+      const presentedIssuer = await resolveRunnerIssuer(request);
       const renewed = grants.renewGrant(id, presentedIssuer);
       if (!renewed.ok) {
         if (renewed.reason === 'unknown') {
           return reply.status(404).send({ success: false, error: 'Grant not found' });
+        }
+        if (renewed.reason === 'not_runner') {
+          return reply.status(409).send({ success: false, error: 'Only runner grants can be renewed' });
         }
         if (renewed.reason === 'wrong_issuer') {
           return reply.status(403).send({ success: false, error: 'Only the issuer may renew this grant' });
@@ -306,8 +400,8 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         outcome: 'succeeded',
         reasonCode: null,
       });
-      // Log the renewal by id only — the rotated bearer is never logged.
-      fastify.log.info({ grantId: id }, 'agent grant renewed');
+      // Log the renewal by id + authenticated issuer only — never the bearer.
+      fastify.log.info({ grantId: id, issuer: presentedIssuer }, 'agent grant renewed');
 
       return reply.header('Cache-Control', 'no-store').send({
         success: true,
