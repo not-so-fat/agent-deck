@@ -214,6 +214,7 @@ describe('grant principal deck resolution (NOT-318)', () => {
   const grant = (allowedDecks: string[], defaultDeck = 'deck-a'): Extract<ClientPrincipal, { kind: 'grant' }> => ({
     kind: 'grant',
     grantId: 'ag_test',
+    grantKind: 'agent',
     label: 'test',
     defaultDeck,
     allowedDecks,
