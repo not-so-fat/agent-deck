@@ -29,6 +29,7 @@ import { resolveDatabasePath } from './lib/paths';
 import { resolveLiveDisplayStaleMs } from './scope/live-display-registry';
 import {
   ClientGrantStore,
+  RUNNER_GRANT_CREDENTIAL_TOOLS,
   parseGrantToken,
   principalAllowsDeck,
   resolveGrantDeck,
@@ -307,6 +308,60 @@ function readBearerToken(req: Request): string | null {
   const match = /^Bearer (.+)$/.exec(header.trim());
   const token = match?.[1]?.trim();
   return token || null;
+}
+
+/**
+ * NOT-1268: why `toolName` is outside a runner grant's scope, or null when
+ * the grant may call it. Fail closed in layers: credential tools are
+ * denied for every runner grant (an explicit allowlist cannot re-enable
+ * them), then the grant's own allowlist when present, then the bound
+ * worker profile. Legacy agent grants carry no profile and are untouched.
+ */
+function runnerGrantToolDenial(
+  scope: { profile?: RunToolsProfile | string | null; allowedTools?: string[] | null },
+  toolName: string,
+): string | null {
+  const profile = scope.profile;
+  if (!profile) {
+    return null;
+  }
+  if (RUNNER_GRANT_CREDENTIAL_TOOLS.includes(toolName)) {
+    return `Tool "${toolName}" is a credential tool and is never available to a runner grant`;
+  }
+  if (scope.allowedTools && !scope.allowedTools.includes(toolName)) {
+    return `Tool "${toolName}" is not in this runner grant's allowlist`;
+  }
+  return mcpToolDenialReason(profile as RunToolsProfile, toolName);
+}
+
+/** NOT-1268: tool names across a single or batched JSON-RPC `tools/call` body. */
+function readToolsCallNames(body: unknown): string[] {
+  const messages = Array.isArray(body) ? body : [body];
+  const names: string[] = [];
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') {
+      continue;
+    }
+    const record = message as { method?: unknown; params?: { name?: unknown } };
+    if (record.method === 'tools/call' && typeof record.params?.name === 'string') {
+      names.push(record.params.name);
+    }
+  }
+  return names;
+}
+
+/** NOT-1268: scalar JSON-RPC id of a single (non-batched) request, else null. */
+function readJsonRpcId(body: unknown): string | number | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return null;
+  }
+  const id = (body as { id?: unknown }).id;
+  return typeof id === 'string' || typeof id === 'number' ? id : null;
+}
+
+/** Audit/log-safe tool name: registered names only, never raw request text. */
+function auditToolTarget(toolName: string): string {
+  return /^[a-z][a-z0-9_]*$/.test(toolName) ? toolName : 'invalid-tool-name';
 }
 
 /**
@@ -972,6 +1027,46 @@ export class AgentDeckMCPServer {
   }
 
   /**
+   * NOT-669/NOT-1268: the `readonly` profile's per-call gate for
+   * `call_service_tool` — only a target service tool annotated
+   * `readOnlyHint: true` may run. Shared by worker-token sessions and
+   * runner-grant sessions, which carry the same profile semantics.
+   */
+  private async checkReadOnlyAnnotatedServiceTool(
+    sessionId: string,
+    profile: RunToolsProfile,
+    args: readonly unknown[],
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const input = (args[0] ?? {}) as { serviceId?: unknown; toolName?: unknown };
+    const serviceId = typeof input.serviceId === 'string' ? input.serviceId : '';
+    const toolName = typeof input.toolName === 'string' ? input.toolName : '';
+    if (!serviceId || !toolName) {
+      return { ok: false, reason: `Tool "call_service_tool" needs a serviceId and toolName under worker profile "${profile}"` };
+    }
+    let tools: Array<{ name?: unknown; annotations?: { readOnlyHint?: unknown } | null }>;
+    try {
+      tools = (await this.callBackendAPI(
+        `/api/services/${encodeURIComponent(serviceId)}/tools`,
+        {},
+        sessionId,
+      )) as Array<{ name?: unknown; annotations?: { readOnlyHint?: unknown } | null }>;
+    } catch {
+      return {
+        ok: false,
+        reason: `Tool "call_service_tool" for "${toolName}" is not allowed for worker profile "${profile}": the service tool list is unavailable`,
+      };
+    }
+    const target = (Array.isArray(tools) ? tools : []).find((tool) => tool?.name === toolName);
+    if (target?.annotations?.readOnlyHint !== true) {
+      return {
+        ok: false,
+        reason: `Tool "call_service_tool" for "${toolName}" is not allowed for worker profile "${profile}": the target service tool is not annotated readOnlyHint`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /**
    * NOT-669: enforce a worker session's effective profile on one tool call,
    * before the handler runs — so a denied call never elicits, never opens a
    * pending approval, and never reaches the backend (except the read-only
@@ -990,32 +1085,7 @@ export class AgentDeckMCPServer {
       return { ok: false, reason: denialReason };
     }
     if (name === 'call_service_tool' && WORKER_PROFILES[profile].mcpCallServiceTool === 'read-only-annotated') {
-      const input = (args[0] ?? {}) as { serviceId?: unknown; toolName?: unknown };
-      const serviceId = typeof input.serviceId === 'string' ? input.serviceId : '';
-      const toolName = typeof input.toolName === 'string' ? input.toolName : '';
-      if (!serviceId || !toolName) {
-        return { ok: false, reason: `Tool "call_service_tool" needs a serviceId and toolName under worker profile "${profile}"` };
-      }
-      let tools: Array<{ name?: unknown; annotations?: { readOnlyHint?: unknown } | null }>;
-      try {
-        tools = (await this.callBackendAPI(
-          `/api/services/${encodeURIComponent(serviceId)}/tools`,
-          {},
-          sessionId,
-        )) as Array<{ name?: unknown; annotations?: { readOnlyHint?: unknown } | null }>;
-      } catch {
-        return {
-          ok: false,
-          reason: `Tool "call_service_tool" for "${toolName}" is not allowed for worker profile "${profile}": the service tool list is unavailable`,
-        };
-      }
-      const target = (Array.isArray(tools) ? tools : []).find((tool) => tool?.name === toolName);
-      if (target?.annotations?.readOnlyHint !== true) {
-        return {
-          ok: false,
-          reason: `Tool "call_service_tool" for "${toolName}" is not allowed for worker profile "${profile}": the target service tool is not annotated readOnlyHint`,
-        };
-      }
+      return this.checkReadOnlyAnnotatedServiceTool(sessionId, profile, args);
     }
     return { ok: true };
   }
@@ -1089,23 +1159,55 @@ export class AgentDeckMCPServer {
       this.shortTtlProtectedSessions.add(sessionId);
     }
     const worker = this.sessionBinding.getWorkerSession(sessionId);
-    if (!worker) {
-      return handler(...args);
+    if (worker) {
+      const verdict = await this.checkWorkerToolCall(sessionId, worker, name, args);
+      if (verdict.ok) {
+        return handler(...args);
+      }
+      this.recordWorkerDenial(worker, name, verdict.reason);
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({ code: 'PROFILE_DENIED', profile: worker.profile, tool: name, reason: verdict.reason }),
+          },
+        ],
+        isError: true,
+      };
     }
-    const verdict = await this.checkWorkerToolCall(sessionId, worker, name, args);
-    if (verdict.ok) {
-      return handler(...args);
+    // NOT-1268 defense in depth: a runner-grant session is profile-gated
+    // here too, so no registration path can bypass the transport-level
+    // follow-up check. Denials are audited by grant id + tool name only.
+    const runnerScope = this.sessionBinding.getGrantScope(sessionId);
+    if (runnerScope?.profile) {
+      const profile = runnerScope.profile;
+      let denial = runnerGrantToolDenial(runnerScope, name);
+      if (!denial && name === 'call_service_tool' && WORKER_PROFILES[profile].mcpCallServiceTool === 'read-only-annotated') {
+        const verdict = await this.checkReadOnlyAnnotatedServiceTool(sessionId, profile, args);
+        if (!verdict.ok) {
+          denial = verdict.reason;
+        }
+      }
+      if (denial) {
+        this.getAuditStore()?.append({
+          actor: runnerScope.grantId as AuditActor,
+          event: 'grant.tool_denied',
+          targetId: auditToolTarget(name),
+          outcome: 'denied',
+          reasonCode: 'profile_denied',
+        });
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: JSON.stringify({ code: 'PROFILE_DENIED', profile, tool: name, reason: denial }),
+            },
+          ],
+          isError: true,
+        };
+      }
     }
-    this.recordWorkerDenial(worker, name, verdict.reason);
-    return {
-      content: [
-        {
-          type: 'text' as const,
-          text: JSON.stringify({ code: 'PROFILE_DENIED', profile: worker.profile, tool: name, reason: verdict.reason }),
-        },
-      ],
-      isError: true,
-    };
+    return handler(...args);
   }
 
   /**
@@ -2513,7 +2615,10 @@ export class AgentDeckMCPServer {
     data: NonNullable<LaunchConnectResponseBody['data']>,
   ): void {
     const existing = this.sessionBinding.getBinding(sessionId);
+    // NOT-1268: a runner grant's bound workspace wins over anything the
+    // request presents — the session can only ever serve that workspace.
     const workspaceRoot =
+      principal.workspaceRoot ??
       readWorkspaceRootHeader(req) ??
       existing.workspaceRoot ??
       (process.env.AGENT_DECK_WORKSPACE?.trim() || undefined);
@@ -2527,6 +2632,9 @@ export class AgentDeckMCPServer {
       deckId: data.deckId,
       workspaceRoot,
       mode: data.mode,
+      runId: principal.runId ?? null,
+      profile: principal.profile ?? null,
+      allowedTools: principal.allowedTools ?? null,
     });
 
     const correlationId = readCorrelationIdHeader(req);
@@ -2595,6 +2703,56 @@ export class AgentDeckMCPServer {
       );
       this.sendOutOfScope(res);
       return false;
+    }
+    // NOT-1268: a runner grant serves only its bound workspace. A presented
+    // workspace outside the binding is denied like an out-of-scope deck,
+    // and the session binding is left untouched.
+    const presentedWorkspace = readWorkspaceRootHeader(req);
+    if (principal.workspaceRoot && presentedWorkspace && presentedWorkspace !== principal.workspaceRoot) {
+      this.getAuditStore()?.append({
+        actor: principal.grantId as AuditActor,
+        event: 'deck.selection_denied',
+        targetId: auditDeckTarget(boundDeck ?? ''),
+        outcome: 'denied',
+        reasonCode: 'workspace_mismatch',
+      });
+      console.warn(
+        '[agent-deck] Grant follow-up workspace denied (transport kept):',
+        `grantId=${principal.grantId}`,
+      );
+      this.sendOutOfScope(res);
+      return false;
+    }
+    // NOT-1268: runner-grant tool scope is enforced here, before the
+    // transport sees the call — a denied credential or out-of-profile tool
+    // is never delivered, elicited, or recorded as a payload. Allowed
+    // calls (e.g. `get_playbook` on the bound deck, with no local Deck
+    // process/pid behind the session) proceed untouched.
+    if (principal.profile) {
+      for (const toolName of readToolsCallNames(req.body)) {
+        const denial = runnerGrantToolDenial(principal, toolName);
+        if (!denial) {
+          continue;
+        }
+        this.getAuditStore()?.append({
+          actor: principal.grantId as AuditActor,
+          event: 'grant.tool_denied',
+          targetId: auditToolTarget(toolName),
+          outcome: 'denied',
+          reasonCode: 'profile_denied',
+        });
+        console.warn(
+          '[agent-deck] Runner grant tool denied (transport kept):',
+          `grantId=${principal.grantId}`,
+          `tool=${auditToolTarget(toolName)}`,
+        );
+        res.status(403).json({
+          jsonrpc: '2.0',
+          error: { code: -32001, message: 'PROFILE_DENIED' },
+          id: readJsonRpcId(req.body),
+        });
+        return false;
+      }
     }
     const workspaceRoot = readWorkspaceRootHeader(req);
     if (workspaceRoot) {
@@ -3102,6 +3260,24 @@ export class AgentDeckMCPServer {
       });
       console.warn(
         '[agent-deck] Grant initialize deck denied (no session created):',
+        `grantId=${principal.grantId}`,
+      );
+      this.sendOutOfScope(res);
+      return;
+    }
+    // NOT-1268: a runner grant presented with a workspace outside its
+    // binding never reaches deck connect — no backend session is created.
+    const presentedWorkspace = readWorkspaceRootHeader(req);
+    if (principal.workspaceRoot && presentedWorkspace && presentedWorkspace !== principal.workspaceRoot) {
+      this.getAuditStore()?.append({
+        actor: principal.grantId as AuditActor,
+        event: 'deck.selection_denied',
+        targetId: auditDeckTarget(deckId),
+        outcome: 'denied',
+        reasonCode: 'workspace_mismatch',
+      });
+      console.warn(
+        '[agent-deck] Grant initialize workspace denied (no session created):',
         `grantId=${principal.grantId}`,
       );
       this.sendOutOfScope(res);

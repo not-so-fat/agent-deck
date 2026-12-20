@@ -31,6 +31,32 @@ export const GRANT_VERIFIER_VERSION = 'v1';
 /** Single-installation owner principal for V1. */
 export const OWNER_INSTALLATION_ID = 'owner';
 
+/**
+ * NOT-1268: runner grants are scoped, short-lived, and renewable by their
+ * issuer. A runner grant binds one run, one workspace, and one
+ * owner-approved worker profile to an opaque bearer that lives five
+ * minutes per issuance/renewal. Legacy agent grants (`grantKind: 'agent'`)
+ * keep their previous semantics and carry null runner fields.
+ */
+export const RUNNER_GRANT_TTL_MS = 5 * 60_000;
+export const RUNNER_GRANT_KIND = 'runner';
+export const AGENT_GRANT_KIND = 'agent';
+/** Mirrors `RunToolsProfile` (agent-run/profiles.ts) without a runtime import. */
+export type RunnerGrantProfile = 'readonly' | 'edit';
+export const RUNNER_GRANT_PROFILES: readonly RunnerGrantProfile[] = ['readonly', 'edit'];
+
+/**
+ * Credential tools a runner grant can never use, whatever its profile or
+ * explicit allowlist says: owner-approved credential execution and the
+ * deprecated credential deck-card mutators (which link/unlink deck
+ * credentials). Metadata-only credential listing stays profile-gated.
+ */
+export const RUNNER_GRANT_CREDENTIAL_TOOLS: readonly string[] = [
+  'run_with_credentials',
+  'add_credential_to_bound_deck',
+  'remove_credential_from_bound_deck',
+];
+
 /** Unified authorization principal for one MCP session. */
 export type ClientPrincipal =
   | { kind: 'local' }
@@ -40,6 +66,14 @@ export type ClientPrincipal =
       label: string;
       defaultDeck: string;
       allowedDecks: string[];
+      /** NOT-1268 runner binding; absent/null on legacy agent grants. */
+      runId?: string | null;
+      workspaceRoot?: string | null;
+      profile?: RunnerGrantProfile | null;
+      submitter?: string | null;
+      issuer?: string | null;
+      /** Explicit tool allowlist; null = the bound profile decides. */
+      allowedTools?: string[] | null;
     };
 
 /**
@@ -69,6 +103,15 @@ export type ClientGrant = {
   expiresAt: string | null;
   revokedAt: string | null;
   lastUsedAt: string | null;
+  /** NOT-1268: 'runner' for scoped run grants, 'agent' for legacy grants. */
+  grantKind: string;
+  /** NOT-1268 runner binding (null on legacy agent grants). */
+  runId: string | null;
+  workspaceRoot: string | null;
+  profile: RunnerGrantProfile | null;
+  submitter: string | null;
+  issuer: string | null;
+  allowedTools: string[] | null;
 };
 
 /** Owner-visible grant view: metadata only, never the persisted verifier. */
@@ -95,11 +138,18 @@ type GrantRow = {
   expires_at: string | null;
   revoked_at: string | null;
   last_used_at: string | null;
+  grant_kind: string | null;
+  run_id: string | null;
+  workspace_root: string | null;
+  profile: string | null;
+  submitter: string | null;
+  issuer: string | null;
+  allowed_tools: string | null;
 };
 
-function nowIso(): string {
-  return new Date().toISOString();
-}
+const GRANT_COLUMNS = `id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
+  finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at,
+  grant_kind, run_id, workspace_root, profile, submitter, issuer, allowed_tools`;
 
 function hashSecret(secret: string): string {
   return createHash('sha256').update(secret, 'utf8').digest('hex');
@@ -162,14 +212,48 @@ export type IssueGrantInput = {
   finalizationEnabled?: boolean;
   expiresAt?: string | null;
   installationId?: string;
+  /** NOT-1268: who issued this grant (renewal must present the same issuer). */
+  issuer?: string;
 };
+
+/**
+ * NOT-1268: input for a scoped runner grant. Every field is required and
+ * checked at issuance: the run and workspace the bearer binds, the
+ * owner-approved worker profile it may exercise, who submitted the run,
+ * and which locally-authenticated dispatcher issued it. Issuance fails
+ * closed — a missing binding throws instead of minting an unscoped grant.
+ */
+export type IssueRunnerGrantInput = {
+  label: string;
+  defaultDeck: string;
+  allowedDecks?: string[];
+  runId: string;
+  workspaceRoot: string;
+  profile: RunnerGrantProfile;
+  submitter: string;
+  issuer: string;
+  /** Explicit per-grant tool allowlist; omitted = the profile decides. */
+  allowedTools?: string[];
+  installationId?: string;
+};
+
+/** NOT-1268: outcome of an issuer renewal attempt. */
+export type RenewGrantResult =
+  | { ok: true; grant: ClientGrantPublic; token: string }
+  | { ok: false; reason: 'unknown' | 'wrong_issuer' | 'revoked' | 'expired' };
 
 export class ClientGrantStore {
   constructor(
     private readonly db: Database.Database,
     private readonly installationId: string = OWNER_INSTALLATION_ID,
+    /** Injectable clock (ms epoch) so expiry/renewal replay under fake time. */
+    private readonly now: () => number = Date.now,
   ) {
     this.ensureTables();
+  }
+
+  private nowIso(): string {
+    return new Date(this.now()).toISOString();
   }
 
   private ensureTables(): void {
@@ -199,6 +283,23 @@ export class ClientGrantStore {
     if (!columns.some((column) => column.name === 'finalization_enabled')) {
       this.db.exec(`ALTER TABLE agent_grants ADD COLUMN finalization_enabled INTEGER NOT NULL DEFAULT 0`);
     }
+    // NOT-1268: existing grants stay unscoped agent grants (null runner
+    // binding); only newly issued runner grants carry a run/workspace/
+    // profile/submitter/issuer binding.
+    const runnerColumns: Array<[string, string]> = [
+      ['grant_kind', `ALTER TABLE agent_grants ADD COLUMN grant_kind TEXT NOT NULL DEFAULT 'agent'`],
+      ['run_id', `ALTER TABLE agent_grants ADD COLUMN run_id TEXT`],
+      ['workspace_root', `ALTER TABLE agent_grants ADD COLUMN workspace_root TEXT`],
+      ['profile', `ALTER TABLE agent_grants ADD COLUMN profile TEXT`],
+      ['submitter', `ALTER TABLE agent_grants ADD COLUMN submitter TEXT`],
+      ['issuer', `ALTER TABLE agent_grants ADD COLUMN issuer TEXT`],
+      ['allowed_tools', `ALTER TABLE agent_grants ADD COLUMN allowed_tools TEXT`],
+    ];
+    for (const [name, ddl] of runnerColumns) {
+      if (!columns.some((column) => column.name === name)) {
+        this.db.exec(ddl);
+      }
+    }
   }
 
   /**
@@ -206,18 +307,9 @@ export class ClientGrantStore {
    * copy of the secret — persist nothing but the versioned verifier.
    */
   issueGrant(input: IssueGrantInput): IssuedGrant {
-    const label = input.label?.trim();
-    if (!label) {
-      throw new Error('label required');
-    }
-    const defaultDeck = input.defaultDeck?.trim();
-    if (!defaultDeck) {
-      throw new Error('defaultDeck required');
-    }
-    const allowed = [...new Set((input.allowedDecks ?? [defaultDeck]).map((d) => d.trim()).filter(Boolean))];
-    if (!allowed.includes(defaultDeck)) {
-      allowed.push(defaultDeck);
-    }
+    const label = requireTrimmed(input.label, 'label required');
+    const defaultDeck = requireTrimmed(input.defaultDeck, 'defaultDeck required');
+    const allowed = resolveAllowedDecks(defaultDeck, input.allowedDecks);
     if (input.expiresAt !== undefined && input.expiresAt !== null) {
       const ms = Date.parse(input.expiresAt);
       if (!Number.isFinite(ms)) {
@@ -225,28 +317,111 @@ export class ClientGrantStore {
       }
     }
 
+    return this.insertGrant({
+      label,
+      defaultDeck,
+      allowedDecks: allowed,
+      runsEnabled: input.runsEnabled ? 1 : 0,
+      finalizationEnabled: input.finalizationEnabled ? 1 : 0,
+      installationId: input.installationId ?? this.installationId,
+      expiresAt: input.expiresAt ?? null,
+      grantKind: AGENT_GRANT_KIND,
+      runId: null,
+      workspaceRoot: null,
+      profile: null,
+      submitter: null,
+      issuer: input.issuer?.trim() || OWNER_INSTALLATION_ID,
+      allowedTools: null,
+    });
+  }
+
+  /**
+   * NOT-1268: issue a scoped runner grant bound to one run, workspace, and
+   * owner-approved profile for five minutes. The dispatcher authenticates
+   * locally by presenting its issuer identity, which renewal re-checks;
+   * the run submitter is recorded on the grant. Runner grants never gain
+   * `start_run`/finalization authority here — the bound profile denies
+   * them at the MCP layer.
+   */
+  issueRunnerGrant(input: IssueRunnerGrantInput): IssuedGrant {
+    const label = requireTrimmed(input.label, 'label required');
+    const defaultDeck = requireTrimmed(input.defaultDeck, 'defaultDeck required');
+    const allowed = resolveAllowedDecks(defaultDeck, input.allowedDecks);
+    const runId = requireTrimmed(input.runId, 'runId required');
+    const workspaceRoot = requireTrimmed(input.workspaceRoot, 'workspaceRoot required');
+    const submitter = requireTrimmed(input.submitter, 'submitter required');
+    const issuer = requireTrimmed(input.issuer, 'issuer required');
+    if (!RUNNER_GRANT_PROFILES.includes(input.profile)) {
+      throw new Error('profile must be an owner-approved worker profile');
+    }
+    const allowedTools =
+      input.allowedTools === undefined
+        ? null
+        : [...new Set(input.allowedTools.map((tool) => tool.trim()).filter(Boolean))];
+
+    return this.insertGrant({
+      label,
+      defaultDeck,
+      allowedDecks: allowed,
+      runsEnabled: 0,
+      finalizationEnabled: 0,
+      installationId: input.installationId ?? this.installationId,
+      expiresAt: new Date(this.now() + RUNNER_GRANT_TTL_MS).toISOString(),
+      grantKind: RUNNER_GRANT_KIND,
+      runId,
+      workspaceRoot,
+      profile: input.profile,
+      submitter,
+      issuer,
+      allowedTools,
+    });
+  }
+
+  private insertGrant(row: {
+    label: string;
+    defaultDeck: string;
+    allowedDecks: string[];
+    runsEnabled: 0 | 1;
+    finalizationEnabled: 0 | 1;
+    installationId: string;
+    expiresAt: string | null;
+    grantKind: string;
+    runId: string | null;
+    workspaceRoot: string | null;
+    profile: RunnerGrantProfile | null;
+    submitter: string | null;
+    issuer: string;
+    allowedTools: string[] | null;
+  }): IssuedGrant {
     const id = `ag_${randomUUID()}`;
     const secret = randomBytes(32).toString('base64url');
-    const createdAt = nowIso();
     this.db
       .prepare(
         `INSERT INTO agent_grants
          (id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
-          finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+          finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at,
+          grant_kind, run_id, workspace_root, profile, submitter, issuer, allowed_tools)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
-        label,
+        row.label,
         GRANT_VERIFIER_VERSION,
         hashSecret(secret),
-        defaultDeck,
-        JSON.stringify(allowed),
-        input.runsEnabled ? 1 : 0,
-        input.finalizationEnabled ? 1 : 0,
-        input.installationId ?? this.installationId,
-        createdAt,
-        input.expiresAt ?? null,
+        row.defaultDeck,
+        JSON.stringify(row.allowedDecks),
+        row.runsEnabled,
+        row.finalizationEnabled,
+        row.installationId,
+        this.nowIso(),
+        row.expiresAt,
+        row.grantKind,
+        row.runId,
+        row.workspaceRoot,
+        row.profile,
+        row.submitter,
+        row.issuer,
+        row.allowedTools ? JSON.stringify(row.allowedTools) : null,
       );
     return {
       grant: this.getGrant(id)!,
@@ -254,24 +429,52 @@ export class ClientGrantStore {
     };
   }
 
+  /**
+   * NOT-1268: renew a grant before expiry, by its issuer only. A successful
+   * renewal rotates the secret (the previous bearer is rejected from that
+   * moment) and extends access by one runner TTL from now. Every failure —
+   * unknown id, wrong issuer, revoked, already expired — mints nothing and
+   * changes nothing, so a rejected renewal can never resurrect a grant.
+   */
+  renewGrant(id: string, presentedIssuer: string): RenewGrantResult {
+    const row = this.db
+      .prepare(`SELECT ${GRANT_COLUMNS} FROM agent_grants WHERE id = ?`)
+      .get(id) as GrantRow | undefined;
+    if (!row) {
+      return { ok: false, reason: 'unknown' };
+    }
+    const issuer = presentedIssuer?.trim() ?? '';
+    if (!issuer || issuer !== (row.issuer?.trim() || OWNER_INSTALLATION_ID)) {
+      return { ok: false, reason: 'wrong_issuer' };
+    }
+    if (row.revoked_at) {
+      return { ok: false, reason: 'revoked' };
+    }
+    if (row.expires_at && Date.parse(row.expires_at) <= this.now()) {
+      return { ok: false, reason: 'expired' };
+    }
+    const secret = randomBytes(32).toString('base64url');
+    const expiresAt = new Date(this.now() + RUNNER_GRANT_TTL_MS).toISOString();
+    this.db
+      .prepare(`UPDATE agent_grants SET secret_hash = ?, expires_at = ? WHERE id = ? AND revoked_at IS NULL`)
+      .run(hashSecret(secret), expiresAt, row.id);
+    return {
+      ok: true,
+      grant: this.getGrant(row.id)!,
+      token: `${GRANT_TOKEN_PREFIX}_${row.id}_${secret}`,
+    };
+  }
+
   getGrant(id: string): ClientGrantPublic | null {
     const row = this.db
-      .prepare(
-        `SELECT id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
-                finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at
-         FROM agent_grants WHERE id = ?`,
-      )
+      .prepare(`SELECT ${GRANT_COLUMNS} FROM agent_grants WHERE id = ?`)
       .get(id) as GrantRow | undefined;
     return row ? toPublicGrant(row) : null;
   }
 
   listGrants(): ClientGrantPublic[] {
     const rows = this.db
-      .prepare(
-        `SELECT id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
-                finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at
-         FROM agent_grants ORDER BY created_at ASC`,
-      )
+      .prepare(`SELECT ${GRANT_COLUMNS} FROM agent_grants ORDER BY created_at ASC`)
       .all() as GrantRow[];
     return rows.map(toPublicGrant);
   }
@@ -291,11 +494,7 @@ export class ClientGrantStore {
       return null;
     }
     const row = this.db
-      .prepare(
-        `SELECT id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
-                finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at
-         FROM agent_grants WHERE id = ?`,
-      )
+      .prepare(`SELECT ${GRANT_COLUMNS} FROM agent_grants WHERE id = ?`)
       .get(parsed.grantId) as GrantRow | undefined;
     if (!row) {
       dummyCompare();
@@ -307,12 +506,12 @@ export class ClientGrantStore {
     if (row.revoked_at) {
       return null;
     }
-    if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) {
+    if (row.expires_at && Date.parse(row.expires_at) <= this.now()) {
       return null;
     }
     this.db
       .prepare(`UPDATE agent_grants SET last_used_at = ? WHERE id = ?`)
-      .run(nowIso(), row.id);
+      .run(this.nowIso(), row.id);
     return {
       kind: 'grant',
       grantId: row.id,
@@ -321,6 +520,12 @@ export class ClientGrantStore {
       allowedDecks: parseAllowedDecks(row.allowed_decks),
       runsEnabled: row.runs_enabled === 1,
       finalizationEnabled: row.finalization_enabled === 1,
+      runId: row.run_id,
+      workspaceRoot: row.workspace_root,
+      profile: runnerProfileOf(row),
+      submitter: row.submitter,
+      issuer: row.issuer,
+      allowedTools: parseAllowedTools(row.allowed_tools),
     };
   }
 
@@ -350,9 +555,27 @@ export class ClientGrantStore {
   revokeGrant(id: string): boolean {
     const result = this.db
       .prepare(`UPDATE agent_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
-      .run(nowIso(), id);
+      .run(this.nowIso(), id);
     return result.changes > 0;
   }
+}
+
+function requireTrimmed(value: string | undefined, message: string): string {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    throw new Error(message);
+  }
+  return trimmed;
+}
+
+function resolveAllowedDecks(defaultDeck: string, allowedDecks: string[] | undefined): string[] {
+  const allowed = [
+    ...new Set((allowedDecks ?? [defaultDeck]).map((d) => d.trim()).filter(Boolean)),
+  ];
+  if (!allowed.includes(defaultDeck)) {
+    allowed.push(defaultDeck);
+  }
+  return allowed;
 }
 
 function toPublicGrant(row: GrantRow): ClientGrantPublic {
@@ -368,7 +591,19 @@ function toPublicGrant(row: GrantRow): ClientGrantPublic {
     expiresAt: row.expires_at,
     revokedAt: row.revoked_at,
     lastUsedAt: row.last_used_at,
+    grantKind: row.grant_kind ?? AGENT_GRANT_KIND,
+    runId: row.run_id,
+    workspaceRoot: row.workspace_root,
+    profile: runnerProfileOf(row),
+    submitter: row.submitter,
+    issuer: row.issuer,
+    allowedTools: parseAllowedTools(row.allowed_tools),
   };
+}
+
+/** Fail closed: only a stored owner-approved profile name survives. */
+function runnerProfileOf(row: GrantRow): RunnerGrantProfile | null {
+  return row.profile === 'readonly' || row.profile === 'edit' ? row.profile : null;
 }
 
 function parseAllowedDecks(raw: string): string[] {
@@ -377,6 +612,18 @@ function parseAllowedDecks(raw: string): string[] {
     return Array.isArray(parsed) ? parsed.filter((d): d is string => typeof d === 'string') : [];
   } catch {
     return [];
+  }
+}
+
+function parseAllowedTools(raw: string | null): string[] | null {
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((d): d is string => typeof d === 'string') : null;
+  } catch {
+    return null;
   }
 }
 

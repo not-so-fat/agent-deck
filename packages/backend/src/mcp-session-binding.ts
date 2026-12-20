@@ -47,6 +47,11 @@ export type GrantSessionScope = {
   label: string;
   defaultDeck: string;
   allowedDecks: string[];
+  /** NOT-1268 runner binding; absent on legacy agent-grant sessions. */
+  runId?: string;
+  workspaceRoot?: string;
+  profile?: RunToolsProfile;
+  allowedTools?: string[] | null;
 };
 
 /**
@@ -314,6 +319,10 @@ export class McpSessionBindingStore {
       deckId: string;
       workspaceRoot?: string;
       mode?: 'normal' | 'agent-admin';
+      /** NOT-1268 runner binding (runner grants only). */
+      runId?: string | null;
+      profile?: RunToolsProfile | null;
+      allowedTools?: string[] | null;
     },
   ): void {
     this.unassignedByMcp.delete(mcpSessionId);
@@ -325,6 +334,10 @@ export class McpSessionBindingStore {
       label: input.label,
       defaultDeck: input.defaultDeck,
       allowedDecks: [...input.allowedDecks],
+      ...(input.runId ? { runId: input.runId } : {}),
+      ...(input.runId && input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      ...(input.profile ? { profile: input.profile } : {}),
+      ...(input.allowedTools ? { allowedTools: [...input.allowedTools] } : {}),
     });
   }
 
@@ -334,7 +347,13 @@ export class McpSessionBindingStore {
 
   getGrantScope(mcpSessionId: string): GrantSessionScope | undefined {
     const scope = this.grantByMcp.get(mcpSessionId);
-    return scope ? { ...scope, allowedDecks: [...scope.allowedDecks] } : undefined;
+    return scope
+      ? {
+          ...scope,
+          allowedDecks: [...scope.allowedDecks],
+          ...(scope.allowedTools ? { allowedTools: [...scope.allowedTools] } : {}),
+        }
+      : undefined;
   }
 
   /**
@@ -352,6 +371,10 @@ export class McpSessionBindingStore {
         label: scope.label,
         defaultDeck: scope.defaultDeck,
         allowedDecks: [...scope.allowedDecks],
+        runId: scope.runId ?? null,
+        workspaceRoot: scope.workspaceRoot ?? null,
+        profile: scope.profile ?? null,
+        allowedTools: scope.allowedTools ? [...scope.allowedTools] : null,
       };
     }
     return { kind: 'local' };
