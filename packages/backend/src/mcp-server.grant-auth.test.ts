@@ -700,6 +700,24 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       finalizationEnabled: false,
     });
     expect(Date.parse(issued.grant.expiresAt!)).toBe(now + RUNNER_GRANT_TTL_MS);
+    // Single-deck binding: persisted allowlist is exactly the bound deck,
+    // an extra deck is refused at the store, and neither run capability
+    // can be enabled on a runner grant (store + authenticated principal).
+    expect(issued.grant.allowedDecks).toEqual([fx.issue.defaultDeck]);
+    expect(() =>
+      grantStore.issueRunnerGrant({
+        ...fx.issue,
+        label: 'extra-deck-runner',
+        allowedDecks: [fx.issue.defaultDeck, fx.crossDeck],
+      }),
+    ).toThrow(/single deck/);
+    expect(grantStore.setRunsEnabled(issued.grant.id, true)).toBe(false);
+    expect(grantStore.setFinalizationEnabled(issued.grant.id, true)).toBe(false);
+    expect(grantStore.authenticateToken(issued.token)).toMatchObject({
+      allowedDecks: [fx.issue.defaultDeck],
+      runsEnabled: false,
+      finalizationEnabled: false,
+    });
     expect(JSON.stringify(issued.grant)).not.toContain(issued.token);
     expect(JSON.stringify(issued.grant)).not.toContain(parseGrantToken(issued.token)!.secret);
 

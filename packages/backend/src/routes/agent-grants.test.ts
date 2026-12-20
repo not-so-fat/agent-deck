@@ -332,7 +332,7 @@ describe('owner-only agent grants (NOT-318)', () => {
     const savedSecret = process.env.AGENT_DECK_ADMIN_SECRET;
     process.env.AGENT_DECK_ADMIN_SECRET = adminSecret;
     try {
-      const { fastify, store, grants, deckA } = await buildApp();
+      const { fastify, store, grants, deckA, deckB } = await buildApp();
       const ownerAuth = dashboardAuthHeaders(store);
       const dispatcherAuth = {
         authorization: `Bearer ${adminSecret}`,
@@ -364,6 +364,52 @@ describe('owner-only agent grants (NOT-318)', () => {
       });
       const runnerGrantId = issuedBody.data.grant.id as string;
       const runnerToken = issuedBody.data.token as string;
+      // Single-deck binding: the persisted allowlist is exactly the
+      // default deck, and both run capabilities stay off.
+      expect(issuedBody.data.grant.allowedDecks).toEqual([deckA.id]);
+      expect(issuedBody.data.grant).toMatchObject({ runsEnabled: false, finalizationEnabled: false });
+
+      // An extra deck in allowedDecks is rejected at issuance (400), never
+      // persisted for the bearer to switch to later; the store throws on
+      // the same input as defense in depth. Exactly-the-default is fine.
+      const extraDeck = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, label: 'extra-deck-runner', runId: 'run-extra-deck-1268', allowedDecks: [deckA.id, deckB.id] },
+      });
+      expect(extraDeck.statusCode).toBe(400);
+      expect(grants.listGrants().some((grant) => grant.label === 'extra-deck-runner')).toBe(false);
+      expect(() =>
+        grants.issueRunnerGrant({
+          label: 'store-extra-deck',
+          defaultDeck: deckA.id,
+          allowedDecks: [deckA.id, deckB.id],
+          runId: 'run-store-extra',
+          workspaceRoot: '/ws/runner',
+          profile: 'edit',
+          submitter: 'submitter-1',
+          issuer: 'dispatcher-a',
+        }),
+      ).toThrow(/single deck/);
+      const singleDeck = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, label: 'single-deck-runner', runId: 'run-single-deck-1268', allowedDecks: [deckA.id] },
+      });
+      expect(singleDeck.statusCode).toBe(201);
+      expect(singleDeck.json().data.grant.allowedDecks).toEqual([deckA.id]);
+
+      // Runs/finalization cannot be enabled at runner issuance either.
+      const runsAtIssue = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, label: 'runs-at-issue', runId: 'run-runs-issue-1268', runsEnabled: true },
+      });
+      expect(runsAtIssue.statusCode).toBe(400);
+      expect(grants.listGrants().some((grant) => grant.label === 'runs-at-issue')).toBe(false);
 
       // A body-supplied issuer is refused on issuance and renewal alike:
       // the stored issuer string is never the caller's proof of identity.
@@ -401,6 +447,37 @@ describe('owner-only agent grants (NOT-318)', () => {
       expect(grants.authenticateToken(runnerToken)).toBeNull();
       expect(grants.authenticateToken(renewed.json().data.token)).not.toBeNull();
       expect(JSON.stringify(renewed.json().data.grant)).not.toContain(renewed.json().data.token);
+
+      // The legacy capabilities endpoint cannot turn this scoped runner
+      // grant into a general run grant: every mutation is rejected (409)
+      // for runner grants, and the store refuses to enable either flag —
+      // so the bearer can never present on /api/agent-runs (which requires
+      // runsEnabled) with a caller-supplied run/cwd/profile.
+      for (const payload of [
+        { runsEnabled: true },
+        { finalizationEnabled: true },
+        { runsEnabled: false },
+      ]) {
+        const capabilityMutation = await fastify.inject({
+          method: 'PUT',
+          url: `/api/agent-grants/${runnerGrantId}/capabilities`,
+          headers: ownerAuth,
+          payload,
+        });
+        expect(capabilityMutation.statusCode).toBe(409);
+      }
+      expect(grants.setRunsEnabled(runnerGrantId, true)).toBe(false);
+      expect(grants.setFinalizationEnabled(runnerGrantId, true)).toBe(false);
+      expect(grants.getGrant(runnerGrantId)).toMatchObject({
+        allowedDecks: [deckA.id],
+        runsEnabled: false,
+        finalizationEnabled: false,
+      });
+      expect(grants.authenticateToken(renewed.json().data.token)).toMatchObject({
+        allowedDecks: [deckA.id],
+        runsEnabled: false,
+        finalizationEnabled: false,
+      });
 
       // Owner-dashboard issuance derives `owner` the same way.
       const ownerIssued = await fastify.inject({
