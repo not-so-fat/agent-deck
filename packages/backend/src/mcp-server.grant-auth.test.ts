@@ -997,8 +997,12 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     await secretStore.set(GITHUB_APP_ID_ACCOUNT, appIdSentinel);
     await secretStore.set(GITHUB_APP_PRIVATE_KEY_ACCOUNT, privateKeyPem);
 
-    // Mock GitHub installation: sees two repositories, but a token may
-    // only ever be created for exactly the one approved repository.
+    // Mock GitHub installation: token creation must name exactly the
+    // one approved repository. Only App-JWT-supported endpoints exist
+    // here (`POST .../access_tokens`, `DELETE /installation/token`) —
+    // a JWT-authenticated repository listing is not a real GitHub
+    // route, so any other call (including the former invented listing
+    // path) throws and fails the scenario.
     type GhCall = { method: string; url: string; authorization: string; body: string };
     const ghCalls: GhCall[] = [];
     let providerMode: 'ok' | 'expired' | 'wide' = 'ok';
@@ -1018,23 +1022,21 @@ describe('MCP remote grant authorization (NOT-318)', () => {
         headers: { get: (_name: string) => null },
         json: async () => body,
       });
-      if (url.includes(`/app/installations/${fx.approvedRead.repository.installationId}/repositories`)) {
-        return respond({
-          total_count: 2,
-          repositories: [
-            { id: fx.provider.unrelatedRepositoryId, full_name: 'octo-owner/unrelated-repo' },
-            {
-              id: fx.provider.repositoryId,
-              full_name: `${fx.approvedRead.repository.owner}/${fx.approvedRead.repository.repo}`,
-            },
-          ],
-        });
+      if (url.endsWith('/installation/token')) {
+        return respond({});
       }
       if (url.endsWith('/access_tokens')) {
         const requested = JSON.parse(init?.body ?? '{}') as {
-          repository_ids: number[];
+          repository_names?: string[];
           permissions: { contents: string };
         };
+        const approvedFullName = `${fx.approvedRead.repository.owner}/${fx.approvedRead.repository.repo}`;
+        const nameOk =
+          Array.isArray(requested.repository_names) &&
+          requested.repository_names.length === 1 &&
+          requested.repository_names[0].toLowerCase() ===
+            fx.approvedRead.repository.repo.toLowerCase();
+        const wideResponse = !nameOk || providerMode === 'wide';
         return respond({
           token: providerMode === 'expired' ? fx.provider.expiredToken : fx.provider.token,
           expires_at:
@@ -1042,14 +1044,16 @@ describe('MCP remote grant authorization (NOT-318)', () => {
               ? new Date(now - 1000).toISOString()
               : new Date(now + 3_600_000).toISOString(),
           permissions:
-            providerMode === 'wide'
+            wideResponse
               ? { contents: requested.permissions.contents, issues: 'write' }
               : requested.permissions,
           repository_selection: 'selected',
-          repositories:
-            providerMode === 'wide'
-              ? [{ id: fx.provider.repositoryId }, { id: fx.provider.unrelatedRepositoryId }]
-              : requested.repository_ids.map((id) => ({ id })),
+          repositories: wideResponse
+            ? [
+                { id: fx.provider.repositoryId, full_name: approvedFullName },
+                { id: fx.provider.unrelatedRepositoryId, full_name: 'octo-owner/unrelated-repo' },
+              ]
+            : [{ id: fx.provider.repositoryId, full_name: approvedFullName }],
         });
       }
       throw new Error(`unexpected GitHub mock call: ${url}`);
@@ -1060,6 +1064,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       () => now,
     );
     const createCalls = () => ghCalls.filter((call) => call.method === 'POST');
+    const deleteCalls = () => ghCalls.filter((call) => call.method === 'DELETE');
 
     // Compatibility: a v1 grant with no repository request carries a
     // null scope on the row and the principal, and minting denies for
@@ -1106,10 +1111,13 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       repositoryId: fx.provider.repositoryId,
       permissions: { contents: 'read' },
     });
-    expect(ghCalls).toHaveLength(2);
+    // Exactly one provider call: the App-JWT token creation restricted
+    // by the approved repository name — no repository listing at all.
+    expect(ghCalls).toHaveLength(1);
+    expect(ghCalls.every((call) => call.method !== 'GET')).toBe(true);
     expect(createCalls()).toHaveLength(1);
     expect(JSON.parse(createCalls()[0].body)).toEqual({
-      repository_ids: [fx.provider.repositoryId],
+      repository_names: [fx.approvedRead.repository.repo],
       permissions: { contents: 'read' },
     });
     // The provider call is JWT-authenticated (never a PAT) and the JWT
@@ -1176,12 +1184,14 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     const pushMint = await mint.mintForGrant(pushIssued.grant);
     expect(pushMint.ok && pushMint.permissions).toEqual({ contents: 'write' });
     expect(JSON.parse(createCalls()[createCalls().length - 1].body)).toEqual({
-      repository_ids: [fx.provider.repositoryId],
+      repository_names: [fx.approvedPush.repository.repo],
       permissions: { contents: 'write' },
     });
 
     // Provider expiry is respected: an already-expired provider token
-    // and a scope-widened provider response both deny, token dropped.
+    // and a scope-widened provider response both deny, and the created
+    // token is revoked at the provider before being dropped.
+    const deletesBeforeDiscards = deleteCalls().length;
     providerMode = 'expired';
     const expiredMint = await mint.mintForGrant(readIssued.grant);
     expect(expiredMint).toEqual({ ok: false, reason: 'provider_token_expired' });
@@ -1189,6 +1199,14 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     const wideMint = await mint.mintForGrant(readIssued.grant);
     expect(wideMint).toEqual({ ok: false, reason: 'provider_scope_mismatch' });
     providerMode = 'ok';
+    expect(deleteCalls()).toHaveLength(deletesBeforeDiscards + 2);
+    expect(deleteCalls()[deletesBeforeDiscards].url.endsWith('/installation/token')).toBe(true);
+    expect(deleteCalls()[deletesBeforeDiscards].authorization).toBe(
+      `Bearer ${fx.provider.expiredToken}`,
+    );
+    expect(deleteCalls()[deletesBeforeDiscards + 1].authorization).toBe(
+      `Bearer ${fx.provider.token}`,
+    );
     expect(JSON.stringify([expiredMint, wideMint])).not.toContain(fx.provider.token);
     expect(JSON.stringify([expiredMint, wideMint])).not.toContain(fx.provider.expiredToken);
 
@@ -1226,9 +1244,21 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     expect(ghCalls).toHaveLength(callsBeforeExpiredMint);
 
     // Revocation invalidates issued access immediately: authentication,
-    // minting, and MCP initialize all refuse, with no provider call.
+    // minting, and MCP initialize all refuse — and the already-issued
+    // repository credential is revoked at the provider itself
+    // (`DELETE /installation/token` with the issued token), not merely
+    // blocked from re-minting. A repeat revoke is a provider-free no-op.
     expect(grantStore.revokeGrant(pushIssued.grant.id)).toBe(true);
     expect(grantStore.authenticateToken(pushIssued.token)).toBeNull();
+    const deletesBeforeRevoke = deleteCalls().length;
+    expect(await mint.revokeForGrant(pushIssued.grant.id)).toBe(true);
+    expect(deleteCalls()).toHaveLength(deletesBeforeRevoke + 1);
+    expect(deleteCalls()[deleteCalls().length - 1].url.endsWith('/installation/token')).toBe(true);
+    expect(deleteCalls()[deleteCalls().length - 1].authorization).toBe(
+      `Bearer ${fx.provider.token}`,
+    );
+    expect(await mint.revokeForGrant(pushIssued.grant.id)).toBe(false);
+    expect(deleteCalls()).toHaveLength(deletesBeforeRevoke + 1);
     const callsBeforeRevokedMint = ghCalls.length;
     expect(await mint.mintForGrant(grantStore.getGrant(pushIssued.grant.id)!)).toEqual({
       ok: false,

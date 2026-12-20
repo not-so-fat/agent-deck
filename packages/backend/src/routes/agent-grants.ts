@@ -337,6 +337,17 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         ...(allowedTools ? { allowedTools } : {}),
         ...(repositoryScope ? { repository: repositoryScope } : {}),
       });
+      // NOT-1289: the token was minted before the grant existed; retain
+      // it (in memory only) under the new grant id so a later revoke
+      // can invalidate the issued credential at GitHub, not just block
+      // new mints. Renewal mints retain under the existing id directly.
+      if (repositoryMint) {
+        await repositoryTokenServiceOf(fastify)?.rememberIssuedToken(
+          issuedRunner.grant.id,
+          repositoryMint.token,
+          repositoryMint.expiresAt,
+        );
+      }
 
       fastify.auditStore?.append({
         actor: 'owner',
@@ -480,6 +491,15 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
     // Fail closed immediately: established runtime sessions bound to this
     // grant end now (the MCP per-request revalidation is the second layer).
     const sessionsRevoked = fastify.trustedSessionStore.revokeRuntimeSessionsByGrant(id);
+    // NOT-1289: revoking the local grant alone leaves the issued GitHub
+    // installation token valid at the provider until its expiry, so a
+    // job holding it could keep repository access after revocation.
+    // Invalidate that credential too (`DELETE /installation/token` via
+    // the service's in-memory registry); the outcome is reported as a
+    // boolean only — never the token. A provider failure keeps the
+    // registry entry so a repeated revoke can retry, and reports false.
+    const repositoryRevoked =
+      (await repositoryTokenServiceOf(fastify)?.revokeForGrant(id)) ?? false;
 
     if (!existing.revokedAt) {
       fastify.auditStore?.append({
@@ -491,9 +511,9 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       });
     }
 
-    fastify.log.info({ grantId: id, sessionsRevoked }, 'agent grant revoked');
+    fastify.log.info({ grantId: id, sessionsRevoked, repositoryRevoked }, 'agent grant revoked');
 
-    return reply.send({ success: true, data: { revoked: true, sessionsRevoked } });
+    return reply.send({ success: true, data: { revoked: true, sessionsRevoked, repositoryRevoked } });
   });
 
   // NOT-1267 v1/NOT-1268: issuer renewal. Only the grant's issuer may

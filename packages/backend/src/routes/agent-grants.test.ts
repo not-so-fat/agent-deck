@@ -482,18 +482,30 @@ describe('owner-only agent grants (NOT-318)', () => {
       await secretStore.set(GITHUB_APP_ID_ACCOUNT, '987654');
       await secretStore.set(GITHUB_APP_PRIVATE_KEY_ACCOUNT, privateKeyPem);
       const createInputs: CreateInstallationTokenInput[] = [];
+      const revokeInputs: string[] = [];
       const provider: GitHubInstallationProvider = {
-        async listInstallationRepositories() {
-          return [{ id: 424242, fullName: 'octo-owner/worker-repo' }];
-        },
         async createInstallationToken(input) {
           createInputs.push(input);
+          // The mock installation only holds `worker-repo`: asking for
+          // any other name comes back wider than approved, which the
+          // service must deny (and revoke the discarded token).
+          const approved = input.repositoryName === 'worker-repo';
           return {
             token: 'ghs_route_mock_token_do_not_leak',
             expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
-            repositoryIds: [input.repositoryId],
-            permissions: input.permissions,
+            repositories: approved
+              ? [{ id: 424242, fullName: `octo-owner/${input.repositoryName}` }]
+              : [
+                  { id: 424242, fullName: 'octo-owner/worker-repo' },
+                  { id: 777001, fullName: 'octo-owner/unrelated-repo' },
+                ],
+            permissions: approved
+              ? input.permissions
+              : { contents: input.permissions.contents, issues: 'write' },
           };
+        },
+        async revokeInstallationToken(input) {
+          revokeInputs.push(input.token);
         },
       };
       const { fastify, store, grants, audit, deckA } = await buildApp(
@@ -537,7 +549,8 @@ describe('owner-only agent grants (NOT-318)', () => {
       });
       expect(badVersion.statusCode).toBe(400);
       // A repository outside the installation denies at mint (403) and
-      // issues no grant — the mock installation sees no create call.
+      // issues no grant — the provider's wider-than-approved selection
+      // is a scope mismatch, and its token is revoked before dropping.
       const wrongRepo = await fastify.inject({
         method: 'POST',
         url: '/api/agent-grants',
@@ -550,8 +563,10 @@ describe('owner-only agent grants (NOT-318)', () => {
         },
       });
       expect(wrongRepo.statusCode).toBe(403);
-      expect(wrongRepo.json().error).toContain('repository_mismatch');
-      expect(createInputs).toHaveLength(0);
+      expect(wrongRepo.json().error).toContain('provider_scope_mismatch');
+      expect(createInputs).toHaveLength(1);
+      expect(createInputs[0].repositoryName).toBe('other-repo');
+      expect(revokeInputs).toHaveLength(1);
       expect(grants.listGrants()).toHaveLength(0);
 
       // Approved read issuance (operation omitted = read default):
@@ -576,14 +591,16 @@ describe('owner-only agent grants (NOT-318)', () => {
         repositoryId: 424242,
         permissions: { contents: 'read' },
       });
-      expect(createInputs).toHaveLength(1);
-      expect(createInputs[0].repositoryId).toBe(424242);
+      expect(createInputs).toHaveLength(2);
+      expect(createInputs[1].repositoryName).toBe('worker-repo');
       expect(createInputs[0].permissions).toEqual({ contents: 'read' });
       expect(issued.body).not.toContain(privateKeyPem);
       const repoGrantId = issuedBody.data.grant.id as string;
 
       // Renewal re-mints and rotates; revoke then blocks renewal with
-      // no further provider calls.
+      // no further creates, and revokes the issued credential itself
+      // at the provider (second revoke input: the first was the
+      // discarded wrong-repo token above).
       const renewed = await fastify.inject({
         method: 'POST',
         url: `/api/agent-grants/${repoGrantId}/renew`,
@@ -591,7 +608,7 @@ describe('owner-only agent grants (NOT-318)', () => {
       });
       expect(renewed.statusCode).toBe(200);
       expect(renewed.json().data.repositoryToken.token).toBe('ghs_route_mock_token_do_not_leak');
-      expect(createInputs).toHaveLength(2);
+      expect(createInputs).toHaveLength(3);
       expect(renewed.body).not.toContain(privateKeyPem);
 
       const revoked = await fastify.inject({
@@ -600,13 +617,16 @@ describe('owner-only agent grants (NOT-318)', () => {
         headers: ownerAuth,
       });
       expect(revoked.statusCode).toBe(200);
+      expect(revoked.json().data).toMatchObject({ revoked: true, repositoryRevoked: true });
+      expect(revokeInputs).toHaveLength(2);
+      expect(revokeInputs[1]).toBe(issuedBody.data.repositoryToken.token);
       const renewAfterRevoke = await fastify.inject({
         method: 'POST',
         url: `/api/agent-grants/${repoGrantId}/renew`,
         headers: ownerAuth,
       });
       expect(renewAfterRevoke.statusCode).toBe(409);
-      expect(createInputs).toHaveLength(2);
+      expect(createInputs).toHaveLength(3);
       expect(JSON.stringify(audit.list({ limit: 20 }))).not.toContain('ghs_route_mock_token_do_not_leak');
       expect(JSON.stringify(audit.list({ limit: 20 }))).not.toContain(privateKeyPem);
       expect(

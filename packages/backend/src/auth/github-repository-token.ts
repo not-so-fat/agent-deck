@@ -25,17 +25,33 @@ import {
  * The scope checks run before any provider call: a grant without a
  * repository extension (missing approval), a request naming another
  * repository or installation, and a push request against a readonly
- * grant (or a read-scoped grant) are all denied without minting. The
- * provider response is verified before the token is handed back: it
- * must cover exactly the one repository, exactly the least-privilege
- * `contents` permission, and carry a provider expiry still in the
- * future — an already-expired provider token is a denial and the token
- * is discarded, never returned.
+ * grant (or a read-scoped grant) are all denied without minting.
  *
- * The minted token exists only in the return value of a successful
- * mint (the grant issuance/renewal response, once). It is never
- * persisted, logged, audited, or placed in an MCP response; denial
- * results carry a fixed reason code and nothing else.
+ * Minting uses only the App-JWT-supported flow: `POST
+ * /app/installations/{id}/access_tokens` restricted by the approved
+ * repository name (`repository_names`) and the single `contents`
+ * permission. (GitHub's repository listing, `GET
+ * /installation/repositories`, is authenticated with an already-created
+ * installation token — there is no App-JWT listing endpoint, and none
+ * is called.) The provider response is then verified before the token
+ * is handed back: the returned selection must be exactly the one
+ * approved repository (id and full name), the permissions exactly the
+ * least-privilege `contents` permission, and the provider expiry still
+ * in the future. A token that fails verification — already expired, or
+ * wider than approved — is revoked at the provider and discarded,
+ * never returned.
+ *
+ * The minted token exists in the return value of a successful mint
+ * (the grant issuance/renewal response, once) and, in memory only, in
+ * this service's revocable registry keyed by grant id, so a revoke
+ * request can invalidate the issued credential at GitHub (`DELETE
+ * /installation/token`) instead of only blocking new mints. It is
+ * never persisted to disk, logged, audited, or placed in an MCP
+ * response; denial results carry a fixed reason code and nothing else.
+ * Retention is process-local: after a restart the registry is empty
+ * and an already-issued token simply expires at its provider expiry
+ * (≤1h) — local grant revocation still blocks authentication and any
+ * new mint.
  */
 
 export const GITHUB_APP_ID_ACCOUNT = 'github-app:app-id';
@@ -75,6 +91,8 @@ export type RepositoryTokenRequest = {
 
 /** Structural view of a persisted grant the mint checks before delegating. */
 export type MintableGrant = {
+  /** Grant id, when known — keys the in-memory revocable registry. */
+  id?: string;
   repositoryScope: JobGrantRepositoryScope | null;
   profile: RunnerGrantProfile | null;
   expiresAt: string | null;
@@ -89,31 +107,37 @@ export type InstallationRepository = {
 export type CreateInstallationTokenInput = {
   jwt: string;
   installationId: string;
-  repositoryId: number;
+  /** The one approved repository name (no owner) to restrict the token to. */
+  repositoryName: string;
   permissions: { contents: 'read' | 'write' };
 };
 
 export type CreateInstallationTokenResult = {
   token: string;
   expiresAt: string;
-  repositoryIds: number[];
+  /** The selection GitHub actually granted; verified before hand-back. */
+  repositories: InstallationRepository[];
   permissions: Record<string, string>;
 };
 
 /**
- * The GitHub App installation surface the mint needs. Implementations
- * throw on transport/provider failure (mapped to fixed denials by the
- * service — provider error bodies may echo request data and are never
- * forwarded).
+ * The GitHub App installation surface the mint needs — only calls an
+ * App JWT (or the issued installation token itself, for revocation)
+ * can actually authenticate. Implementations throw on
+ * transport/provider failure (mapped to fixed denials by the service —
+ * provider error bodies may echo request data and are never forwarded).
  */
 export interface GitHubInstallationProvider {
-  listInstallationRepositories(input: {
-    jwt: string;
-    installationId: string;
-  }): Promise<InstallationRepository[]>;
   createInstallationToken(
     input: CreateInstallationTokenInput,
   ): Promise<CreateInstallationTokenResult>;
+  /**
+   * Revoke an issued installation token at GitHub (`DELETE
+   * /installation/token`, authenticated with the token itself). Throws
+   * on transport/provider failure; callers treat failure as "not
+   * revoked" and never see provider error bodies.
+   */
+  revokeInstallationToken(input: { token: string }): Promise<void>;
 }
 
 function base64urlJson(value: unknown): string {
@@ -149,12 +173,16 @@ type FetchLike = (url: string, init?: { method?: string; headers?: Record<string
 }>;
 
 /**
- * HTTP provider against the GitHub REST API. Repository resolution goes
- * through the installation's own repository list (JWT-authenticated):
- * the approved repository id is exactly the list entry whose full name
- * matches, so a repository outside the installation is never tokenized.
- * Token creation then names that single id and the single `contents`
- * permission — the mock in the grant-auth fixture pins both requests.
+ * HTTP provider against the GitHub REST API using only endpoints an
+ * App JWT (or the issued token itself) can authenticate:
+ * - create: `POST /app/installations/{id}/access_tokens` restricted by
+ *   `repository_names: [approvedName]` and the single `contents`
+ *   permission. There is no JWT-authenticated repository listing, so
+ *   none is attempted — the returned `repositories` selection is
+ *   verified by the service instead.
+ * - revoke: `DELETE /installation/token`, authenticated with the
+ *   installation token being revoked.
+ * The mock in the grant-auth fixture pins both requests.
  */
 export class HttpGitHubInstallationProvider implements GitHubInstallationProvider {
   constructor(
@@ -162,42 +190,13 @@ export class HttpGitHubInstallationProvider implements GitHubInstallationProvide
     private readonly baseUrl: string = 'https://api.github.com',
   ) {}
 
-  private headers(jwt: string): Record<string, string> {
+  private headers(bearer: string): Record<string, string> {
     return {
-      Authorization: `Bearer ${jwt}`,
+      Authorization: `Bearer ${bearer}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': 'agent-deck',
     };
-  }
-
-  async listInstallationRepositories(input: {
-    jwt: string;
-    installationId: string;
-  }): Promise<InstallationRepository[]> {
-    const repositories: InstallationRepository[] = [];
-    let pageUrl: string | null =
-      `${this.baseUrl}/app/installations/${encodeURIComponent(input.installationId)}/repositories?per_page=100&page=1`;
-    // Bounded pagination: an installation listing is not unbounded input.
-    for (let page = 0; pageUrl && page < 10; page += 1) {
-      const response = await this.fetchImpl(pageUrl, {
-        method: 'GET',
-        headers: this.headers(input.jwt),
-      });
-      if (!response.ok) {
-        throw new Error('GitHub provider request failed');
-      }
-      const body = (await response.json()) as {
-        repositories?: Array<{ id?: unknown; full_name?: unknown }>;
-      };
-      for (const entry of body.repositories ?? []) {
-        if (typeof entry.id === 'number' && typeof entry.full_name === 'string') {
-          repositories.push({ id: entry.id, fullName: entry.full_name });
-        }
-      }
-      pageUrl = nextPageUrl(response.headers.get('link'));
-    }
-    return repositories;
   }
 
   async createInstallationToken(
@@ -209,7 +208,7 @@ export class HttpGitHubInstallationProvider implements GitHubInstallationProvide
         method: 'POST',
         headers: { ...this.headers(input.jwt), 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          repository_ids: [input.repositoryId],
+          repository_names: [input.repositoryName],
           permissions: { contents: input.permissions.contents },
         }),
       },
@@ -221,7 +220,7 @@ export class HttpGitHubInstallationProvider implements GitHubInstallationProvide
       token?: unknown;
       expires_at?: unknown;
       permissions?: Record<string, unknown>;
-      repositories?: Array<{ id?: unknown }>;
+      repositories?: Array<{ id?: unknown; full_name?: unknown }>;
     };
     if (typeof body.token !== 'string' || !body.token || typeof body.expires_at !== 'string') {
       throw new Error('GitHub provider request failed');
@@ -232,29 +231,32 @@ export class HttpGitHubInstallationProvider implements GitHubInstallationProvide
         permissions[key] = value;
       }
     }
+    const repositories: InstallationRepository[] = [];
+    for (const entry of body.repositories ?? []) {
+      if (typeof entry.id === 'number') {
+        repositories.push({
+          id: entry.id,
+          fullName: typeof entry.full_name === 'string' ? entry.full_name : '',
+        });
+      }
+    }
     return {
       token: body.token,
       expiresAt: body.expires_at,
-      repositoryIds: (body.repositories ?? [])
-        .map((entry) => entry.id)
-        .filter((id): id is number => typeof id === 'number'),
+      repositories,
       permissions,
     };
   }
-}
 
-/** Extract the `rel="next"` target from an RFC 5988 Link header, if any. */
-function nextPageUrl(linkHeader: string | null): string | null {
-  if (!linkHeader) {
-    return null;
-  }
-  for (const part of linkHeader.split(',')) {
-    const match = /<([^>]+)>;\s*rel="next"/.exec(part);
-    if (match) {
-      return match[1];
+  async revokeInstallationToken(input: { token: string }): Promise<void> {
+    const response = await this.fetchImpl(`${this.baseUrl}/installation/token`, {
+      method: 'DELETE',
+      headers: this.headers(input.token),
+    });
+    if (!response.ok) {
+      throw new Error('GitHub provider request failed');
     }
   }
-  return null;
 }
 
 /**
@@ -271,10 +273,19 @@ export class GitHubRepositoryTokenService {
   ) {}
 
   /**
+   * In-memory revocable registry: grant id → the one live installation
+   * token minted for it. Process-local only (see the module note on
+   * restart), pruned once the provider expiry passes. A re-mint for
+   * the same grant revokes the superseded token at the provider.
+   */
+  private readonly issuedByGrant = new Map<string, { token: string; expiresAtMs: number }>();
+
+  /**
    * Mint for a persisted grant: revoked and expired grants are denied
    * before any scope or provider work, so a revoke request invalidates
    * issued access immediately and a renewal past the grant expiry can
-   * never resurrect repository access.
+   * never resurrect repository access. A successful mint is retained
+   * under the grant id so `revokeForGrant` can invalidate it later.
    */
   async mintForGrant(
     grant: MintableGrant,
@@ -290,19 +301,22 @@ export class GitHubRepositoryTokenService {
       scope: grant.repositoryScope,
       profile: grant.profile,
       requested,
+      grantId: grant.id,
     });
   }
 
   /**
    * Mint for an explicit scope (grant issuance mints before persisting,
-   * so a denial leaves no grant behind). Every scope/request mismatch
-   * denies with zero provider calls; only a fully approved request
-   * reaches signing and the provider.
+   * so a denial leaves no grant behind; the caller then retains the
+   * result under the new grant id via `rememberIssuedToken`). Every
+   * scope/request mismatch denies with zero provider calls; only a
+   * fully approved request reaches signing and the provider.
    */
   async mintForScope(input: {
     scope: JobGrantRepositoryScope | null;
     profile: RunnerGrantProfile | null;
     requested?: RepositoryTokenRequest;
+    grantId?: string;
   }): Promise<RepositoryTokenResult> {
     const { scope, profile } = input;
     const requested = input.requested ?? {};
@@ -345,26 +359,95 @@ export class GitHubRepositoryTokenService {
     }
 
     const permissions = { contents: repositoryContentsPermission(operation) };
+    this.pruneExpiredIssued();
+    let created: CreateInstallationTokenResult;
     try {
-      const repositories = await this.provider.listInstallationRepositories({
+      created = await this.provider.createInstallationToken({
         jwt,
         installationId: scope.installationId,
-      });
-      const approved = repositories.find(
-        (entry) => entry.fullName.toLowerCase() === `${scope.owner}/${scope.repo}`.toLowerCase(),
-      );
-      if (!approved) {
-        return { ok: false, reason: 'repository_mismatch' };
-      }
-      const created = await this.provider.createInstallationToken({
-        jwt,
-        installationId: scope.installationId,
-        repositoryId: approved.id,
+        repositoryName: scope.repo,
         permissions,
       });
-      return this.verifyCreated(created, approved.id, permissions);
     } catch {
       return { ok: false, reason: 'provider_denied' };
+    }
+    const verdict = this.verifyCreated(created, scope, permissions);
+    if (!verdict.ok) {
+      // A created-but-unusable token (expired, or wider/different than
+      // approved) must not linger at the provider: revoke it
+      // best-effort, then drop it. The denial still carries no token.
+      await this.revokeTokenBestEffort(created.token);
+      return verdict;
+    }
+    if (input.grantId) {
+      await this.retainIssued(input.grantId, verdict.token, Date.parse(verdict.expiresAt));
+    }
+    return verdict;
+  }
+
+  /**
+   * Retain a token minted before its grant existed (issuance mints
+   * first, persists second) under the new grant id, so a later revoke
+   * can invalidate it at GitHub. Supersedes any previous entry.
+   */
+  async rememberIssuedToken(grantId: string, token: string, expiresAt: string): Promise<void> {
+    const expiresAtMs = Date.parse(expiresAt);
+    if (!grantId || !token || !Number.isFinite(expiresAtMs)) {
+      return;
+    }
+    await this.retainIssued(grantId, token, expiresAtMs);
+  }
+
+  /**
+   * Invalidate the installation token issued for `grantId` at GitHub
+   * (`DELETE /installation/token`). Returns true only when a retained
+   * token existed and the provider revoked it; on provider failure the
+   * entry is kept so a repeated revoke request can retry, and callers
+   * must report the credential as not revoked. No retained token (a
+   * grant without a repository scope, or one minted by a previous
+   * process) is a provider-free false.
+   */
+  async revokeForGrant(grantId: string): Promise<boolean> {
+    this.pruneExpiredIssued();
+    const issued = this.issuedByGrant.get(grantId);
+    if (!issued) {
+      return false;
+    }
+    try {
+      await this.provider.revokeInstallationToken({ token: issued.token });
+    } catch {
+      return false;
+    }
+    this.issuedByGrant.delete(grantId);
+    return true;
+  }
+
+  /** Store the live token for a grant, revoking any superseded one. */
+  private async retainIssued(grantId: string, token: string, expiresAtMs: number): Promise<void> {
+    this.pruneExpiredIssued();
+    const previous = this.issuedByGrant.get(grantId);
+    this.issuedByGrant.set(grantId, { token, expiresAtMs });
+    if (previous && previous.token !== token) {
+      await this.revokeTokenBestEffort(previous.token);
+    }
+  }
+
+  /** Best-effort provider revocation; never throws, never logs the token. */
+  private async revokeTokenBestEffort(token: string): Promise<void> {
+    try {
+      await this.provider.revokeInstallationToken({ token });
+    } catch {
+      // The token is dropped either way; an already-expired token is
+      // refused by the provider and needs no further action.
+    }
+  }
+
+  private pruneExpiredIssued(): void {
+    const nowMs = this.now();
+    for (const [grantId, issued] of this.issuedByGrant) {
+      if (issued.expiresAtMs <= nowMs) {
+        this.issuedByGrant.delete(grantId);
+      }
     }
   }
 
@@ -385,19 +468,22 @@ export class GitHubRepositoryTokenService {
 
   /**
    * Verify the provider response before any token leaves the service:
-   * exactly the approved repository, exactly the requested contents
-   * permission, and a provider expiry still in the future. Anything
-   * else — including an already-expired provider token — is a denial
-   * and the token is dropped.
+   * the returned selection must be exactly the one approved repository
+   * (one entry whose full name is the approved `owner/repo`), the
+   * permissions exactly the requested contents permission, and the
+   * provider expiry still in the future. Anything else — including an
+   * already-expired provider token — is a denial and the caller
+   * revokes and drops the token.
    */
   private verifyCreated(
     created: CreateInstallationTokenResult,
-    repositoryId: number,
+    scope: JobGrantRepositoryScope,
     permissions: { contents: 'read' | 'write' },
   ): RepositoryTokenResult {
+    const approvedFullName = `${scope.owner}/${scope.repo}`.toLowerCase();
     if (
-      created.repositoryIds.length !== 1 ||
-      created.repositoryIds[0] !== repositoryId ||
+      created.repositories.length !== 1 ||
+      created.repositories[0].fullName.toLowerCase() !== approvedFullName ||
       Object.keys(created.permissions).length !== 1 ||
       created.permissions.contents !== permissions.contents
     ) {
@@ -414,7 +500,7 @@ export class GitHubRepositoryTokenService {
       ok: true,
       token: created.token,
       expiresAt: new Date(expiresMs).toISOString(),
-      repositoryId,
+      repositoryId: created.repositories[0].id,
       permissions,
     };
   }
