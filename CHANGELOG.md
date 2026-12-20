@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.13.0 — 2026-12-20
+
+Add opt-in Runner delegation and scoped grants
+
+- NOT-1286: Deprecate Deck worker limits while retaining fallback isolation (#326)
+- Merge pull request #325 from not-so-fat/yusukemuraoka0208/not-1279-forward-deck-run-calls-behind-a
+- NOT-1279 repair tests: provider-bound issuance/renewal, store grant binding, status-only terminal events
+- NOT-1279 repair: per-run NOT-1268 scoped grants; terminal Runner status carries its log event
+- NOT-1279 repair: forward runs via NOT-1272 submit client; library-defined refusal taxonomy
+- NOT-1279 repair: vendor NOT-1272 shared submit library source
+- NOT-1279 repair: keep routed runs routed through Runner silence; run launch gate once
+- NOT-1279 repair: wire production HTTP Runner transport in backend host and CLI
+- NOT-1279 tests: fake Runner accept-timeout reconciliation and local fallback
+- NOT-1279: Forward Deck run calls behind a reversible executor flag
+- Merge pull request #324 from not-so-fat/yusukemuraoka0208/not-1284-expose-a-separate-run-token-only
+- NOT-1284: don't advertise denied tools to runner-grant worker sessions
+- NOT-1284 tests: dispatch worker fixture in-process so it runs where listen() is forbidden
+- NOT-1284 tests: pin stale-init non-recovery and tailnet-only worker hosts
+- NOT-1284: bind worker listener to tailnet addresses only; never recover stale ids on init
+- NOT-1284 tests: worker-listener HTTP fixture scenario
+- NOT-1284: Expose a separate run-token-only worker MCP listener
+- NOT-1289: Authorize one repository credential per job grant (#323)
+- NOT-1268: Issue renewable, scoped Runner grants independently of local runs (#322)
+- NOT-1285: Add a dedicated-vault 1Password secret store (#321)
+
 ## 2.12.0 — 2026-12-18
 
 Worker runs can use owner-listed extra MCP servers (EchoMem)
