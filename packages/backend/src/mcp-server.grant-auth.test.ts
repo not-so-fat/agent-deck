@@ -39,7 +39,7 @@ import {
   HttpGitHubInstallationProvider,
 } from './auth/github-repository-token';
 import { AuditStore } from './audit/store';
-import { MemorySecretStore } from './vault/secret-store';
+import { MemorySecretStore, type SecretStore } from './vault/secret-store';
 import {
   AgentDeckMCPServer,
   MCP_INITIALIZE_RATE_LIMIT,
@@ -1361,6 +1361,57 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     expect(deletesFor('gho_renew_new_token')).toHaveLength(1);
     mintedToken = fx.provider.token;
 
+    // A secret-store write failure is fail-closed: when the
+    // issued-token registry cannot be persisted, the created token is
+    // revoked at the provider and the mint denies — it is never handed
+    // out as an unrecoverable credential (a restart would lose the
+    // only revocation reference). The issuance path, which retains
+    // after minting via rememberIssuedToken, denies the same way.
+    const failingStore: SecretStore = {
+      get: (account) => secretStore.get(account),
+      set: async (account, value) => {
+        if (account.includes('issued-token')) {
+          throw new Error('registry write failed');
+        }
+        await secretStore.set(account, value);
+      },
+      delete: (account) => secretStore.delete(account),
+      has: (account) => secretStore.has(account),
+    };
+    const failingMint = new GitHubRepositoryTokenService(
+      failingStore,
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
+    const persistIssued = grantStore.issueRunnerGrant({
+      ...fx.approvedRead.issue,
+      label: 'repo-1289-persist-failure',
+      runId: 'run-1289-persist-failure',
+      repository: fx.approvedRead.repository,
+    });
+    mintedToken = 'persist-denied-sentinel';
+    const persistDeniedMint = await failingMint.mintForGrant(persistIssued.grant);
+    expect(persistDeniedMint).toEqual({ ok: false, reason: 'provider_denied' });
+    expect(JSON.stringify(persistDeniedMint)).not.toContain('persist-denied-sentinel');
+    expect(deletesFor('persist-denied-sentinel')).toHaveLength(1);
+    mintedToken = 'persist-remember-sentinel';
+    const issuanceMint = await failingMint.mintForScope({
+      scope: persistIssued.grant.repositoryScope,
+      profile: 'readonly',
+    });
+    expect(issuanceMint.ok).toBe(true);
+    if (issuanceMint.ok) {
+      expect(
+        await failingMint.rememberIssuedToken(
+          persistIssued.grant.id,
+          issuanceMint.token,
+          issuanceMint.expiresAt,
+        ),
+      ).toBe(false);
+    }
+    expect(deletesFor('persist-remember-sentinel')).toHaveLength(1);
+    mintedToken = fx.provider.token;
+
     // Boundary assertions: no signing key, no repository token, and no
     // grant secret appears in audit rows, logs, or MCP responses.
     const serializedAudit = JSON.stringify(auditStore.list({ limit: 50 }));
@@ -1380,6 +1431,16 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     }
     expect(JSON.stringify(readIssued.grant)).not.toContain(fx.provider.token);
     expect(JSON.stringify(pushIssued.grant)).not.toContain(privateKeyPem);
+    for (const secret of [
+      'persist-denied-sentinel',
+      'persist-remember-sentinel',
+      persistIssued.token,
+    ]) {
+      expect(serializedAudit).not.toContain(secret);
+      expect(serializedLogs).not.toContain(secret);
+    }
+    expect(JSON.stringify(persistIssued.grant)).not.toContain('persist-denied-sentinel');
+    expect(JSON.stringify(persistIssued.grant)).not.toContain('persist-remember-sentinel');
     expect(JSON.stringify(trackedIssued.grant)).not.toContain('gho_renew_old_token');
     expect(JSON.stringify(trackedIssued.grant)).not.toContain('gho_renew_new_token');
   });

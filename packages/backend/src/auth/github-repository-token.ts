@@ -483,8 +483,10 @@ export class GitHubRepositoryTokenService {
    * can invalidate it at GitHub — including after a process restart,
    * because the entry is persisted in the configured secret store.
    * Supersedes any previous entry. Returns false when a superseded
-   * token could not be revoked (see `retainIssued`); the freshly
-   * issued grant has no predecessor, so callers normally see true.
+   * token could not be revoked, or when the registry write fails and
+   * the token had to be revoked instead of retained (see
+   * `retainIssued`); the freshly issued grant has no predecessor, so
+   * callers normally see true.
    */
   async rememberIssuedToken(
     grantId: string,
@@ -563,8 +565,20 @@ export class GitHubRepositoryTokenService {
     }
     const retained = [fresh];
     this.setIssued(grantId, retained);
-    await this.persistIssued(grantId, retained);
-    return true;
+    if (await this.persistIssued(grantId, retained)) {
+      return true;
+    }
+    // The revocable reference could not be persisted: after a restart
+    // the credential would be unrecoverable, so it must not be handed
+    // out. Revoke it at the provider; if that fails too, keep it
+    // tracked in memory (persistIssued marked the grant unpersisted,
+    // so loadIssued unions it with the store) for a later retry — and
+    // deny either way.
+    if (await this.tryRevokeToken(token)) {
+      this.setIssued(grantId, []);
+      await this.persistIssued(grantId, []);
+    }
+    return false;
   }
 
   /**

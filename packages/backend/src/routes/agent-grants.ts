@@ -343,11 +343,29 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       // invalidate the issued credential at GitHub, not just block new
       // mints. Renewal mints retain under the existing id directly.
       if (repositoryMint) {
-        await repositoryTokenServiceOf(fastify)?.rememberIssuedToken(
-          issuedRunner.grant.id,
-          repositoryMint.token,
-          repositoryMint.expiresAt,
-        );
+        const mintService = repositoryTokenServiceOf(fastify);
+        const retained =
+          (await mintService?.rememberIssuedToken(
+            issuedRunner.grant.id,
+            repositoryMint.token,
+            repositoryMint.expiresAt,
+          )) ?? false;
+        if (!retained) {
+          // The revocable reference could not be retained (registry
+          // write failure, or a superseded credential could not be
+          // revoked): the minted token must not be handed out. Revoke
+          // the just-issued grant locally and invalidate the
+          // credential at the provider, then deny — no bearer and no
+          // repository token leave this handler.
+          grants.revokeGrant(issuedRunner.grant.id);
+          await mintService?.revokeForGrant(issuedRunner.grant.id);
+          return denyRepositoryMint(
+            fastify,
+            reply,
+            { ok: false, reason: 'provider_denied' },
+            issuedRunner.grant.id,
+          );
+        }
       }
 
       fastify.auditStore?.append({
@@ -577,6 +595,15 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       }
       const renewed = grants.renewGrant(id, presentedIssuer);
       if (!renewed.ok) {
+        if (renewedRepositoryMint) {
+          // A revoke (or expiry) landed while the provider mint was
+          // in flight: the minted credential was retained under this
+          // grant id by the mint, but the rotation will not happen,
+          // so it must not stay live at the provider. Invalidate it —
+          // revokeForGrant keeps a retryable reference if the
+          // provider call itself fails.
+          await repositoryTokenServiceOf(fastify)?.revokeForGrant(id);
+        }
         if (renewed.reason === 'unknown') {
           return reply.status(404).send({ success: false, error: 'Grant not found' });
         }
