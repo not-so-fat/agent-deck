@@ -18,7 +18,17 @@ services:
       AGENT_DECK_HOME: /data
       AGENT_DECK_PUBLIC_URL: ${AGENT_DECK_PUBLIC_URL:?set the public HTTPS URL}
       AGENT_DECK_DASHBOARD_URL: ${AGENT_DECK_PUBLIC_URL:?set the public HTTPS URL}
-      AGENT_DECK_VAULT_KEY: ${AGENT_DECK_VAULT_KEY:?set a 32-byte base64 or hex key}
+      # Local encrypted store (default): set a 32-byte base64 or hex key.
+      # It is optional only when the 1Password Connect store below is
+      # selected; with neither configured, /readyz reports vault_key_missing.
+      AGENT_DECK_VAULT_KEY: ${AGENT_DECK_VAULT_KEY:-}
+      # NOT-1285 opt-in: dedicated-vault 1Password Connect store. Values in
+      # the adjacent .env are NOT forwarded automatically — they must be
+      # interpolated here. Empty unless AGENT_DECK_SECRET_STORE=onepassword.
+      AGENT_DECK_SECRET_STORE: ${AGENT_DECK_SECRET_STORE:-}
+      AGENT_DECK_ONEPASSWORD_CONNECT_URL: ${AGENT_DECK_ONEPASSWORD_CONNECT_URL:-}
+      AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN: ${AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN:-}
+      AGENT_DECK_ONEPASSWORD_VAULT_ID: ${AGENT_DECK_ONEPASSWORD_VAULT_ID:-}
       AGENT_DECK_OWNER_BOOTSTRAP_SECRET: ${AGENT_DECK_OWNER_BOOTSTRAP_SECRET:?set the owner bootstrap secret}
     ports:
       - "${AGENT_DECK_BIND_ADDRESS:-127.0.0.1}:${AGENT_DECK_HTTP_PORT:-8000}:8000"

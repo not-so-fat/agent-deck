@@ -8,6 +8,7 @@ import {
   OnePasswordConfigError,
   readOnePasswordConfigFromEnv,
 } from '../vault/onepassword-secret-store';
+import { configuredSecretStoreSelector } from '../vault/secret-store';
 
 export type ReadinessReason =
   | 'vault_key_missing'
@@ -49,7 +50,7 @@ export async function assessReadiness(options: ReadinessProbeOptions): Promise<R
   const env = options.env ?? process.env;
   // NOT-1285: an explicit 1Password opt-in replaces the vault-key probe —
   // readiness then reflects the dedicated-vault configuration instead.
-  if (env.AGENT_DECK_SECRET_STORE?.trim() === ONEPASSWORD_SECRET_STORE_NAME) {
+  if (configuredSecretStoreSelector(env) === ONEPASSWORD_SECRET_STORE_NAME) {
     try {
       readOnePasswordConfigFromEnv(env);
     } catch (error) {

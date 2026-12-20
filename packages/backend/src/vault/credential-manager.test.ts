@@ -563,6 +563,18 @@ describe('CredentialManager', () => {
         expect(readyResult).toEqual({ ready: true });
         expect(JSON.stringify(readyResult)).not.toContain(TOKEN_SENTINEL);
         expect(JSON.stringify(readyResult)).not.toContain(CARD_SECRET);
+        // Selector normalization is shared by construction and readiness:
+        // a whitespace-padded `onepassword` must select the Connect store
+        // in both, never report ready over the encrypted-file fallback.
+        process.env.AGENT_DECK_SECRET_STORE = ' onepassword ';
+        expect(createSecretStore()).toBeInstanceOf(OnePasswordSecretStore);
+        const paddedResult = await assessReadiness({
+          env: { ...process.env },
+          dataPath: readyDir,
+          sqliteProbe: () => {},
+        });
+        expect(paddedResult).toEqual({ ready: true });
+        process.env.AGENT_DECK_SECRET_STORE = 'onepassword';
         const missingResult = await assessReadiness({
           env: {
             ...process.env,

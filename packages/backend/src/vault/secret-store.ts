@@ -185,23 +185,37 @@ export class MacOSKeychainStore implements SecretStore {
   }
 }
 
+/**
+ * The operator-selected secret store name, trimmed. This is the single
+ * normalization shared by store construction ({@link createSecretStore})
+ * and readiness probing (`server/health.ts`), so the two can never
+ * disagree about whether `onepassword` was selected (NOT-1285).
+ */
+export function configuredSecretStoreSelector(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return env.AGENT_DECK_SECRET_STORE?.trim() ?? '';
+}
+
 export function createSecretStore(): SecretStore {
-  if (process.env.AGENT_DECK_SECRET_STORE === 'memory') {
+  const selector = configuredSecretStoreSelector();
+
+  if (selector === 'memory') {
     return new MemorySecretStore();
   }
 
-  if (process.env.AGENT_DECK_SECRET_STORE === 'file') {
+  if (selector === 'file') {
     return new DevFileSecretStore();
   }
 
-  if (process.env.AGENT_DECK_SECRET_STORE === 'encrypted-file') {
+  if (selector === 'encrypted-file') {
     return new EncryptedFileSecretStore();
   }
 
   // NOT-1285: explicit opt-in to the dedicated-vault 1Password store. This
   // must win over the hosted-mode and vault-key defaults below; without the
   // selector the local stores above/below apply and no provider is built.
-  if (process.env.AGENT_DECK_SECRET_STORE === ONEPASSWORD_SECRET_STORE_NAME) {
+  if (selector === ONEPASSWORD_SECRET_STORE_NAME) {
     return new OnePasswordSecretStore();
   }
 
