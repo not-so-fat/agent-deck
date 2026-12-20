@@ -214,8 +214,9 @@ export type AgentRunServiceDeps = {
   /** NOT-837: clock for the isolation re-probe interval (tests). */
   now?: () => number;
   /**
-   * NOT-1279: Runner executor transport. Absent (the production default
-   * until a submit-library transport is wired) every run stays local.
+   * NOT-1279: Runner executor transport. Production hosts wire the HTTP
+   * transport from the environment (`createRunnerExecutorFromEnv`); absent
+   * (embedders/tests that never opt in) every run stays local.
    */
   runnerExecutor?: RunnerExecutorTransport;
   /**
@@ -228,8 +229,6 @@ export type AgentRunServiceDeps = {
   runnerPollMs?: number;
   /** NOT-1279: poll delay seam (virtual time in tests). Defaults to a real timer. */
   runnerSleep?: (ms: number) => Promise<void>;
-  /** NOT-1279: consecutive failed/absent Runner polls before a routed run fails closed. Defaults to 5. */
-  runnerMaxFailedPolls?: number;
 };
 
 export type AgentRunRequest = {
@@ -475,7 +474,10 @@ type RunnerLive = {
   stopped: 'canceled' | 'abandoned' | null;
   /** Local log lines already mirrored from the Runner (its events are append-only). */
   mirrored: number;
-  failedPolls: number;
+  /** True while this run's background poller is active (never two per run). */
+  polling: boolean;
+  /** The active poller's promise, so a racing ensure can re-check after it settles. */
+  pollDone: Promise<void> | null;
   completion: Promise<FinishedRun>;
   resolve: (finished: FinishedRun) => void;
 };
@@ -534,7 +536,6 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
   /** NOT-1279: Runner runs this service currently mirrors (counted by drain). */
   const runnerLiveRuns = new Map<string, RunnerLive>();
   const runnerPollMs = deps.runnerPollMs ?? 1000;
-  const runnerMaxFailedPolls = deps.runnerMaxFailedPolls ?? 5;
   const runnerSleep =
     deps.runnerSleep ??
     ((ms: number): Promise<void> =>
@@ -797,7 +798,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     const completion = new Promise<FinishedRun>((resolvePromise) => {
       resolve = resolvePromise;
     });
-    return { ...input, stopped: null, failedPolls: 0, completion, resolve };
+    return { ...input, stopped: null, polling: false, pollDone: null, completion, resolve };
   };
 
   /** Mirror one snapshot into the shadow; returns the terminal result when the run ended. */
@@ -850,29 +851,6 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     };
   };
 
-  /** Fail a routed run closed locally (Runner unreachable past the poll budget); never falls back. */
-  const failRunnerLive = (live: RunnerLive, message: string): void => {
-    appendRunLogLine(live.logPath, {
-      t: 'error',
-      ts: new Date().toISOString(),
-      message,
-      sessionId: live.meta.sessionId ?? null,
-    });
-    live.meta.state = 'error';
-    writeRunMeta(live.metaPath, live.meta);
-    runnerLiveRuns.delete(live.meta.runId);
-    live.resolve({
-      kind: 'finished',
-      runId: live.meta.runId,
-      logPath: live.logPath,
-      metaPath: live.metaPath,
-      state: 'error',
-      sessionId: live.meta.sessionId ?? null,
-      receiptMismatch: null,
-      failure: message,
-    });
-  };
-
   const fetchRunnerSnapshot = async (
     transport: RunnerExecutorTransport,
     live: RunnerLive,
@@ -886,40 +864,64 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
     return transport.lookupBySubmitKey(live.submitKey);
   };
 
+  /**
+   * Mirror Runner snapshots into the shadow until the Runner reports a
+   * terminal state (or cancel/shutdown stops mirroring). Absent/failed
+   * polls are transport uncertainty, never a terminal outcome: including
+   * runs with confirmed acceptance and a `runnerRunId`, the local record
+   * stays `running`, the run stays in `runnerLiveRuns` (drain keeps
+   * counting it), and a later cancel still reaches the Runner. Only a
+   * Runner snapshot may end a routed run.
+   */
   const pollRunnerLive = async (transport: RunnerExecutorTransport, live: RunnerLive): Promise<void> => {
-    while (!live.stopped && runnerLiveRuns.has(live.meta.runId)) {
-      await runnerSleep(runnerPollMs);
-      if (live.stopped || !runnerLiveRuns.has(live.meta.runId)) {
-        return;
-      }
-      let snapshot: RunnerRunSnapshot | null = null;
-      try {
-        snapshot = await fetchRunnerSnapshot(transport, live);
-      } catch {
-        snapshot = null;
-      }
-      // A cancel/shutdown that landed during the fetch owns the outcome.
-      if (live.stopped) {
-        return;
-      }
-      if (!snapshot) {
-        live.failedPolls += 1;
-        if (live.failedPolls > runnerMaxFailedPolls) {
-          failRunnerLive(
-            live,
-            'Runner run could not be reconciled after an uncertain submit; no local fallback was started.',
-          );
+    try {
+      while (!live.stopped && runnerLiveRuns.has(live.meta.runId)) {
+        await runnerSleep(runnerPollMs);
+        if (live.stopped || !runnerLiveRuns.has(live.meta.runId)) {
           return;
         }
-        continue;
+        let snapshot: RunnerRunSnapshot | null = null;
+        try {
+          snapshot = await fetchRunnerSnapshot(transport, live);
+        } catch {
+          snapshot = null;
+        }
+        // A cancel/shutdown that landed during the fetch owns the outcome.
+        if (live.stopped) {
+          return;
+        }
+        if (!snapshot) {
+          continue;
+        }
+        const finished = applyRunnerSnapshot(live, snapshot);
+        if (finished) {
+          live.resolve(finished);
+          return;
+        }
       }
-      live.failedPolls = 0;
-      const finished = applyRunnerSnapshot(live, snapshot);
-      if (finished) {
-        live.resolve(finished);
-        return;
-      }
+    } finally {
+      live.polling = false;
     }
+  };
+
+  /** Start the run's poller unless one is already running; registers the run for drain. */
+  const ensureRunnerPoller = (transport: RunnerExecutorTransport, live: RunnerLive): void => {
+    runnerLiveRuns.set(live.meta.runId, live);
+    if (live.polling) {
+      // The active poller may be exiting on the transient cancel stop taken
+      // above; once it settles, re-ensure so mirroring is never stranded.
+      const done = live.pollDone;
+      if (done) {
+        void done.then(() => {
+          if (!live.stopped && !live.polling && runnerLiveRuns.has(live.meta.runId)) {
+            ensureRunnerPoller(transport, live);
+          }
+        });
+      }
+      return;
+    }
+    live.polling = true;
+    live.pollDone = pollRunnerLive(transport, live).catch(() => undefined);
   };
 
   /**
@@ -994,12 +996,15 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         if (error instanceof RunnerPreSubmitError) {
           // Acceptance is confirmed impossible: drop the provisional route
           // record and let the local path own this run id (isolation + wake).
+          // The `beforeStart` gate above already succeeded for this launch,
+          // so the local entry must not run it again (gates capture and
+          // store baselines and are not guaranteed idempotent).
           try {
             fs.unlinkSync(metaPath);
           } catch {
             // Already gone: the local launch writes its own record.
           }
-          return beginLocal(prepared, launch);
+          return beginLocal(prepared, { ...launch, beforeStart: undefined });
         }
         // Uncertain: acceptance is possible, so reconcile by submit key now
         // and let the poller keep looking if the Runner is not visible yet.
@@ -1032,10 +1037,10 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       if (finished) {
         live.resolve(finished);
       } else {
-        void pollRunnerLive(transport, live).catch(() => undefined);
+        ensureRunnerPoller(transport, live);
       }
     } else {
-      void pollRunnerLive(transport, live).catch(() => undefined);
+      ensureRunnerPoller(transport, live);
     }
     // No local scratch is used by a routed run; drop the pre-allocated dir.
     dropUnrecordedScratch(runId, scratchDir);
@@ -1067,15 +1072,15 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           : { kind: 'already_terminal', state: finished.state };
       }
       live.stopped = null;
-      void pollRunnerLive(transport, live).catch(() => undefined);
+      ensureRunnerPoller(transport, live);
       return { kind: 'not_cancelable' };
     }
     // No snapshot: the Runner did not confirm the cancel, so say so and
     // keep mirroring — the poller will reflect whatever the Runner decides.
+    // Register first: an adopted (cross-process) live was never in the map,
+    // and its poller refuses to run unregistered.
     live.stopped = null;
-    if (runnerLiveRuns.has(live.meta.runId)) {
-      void pollRunnerLive(transport, live).catch(() => undefined);
-    }
+    ensureRunnerPoller(transport, live);
     return { kind: 'not_cancelable' };
   };
 
@@ -1118,7 +1123,6 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
         snapshot = null;
       }
       if (snapshot) {
-        live.failedPolls = 0;
         const finished = applyRunnerSnapshot(live, snapshot);
         if (finished) {
           live.resolve(finished);
@@ -1126,7 +1130,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
           continue;
         }
       }
-      void pollRunnerLive(transport, live).catch(() => undefined);
+      ensureRunnerPoller(transport, live);
     }
     return reconciled;
   };

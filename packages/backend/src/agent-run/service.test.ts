@@ -33,7 +33,10 @@ import {
   type RunnerExecutorTransport,
   type RunnerRunSnapshot,
   type RunnerRunState,
+  createHttpRunnerExecutor,
+  createRunnerExecutorFromEnv,
 } from './index';
+import { backendAgentRunDeps } from '../agent-run-api/host';
 import { buildCursorArgv } from './cursor';
 import { buildMuseArgv } from './muse';
 import { collectRunStatus } from './records';
@@ -1534,6 +1537,8 @@ describe('runner executor forwarding (NOT-1279)', () => {
     const runs = new Map<string, FakeRun>();
     const calls = { submit: [] as string[], lookup: [] as string[], get: [] as string[], cancel: [] as string[] };
     let mode: 'accept' | 'accept-then-timeout' | 'pre-submit-fail' = 'accept';
+    /** When set, reads/cancel simulate a temporarily unreachable Runner (absent polls). */
+    let hidden = false;
     const snapshotOf = (run: FakeRun): RunnerRunSnapshot => ({
       runId: run.runnerRunId,
       state: run.state,
@@ -1562,16 +1567,19 @@ describe('runner executor forwarding (NOT-1279)', () => {
       },
       async lookupBySubmitKey(key) {
         calls.lookup.push(key);
+        if (hidden) return null;
         const run = runs.get(key);
         return run ? snapshotOf(run) : null;
       },
       async getRun(runId) {
         calls.get.push(runId);
+        if (hidden) return null;
         const run = byRunnerId(runId);
         return run ? snapshotOf(run) : null;
       },
       async cancelRun(runId) {
         calls.cancel.push(runId);
+        if (hidden) throw new Error('runner unreachable');
         const run = byRunnerId(runId);
         if (!run) {
           return null;
@@ -1586,6 +1594,9 @@ describe('runner executor forwarding (NOT-1279)', () => {
       calls,
       setMode(next: typeof mode): void {
         mode = next;
+      },
+      setHidden(next: boolean): void {
+        hidden = next;
       },
       finish(submitKey: string): void {
         const run = runs.get(submitKey);
@@ -1657,6 +1668,36 @@ describe('runner executor forwarding (NOT-1279)', () => {
     expect(runner.calls.get).toContain(`runner-${routedId}`);
     expect(service.liveRunIds()).not.toContain(routedId);
 
+    // Temporary Runner unavailability must never invent a terminal outcome:
+    // an accepted run (runnerRunId known) stays `running` and drain-visible
+    // through many absent polls, a cancel attempt reports not-cancelable
+    // without ending the run, and once the Runner answers, cancel routes.
+    flag.on = true;
+    runner.setMode('accept');
+    const launchedSilent = await service.launch(request(cwd));
+    if (launchedSilent.kind !== 'launched') throw new Error(launchedSilent.message);
+    const silentId = launchedSilent.runId;
+    await vi.waitFor(() => {
+      expect(service.record(silentId)).toMatchObject({ runnerRunId: `runner-${silentId}`, state: 'running' });
+    });
+    const pollsBefore = runner.calls.get.length + runner.calls.lookup.length;
+    runner.setHidden(true);
+    await vi.waitFor(() => {
+      expect(runner.calls.get.length + runner.calls.lookup.length).toBeGreaterThan(pollsBefore + 10);
+    });
+    expect(service.record(silentId)).toMatchObject({ executorRoute: 'runner', state: 'running' });
+    expect(service.liveRunIds()).toContain(silentId);
+    const silentStatus = service.status(silentId);
+    expect(silentStatus.found && silentStatus.info.state).toBe('running');
+    expect(await service.cancel(silentId)).toEqual({ kind: 'not_cancelable' });
+    expect(service.record(silentId)).toMatchObject({ state: 'running' });
+    expect(service.liveRunIds()).toContain(silentId);
+    runner.setHidden(false);
+    expect(await service.cancel(silentId)).toEqual({ kind: 'canceled' });
+    expect(runner.calls.cancel).toContain(`runner-${silentId}`);
+    expect(await launchedSilent.completion).toMatchObject({ state: 'canceled' });
+    expect(adapter.starts).toEqual([]);
+
     // Cancel stays routed after the flag flips off, still with zero local spawns.
     flag.on = true;
     runner.setMode('accept');
@@ -1673,11 +1714,15 @@ describe('runner executor forwarding (NOT-1279)', () => {
     expect(createAdapter).not.toHaveBeenCalled();
 
     // A confirmed pre-submit failure is the only fallback: the local run
-    // still gets worker isolation and exactly one queued Deck wake.
+    // still gets worker isolation and exactly one queued Deck wake. The
+    // `beforeStart` gate that already succeeded before submit must not run
+    // a second time on the local entry (it is not guaranteed idempotent).
     flag.on = true;
     runner.setMode('pre-submit-fail');
     const localWake = 'b'.repeat(64);
-    const local = await service.start(request(cwd, { wakeTarget: localWake }));
+    const beforeStart = vi.fn(async () => ({ ok: true as const }));
+    const local = await service.start(request(cwd, { wakeTarget: localWake }), { beforeStart });
+    expect(beforeStart).toHaveBeenCalledTimes(1);
     if (local.kind !== 'finished') throw new Error(local.message);
     expect(local).toMatchObject({ state: 'ended', sessionId: 'ses_local' });
     expect(adapter.starts).toHaveLength(1);
@@ -1709,11 +1754,113 @@ describe('runner executor forwarding (NOT-1279)', () => {
       runnerPollMs: 1,
     }).service;
     expect(restarted.record(routedId)).toMatchObject({ executorRoute: 'runner', state: 'ended' });
+    expect(restarted.record(silentId)).toMatchObject({ executorRoute: 'runner', state: 'canceled' });
     expect(restarted.record(launched2.runId)).toMatchObject({ executorRoute: 'runner', state: 'canceled' });
     const restartedLocal = restarted.status(local.runId);
     expect(restartedLocal.found && restartedLocal.info.state).toBe('ended');
     const restartedPlain = restarted.status(plain.runId);
     expect(restartedPlain.found && restartedPlain.info.state).toBe('ended');
+  });
+
+  it('wires the production HTTP transport in the backend host and keeps the submit taxonomy', async () => {
+    const input = {
+      runId: 'run-1',
+      submitKey: 'run-1',
+      deckId: 'deck-1',
+      deckName: 'api',
+      client: 'codex' as const,
+      cwd: '/tmp/wd',
+      prompt: 'hi',
+      tools: 'edit' as const,
+    };
+    const snapshot = { runId: 'runner-run-1', state: 'running', sessionId: 'ses_1', events: [] };
+    const jsonResponse = (status: number, body: unknown): Response =>
+      ({ status, text: async () => JSON.stringify(body) }) as Response;
+    type FetchCall = { url: string; init: RequestInit };
+    const stubFetch = (handler: (call: FetchCall) => Promise<Response>) => {
+      const calls: FetchCall[] = [];
+      const fetchStub = (async (url: unknown, init?: RequestInit): Promise<Response> => {
+        const call = { url: String(url), init: init ?? {} };
+        calls.push(call);
+        return handler(call);
+      }) as typeof fetch;
+      return { calls, fetchStub };
+    };
+
+    // Accepted submit: POST /runs with the submit key + bearer token.
+    const accepted = stubFetch(async () => jsonResponse(201, snapshot));
+    const executor = createHttpRunnerExecutor({
+      baseUrl: 'https://runner.test/',
+      token: 'sekret',
+      fetch: accepted.fetchStub,
+    });
+    await expect(executor.submit(input)).resolves.toMatchObject({ runId: 'runner-run-1', state: 'running' });
+    expect(accepted.calls).toHaveLength(1);
+    expect(accepted.calls[0].url).toBe('https://runner.test/runs');
+    expect(accepted.calls[0].init.method).toBe('POST');
+    expect(accepted.calls[0].init.headers).toMatchObject({
+      'idempotency-key': 'run-1',
+      authorization: 'Bearer sekret',
+    });
+
+    // Lookup by submit key and 404 reads.
+    const reading = stubFetch(async (call) =>
+      call.url.includes('/by-submit-key/') ? jsonResponse(200, snapshot) : jsonResponse(404, {}),
+    );
+    const reader = createHttpRunnerExecutor({ baseUrl: 'https://runner.test', fetch: reading.fetchStub });
+    await expect(reader.lookupBySubmitKey('run-1')).resolves.toMatchObject({ runId: 'runner-run-1' });
+    expect(reading.calls[0].url).toBe('https://runner.test/runs/by-submit-key/run-1');
+    await expect(reader.getRun('missing')).resolves.toBeNull();
+
+    // Confirmed pre-submit: connection refused before connect, HTTP 4xx.
+    const refused = new TypeError('fetch failed');
+    (refused as { cause?: unknown }).cause = { code: 'ECONNREFUSED' };
+    const unreachable = createHttpRunnerExecutor({
+      baseUrl: 'https://runner.test',
+      fetch: (async () => {
+        throw refused;
+      }) as typeof fetch,
+    });
+    await expect(unreachable.submit(input)).rejects.toBeInstanceOf(RunnerPreSubmitError);
+    const refusedByHttp = createHttpRunnerExecutor({
+      baseUrl: 'https://runner.test',
+      fetch: (async () => jsonResponse(400, {})) as typeof fetch,
+    });
+    await expect(refusedByHttp.submit(input)).rejects.toBeInstanceOf(RunnerPreSubmitError);
+
+    // Uncertain: timeout/abort and HTTP 5xx may already have been accepted.
+    const abortError = new Error('The operation was aborted');
+    abortError.name = 'AbortError';
+    const timedOut = createHttpRunnerExecutor({
+      baseUrl: 'https://runner.test',
+      fetch: (async () => {
+        throw abortError;
+      }) as typeof fetch,
+    });
+    await expect(timedOut.submit(input)).rejects.toBeInstanceOf(RunnerSubmitUncertainError);
+    const fiveOhThree = createHttpRunnerExecutor({
+      baseUrl: 'https://runner.test',
+      fetch: (async () => jsonResponse(503, {})) as typeof fetch,
+    });
+    await expect(fiveOhThree.submit(input)).rejects.toBeInstanceOf(RunnerSubmitUncertainError);
+
+    // Production host wiring: the backend dependency builder supplies the
+    // transport itself (no test injection needed). With no Runner URL in
+    // the environment, submits fail confirmed pre-submit (local fallback).
+    const previousUrl = process.env.AGENT_DECK_RUNNER_URL;
+    delete process.env.AGENT_DECK_RUNNER_URL;
+    try {
+      const deps = backendAgentRunDeps({} as never, makeDir('ad-svc-runner-host-'));
+      expect(deps.runnerExecutor).toBeDefined();
+      await expect(deps.runnerExecutor!.submit(input)).rejects.toBeInstanceOf(RunnerPreSubmitError);
+      await expect(createRunnerExecutorFromEnv({}).submit(input)).rejects.toBeInstanceOf(RunnerPreSubmitError);
+    } finally {
+      if (previousUrl === undefined) {
+        delete process.env.AGENT_DECK_RUNNER_URL;
+      } else {
+        process.env.AGENT_DECK_RUNNER_URL = previousUrl;
+      }
+    }
   });
 });
 
