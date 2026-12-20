@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { AGENT_DECK_SESSION_HEADER } from '@agent-deck/shared';
 
-import { ClientGrantStore, parseGrantToken } from '../auth/client-grants';
+import { ClientGrantStore, JOB_GRANT_DISPATCHER_HEADER, parseGrantToken } from '../auth/client-grants';
 import { AuditStore } from '../audit/store';
 import { DatabaseManager } from '../models/database';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
@@ -325,6 +325,110 @@ describe('owner-only agent grants (NOT-318)', () => {
 
     const legacy = grants.issueGrant({ label: 'legacy', defaultDeck: deckA.id, runsEnabled: true });
     expect(legacy.grant.finalizationEnabled).toBe(false);
+  });
+
+  it('NOT-1267/1268 runner issuance derives issuer from the authenticated dispatcher; renewal refuses body issuers and legacy grants', async () => {
+    const adminSecret = `route-test-admin-secret-${'0'.repeat(24)}`;
+    const savedSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+    process.env.AGENT_DECK_ADMIN_SECRET = adminSecret;
+    try {
+      const { fastify, store, grants, deckA } = await buildApp();
+      const ownerAuth = dashboardAuthHeaders(store);
+      const dispatcherAuth = {
+        authorization: `Bearer ${adminSecret}`,
+        [JOB_GRANT_DISPATCHER_HEADER]: 'dispatcher-a',
+      };
+      const runnerPayload = {
+        label: 'route-runner',
+        defaultDeck: deckA.id,
+        runId: 'run-route-1268',
+        workspaceRoot: '/ws/runner',
+        profile: 'edit',
+        submitter: 'submitter-1',
+      };
+
+      // The local dispatcher issues under its authenticated identity.
+      const issued = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: runnerPayload,
+      });
+      expect(issued.statusCode).toBe(201);
+      const issuedBody = issued.json();
+      expect(issuedBody.data.grant).toMatchObject({
+        grantKind: 'runner',
+        issuer: 'dispatcher-a',
+        submitter: 'submitter-1',
+        profile: 'edit',
+      });
+      const runnerGrantId = issuedBody.data.grant.id as string;
+      const runnerToken = issuedBody.data.token as string;
+
+      // A body-supplied issuer is refused on issuance and renewal alike:
+      // the stored issuer string is never the caller's proof of identity.
+      const spoofedCreate = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: dispatcherAuth,
+        payload: { ...runnerPayload, issuer: 'dispatcher-b' },
+      });
+      expect(spoofedCreate.statusCode).toBe(400);
+      const spoofedRenew = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${runnerGrantId}/renew`,
+        headers: ownerAuth,
+        payload: { issuer: 'dispatcher-a' },
+      });
+      expect(spoofedRenew.statusCode).toBe(400);
+      expect(grants.authenticateToken(runnerToken)).not.toBeNull();
+
+      // The owner dashboard is a different authenticated issuer: it cannot
+      // renew the dispatcher's grant, but the dispatcher itself can.
+      const ownerRenew = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${runnerGrantId}/renew`,
+        headers: ownerAuth,
+      });
+      expect(ownerRenew.statusCode).toBe(403);
+      const renewed = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${runnerGrantId}/renew`,
+        headers: dispatcherAuth,
+      });
+      expect(renewed.statusCode).toBe(200);
+      expect(renewed.json().data.token).not.toBe(runnerToken);
+      expect(grants.authenticateToken(runnerToken)).toBeNull();
+      expect(grants.authenticateToken(renewed.json().data.token)).not.toBeNull();
+      expect(JSON.stringify(renewed.json().data.grant)).not.toContain(renewed.json().data.token);
+
+      // Owner-dashboard issuance derives `owner` the same way.
+      const ownerIssued = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: ownerAuth,
+        payload: { ...runnerPayload, label: 'owner-runner', runId: 'run-owner-1268' },
+      });
+      expect(ownerIssued.statusCode).toBe(201);
+      expect(ownerIssued.json().data.grant).toMatchObject({ grantKind: 'runner', issuer: 'owner' });
+
+      // Legacy agent grants are never renewed into five-minute credentials.
+      const legacy = grants.issueGrant({ label: 'legacy-route', defaultDeck: deckA.id });
+      const legacyRenew = await fastify.inject({
+        method: 'POST',
+        url: `/api/agent-grants/${legacy.grant.id}/renew`,
+        headers: ownerAuth,
+      });
+      expect(legacyRenew.statusCode).toBe(409);
+      expect(grants.getGrant(legacy.grant.id)?.expiresAt).toBeNull();
+      expect(grants.authenticateToken(legacy.token)).not.toBeNull();
+    } finally {
+      if (savedSecret === undefined) {
+        delete process.env.AGENT_DECK_ADMIN_SECRET;
+      } else {
+        process.env.AGENT_DECK_ADMIN_SECRET = savedSecret;
+      }
+    }
   });
 
   it('agent session headers do not satisfy the dashboard policy', async () => {
