@@ -12,11 +12,14 @@ import {
   createRunAdapter,
   findRunMetaByTokenHash,
   hashRunToken,
+  listRunWakes,
   metaPathForLog,
   readRunMeta,
   runPaths,
   runTokenPointerPath,
   RUN_SUPPORTED_CLIENTS,
+  RunnerPreSubmitError,
+  RunnerSubmitUncertainError,
   writeRunMeta,
   type AdapterStartArgs,
   type AgentRunRequest,
@@ -24,8 +27,12 @@ import {
   type ClientAdapter,
   type NormalizedEvent,
   type RunClient,
+  type RunLogLine,
   type RunMeta,
   type RunQueryFn,
+  type RunnerExecutorTransport,
+  type RunnerRunSnapshot,
+  type RunnerRunState,
 } from './index';
 import { buildCursorArgv } from './cursor';
 import { buildMuseArgv } from './muse';
@@ -1511,6 +1518,202 @@ describe('worker model (NOT-767)', () => {
     expect(legacy.found && legacy.info).toMatchObject({ runId: legacyRunId, state: 'ended' });
     expect(legacy.found && legacy.info).not.toHaveProperty('model');
     expect(legacy.found && legacy.info).not.toHaveProperty('actualModel');
+  });
+});
+
+describe('runner executor forwarding (NOT-1279)', () => {
+  /** In-memory fake Runner: accepts by submit key, no process, no network. */
+  function fakeRunner() {
+    const ts = '2026-12-20T00:00:00.000Z';
+    type FakeRun = {
+      runnerRunId: string;
+      state: RunnerRunState;
+      sessionId: string;
+      events: RunLogLine[];
+    };
+    const runs = new Map<string, FakeRun>();
+    const calls = { submit: [] as string[], lookup: [] as string[], get: [] as string[], cancel: [] as string[] };
+    let mode: 'accept' | 'accept-then-timeout' | 'pre-submit-fail' = 'accept';
+    const snapshotOf = (run: FakeRun): RunnerRunSnapshot => ({
+      runId: run.runnerRunId,
+      state: run.state,
+      sessionId: run.sessionId,
+      events: [...run.events],
+    });
+    const byRunnerId = (runId: string): FakeRun | undefined =>
+      [...runs.values()].find((run) => run.runnerRunId === runId);
+    const transport: RunnerExecutorTransport = {
+      async submit(input) {
+        calls.submit.push(input.submitKey);
+        if (mode === 'pre-submit-fail') {
+          throw new RunnerPreSubmitError('runner unreachable before submit');
+        }
+        const run: FakeRun = {
+          runnerRunId: `runner-${input.submitKey}`,
+          state: 'running',
+          sessionId: 'ses_runner',
+          events: [{ t: 'text', ts, text: '◆ api · 1 MCP · 0 keys · 2 playbooks' }],
+        };
+        runs.set(input.submitKey, run);
+        if (mode === 'accept-then-timeout') {
+          throw new RunnerSubmitUncertainError('submit timed out after acceptance');
+        }
+        return snapshotOf(run);
+      },
+      async lookupBySubmitKey(key) {
+        calls.lookup.push(key);
+        const run = runs.get(key);
+        return run ? snapshotOf(run) : null;
+      },
+      async getRun(runId) {
+        calls.get.push(runId);
+        const run = byRunnerId(runId);
+        return run ? snapshotOf(run) : null;
+      },
+      async cancelRun(runId) {
+        calls.cancel.push(runId);
+        const run = byRunnerId(runId);
+        if (!run) {
+          return null;
+        }
+        run.state = 'canceled';
+        run.events = [...run.events, { t: 'canceled', ts, sessionId: run.sessionId }];
+        return snapshotOf(run);
+      },
+    };
+    return {
+      transport,
+      calls,
+      setMode(next: typeof mode): void {
+        mode = next;
+      },
+      finish(submitKey: string): void {
+        const run = runs.get(submitKey);
+        if (!run) {
+          throw new Error(`unknown fake runner run ${submitKey}`);
+        }
+        run.state = 'ended';
+        run.events = [
+          ...run.events,
+          { t: 'result', ts, sessionId: run.sessionId, subtype: 'success', result: 'done' },
+          { t: 'end', ts, sessionId: run.sessionId },
+        ];
+      },
+    };
+  }
+
+  it('forwards to a fake Runner, reconciles an uncertain submit by key, and keeps local fallback', async () => {
+    const home = makeDir('ad-svc-runner-home-');
+    const cwd = makeDir('ad-svc-runner-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents('ses_local') });
+    const verifyIsolation = vi.fn(() => ({ ok: true as const }));
+    const flag = { on: true };
+    const runner = fakeRunner();
+    const { service, createAdapter } = makeService(home, adapter, {
+      workerMemoryLimits: { high: '2500M', max: '3G' },
+      verifyWorkerMemoryIsolation: verifyIsolation,
+      runnerExecutor: runner.transport,
+      runnerExecutorEnabled: () => flag.on,
+      runnerPollMs: 1,
+    });
+    const wakeTarget = 'a'.repeat(64);
+
+    // The Runner accepts, then the submit times out: reconciliation by key
+    // recovers the same Deck run id, with no local spawn, isolation, or wake.
+    runner.setMode('accept-then-timeout');
+    const launched = await service.launch(request(cwd, { wakeTarget }));
+    if (launched.kind !== 'launched') throw new Error(launched.message);
+    const routedId = launched.runId;
+    expect(runner.calls.lookup).toContain(routedId);
+    expect(createAdapter).not.toHaveBeenCalled();
+    expect(adapter.starts).toEqual([]);
+    expect(verifyIsolation).not.toHaveBeenCalled();
+    expect(listRunWakes(home)).toEqual([]);
+    expect(service.record(routedId)).toMatchObject({
+      executorRoute: 'runner',
+      runnerSubmitKey: routedId,
+      runnerRunId: `runner-${routedId}`,
+      state: 'running',
+    });
+    expect(service.record(routedId)).not.toHaveProperty('wakeTarget');
+    await vi.waitFor(() => {
+      expect(service.events(routedId)?.events.map((entry) => entry.event.t)).toEqual(['text']);
+    });
+    // Drain accounting counts the routed run while it is live.
+    expect(service.liveRunIds()).toContain(routedId);
+
+    // Flag flips off: get still follows the persisted route to the Runner.
+    flag.on = false;
+    runner.finish(routedId);
+    expect(await launched.completion).toMatchObject({
+      kind: 'finished',
+      runId: routedId,
+      state: 'ended',
+      sessionId: 'ses_runner',
+    });
+    const routedStatus = service.status(routedId);
+    expect(routedStatus.found && routedStatus.info).toMatchObject({ state: 'ended', executorRoute: 'runner' });
+    expect(service.events(routedId)?.events.map((entry) => entry.event.t)).toEqual(['text', 'result', 'end']);
+    expect(runner.calls.get).toContain(`runner-${routedId}`);
+    expect(service.liveRunIds()).not.toContain(routedId);
+
+    // Cancel stays routed after the flag flips off, still with zero local spawns.
+    flag.on = true;
+    runner.setMode('accept');
+    const launched2 = await service.launch(request(cwd));
+    if (launched2.kind !== 'launched') throw new Error(launched2.message);
+    flag.on = false;
+    expect(service.liveRunIds()).toContain(launched2.runId);
+    expect(await service.cancel(launched2.runId)).toEqual({ kind: 'canceled' });
+    expect(runner.calls.cancel).toContain(`runner-${launched2.runId}`);
+    expect(await launched2.completion).toMatchObject({ state: 'canceled' });
+    const canceledStatus = service.status(launched2.runId);
+    expect(canceledStatus.found && canceledStatus.info.state).toBe('canceled');
+    expect(adapter.starts).toEqual([]);
+    expect(createAdapter).not.toHaveBeenCalled();
+
+    // A confirmed pre-submit failure is the only fallback: the local run
+    // still gets worker isolation and exactly one queued Deck wake.
+    flag.on = true;
+    runner.setMode('pre-submit-fail');
+    const localWake = 'b'.repeat(64);
+    const local = await service.start(request(cwd, { wakeTarget: localWake }));
+    if (local.kind !== 'finished') throw new Error(local.message);
+    expect(local).toMatchObject({ state: 'ended', sessionId: 'ses_local' });
+    expect(adapter.starts).toHaveLength(1);
+    expect(adapter.starts[0].workerMemory?.unit).toBe(`agent-deck-worker-${local.runId}.service`);
+    expect(verifyIsolation).toHaveBeenCalled();
+    expect(service.record(local.runId)).toMatchObject({
+      wakeTarget: localWake,
+      workerUnit: `agent-deck-worker-${local.runId}.service`,
+      state: 'ended',
+    });
+    expect(service.record(local.runId)).not.toHaveProperty('executorRoute');
+    expect(listRunWakes(home)).toEqual([local.runId]);
+
+    // Flag off: plain local run, no new Runner submit.
+    const submitsBefore = runner.calls.submit.length;
+    flag.on = false;
+    runner.setMode('accept');
+    const plain = await service.start(request(cwd));
+    if (plain.kind !== 'finished') throw new Error(plain.message);
+    expect(plain).toMatchObject({ state: 'ended' });
+    expect(runner.calls.submit).toHaveLength(submitsBefore);
+    expect(adapter.starts).toHaveLength(2);
+
+    // A fresh service over the same home reads every record back: routed
+    // runs keep their route, local runs stay local.
+    const restarted = makeService(home, adapter, {
+      runnerExecutor: runner.transport,
+      runnerExecutorEnabled: () => flag.on,
+      runnerPollMs: 1,
+    }).service;
+    expect(restarted.record(routedId)).toMatchObject({ executorRoute: 'runner', state: 'ended' });
+    expect(restarted.record(launched2.runId)).toMatchObject({ executorRoute: 'runner', state: 'canceled' });
+    const restartedLocal = restarted.status(local.runId);
+    expect(restartedLocal.found && restartedLocal.info.state).toBe('ended');
+    const restartedPlain = restarted.status(plain.runId);
+    expect(restartedPlain.found && restartedPlain.info.state).toBe('ended');
   });
 });
 

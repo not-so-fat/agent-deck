@@ -810,7 +810,7 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       }
       live.mirrored = events.length;
     }
-    if (snapshot.runId && snapshot.runId !== live.runnerRunId) {
+    if (snapshot.runId && live.meta.runnerRunId !== snapshot.runId) {
       live.runnerRunId = snapshot.runId;
       live.meta.runnerRunId = snapshot.runId;
       dirty = true;
