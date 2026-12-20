@@ -14,6 +14,9 @@ export const AUDIT_EVENTS = [
   // runner-grant tool denials (tool name only, never payloads or bearers).
   'grant.renewed',
   'grant.tool_denied',
+  // NOT-1289: repository installation-token mint denied (fixed reason
+  // code only — never the signing key or a provider token).
+  'grant.repository_token_denied',
   'deck.selection_denied',
   'owner.sign_in_succeeded',
   'owner.sign_in_failed',
@@ -96,6 +99,8 @@ export type AuditReasonCode =
   | 'client_approved'
   // Credential runs: a worker-profile caller reached the execute route.
   | 'profile_denied'
+  // NOT-1289: GitHub App installation-token mint denied for a grant.
+  | 'repository_token_denied'
   // NOT-703: a standing-admin session tried the assignment-update switch path.
   | 'standing_admin'
   // NOT-750: an operator drain closed run admission before a planned restart.
