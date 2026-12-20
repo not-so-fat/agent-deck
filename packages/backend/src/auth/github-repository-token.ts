@@ -29,8 +29,12 @@ import {
  *
  * Minting uses only the App-JWT-supported flow: `POST
  * /app/installations/{id}/access_tokens` restricted by the approved
- * repository name (`repository_names`) and the single `contents`
- * permission. (GitHub's repository listing, `GET
+ * repository name (`repositories: [<name>]` — one of the two selection
+ * fields GitHub's create-token contract supports, alongside
+ * `repository_ids`; there is no `repository_names` field, and GitHub
+ * ignores unknown fields and defaults a request with no selection to
+ * every repository the installation can access) and the single
+ * `contents` permission. (GitHub's repository listing, `GET
  * /installation/repositories`, is authenticated with an already-created
  * installation token — there is no App-JWT listing endpoint, and none
  * is called.) The provider response is then verified before the token
@@ -39,19 +43,27 @@ import {
  * least-privilege `contents` permission, and the provider expiry still
  * in the future. A token that fails verification — already expired, or
  * wider than approved — is revoked at the provider and discarded,
- * never returned.
+ * never returned; if that revocation itself fails, the token stays in
+ * the revocable registry (below) so a later revoke retries it.
  *
  * The minted token exists in the return value of a successful mint
- * (the grant issuance/renewal response, once) and, in memory only, in
- * this service's revocable registry keyed by grant id, so a revoke
- * request can invalidate the issued credential at GitHub (`DELETE
- * /installation/token`) instead of only blocking new mints. It is
- * never persisted to disk, logged, audited, or placed in an MCP
- * response; denial results carry a fixed reason code and nothing else.
- * Retention is process-local: after a restart the registry is empty
- * and an already-issued token simply expires at its provider expiry
- * (≤1h) — local grant revocation still blocks authentication and any
- * new mint.
+ * (the grant issuance/renewal response, once) and in this service's
+ * revocable registry keyed by grant id, so a revoke request can
+ * invalidate the issued credential at GitHub (`DELETE
+ * /installation/token`) instead of only blocking new mints. The
+ * registry is mirrored into the configured secret store (one account
+ * per grant, alongside the signing material), so the revocable
+ * reference survives an ordinary process restart: a fresh service
+ * instance over the same store can still revoke tokens minted by its
+ * predecessor. Entries are pruned once the provider expiry passes,
+ * and the store entry is deleted when the last live token for a grant
+ * is revoked. The token is never written to the grant row, logged,
+ * audited, or placed in an MCP response; denial results carry a fixed
+ * reason code and nothing else. (Tokens minted before this registry
+ * was persisted lived in memory only; their references cannot be
+ * recovered retroactively, so they are bounded by their ≤1h provider
+ * expiry — local grant revocation still blocks authentication and any
+ * new mint for them.)
  */
 
 export const GITHUB_APP_ID_ACCOUNT = 'github-app:app-id';
@@ -73,7 +85,12 @@ export type RepositoryTokenDenialReason =
 export type RepositoryTokenResult =
   | {
       ok: true;
-      /** Shown once in the issuance/renewal response; never stored or logged. */
+      /**
+       * Shown once in the issuance/renewal response; never logged or
+       * audited, and never on the grant row. Retained only in the
+       * configured secret store (keyed by grant id) so a later revoke
+       * can invalidate it at the provider, including after a restart.
+       */
       token: string;
       expiresAt: string;
       repositoryId: number;
@@ -91,7 +108,7 @@ export type RepositoryTokenRequest = {
 
 /** Structural view of a persisted grant the mint checks before delegating. */
 export type MintableGrant = {
-  /** Grant id, when known — keys the in-memory revocable registry. */
+  /** Grant id, when known — keys the revocable registry. */
   id?: string;
   repositoryScope: JobGrantRepositoryScope | null;
   profile: RunnerGrantProfile | null;
@@ -176,10 +193,11 @@ type FetchLike = (url: string, init?: { method?: string; headers?: Record<string
  * HTTP provider against the GitHub REST API using only endpoints an
  * App JWT (or the issued token itself) can authenticate:
  * - create: `POST /app/installations/{id}/access_tokens` restricted by
- *   `repository_names: [approvedName]` and the single `contents`
- *   permission. There is no JWT-authenticated repository listing, so
- *   none is attempted — the returned `repositories` selection is
- *   verified by the service instead.
+ *   `repositories: [approvedName]` (GitHub's supported name-selection
+ *   field; `repository_ids` is the id-selection alternative) and the
+ *   single `contents` permission. There is no JWT-authenticated
+ *   repository listing, so none is attempted — the returned
+ *   `repositories` selection is verified by the service instead.
  * - revoke: `DELETE /installation/token`, authenticated with the
  *   installation token being revoked.
  * The mock in the grant-auth fixture pins both requests.
@@ -208,7 +226,10 @@ export class HttpGitHubInstallationProvider implements GitHubInstallationProvide
         method: 'POST',
         headers: { ...this.headers(input.jwt), 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          repository_names: [input.repositoryName],
+          // GitHub's create-token contract accepts `repositories`
+          // (names) or `repository_ids`; with neither, the token
+          // defaults to every repository the installation can access.
+          repositories: [input.repositoryName],
           permissions: { contents: input.permissions.contents },
         }),
       },
@@ -259,6 +280,54 @@ export class HttpGitHubInstallationProvider implements GitHubInstallationProvide
   }
 }
 
+/** One live issued installation token retained for later revocation. */
+type IssuedTokenEntry = { token: string; expiresAtMs: number };
+
+/**
+ * Secret-store account holding a grant's revocable registry entries
+ * (`{ token, expiresAtMs }[]` as JSON). Grant ids are internally
+ * generated (`ag_<uuid>`), but the account name must also be safe for
+ * file-backed stores: anything outside `[A-Za-z0-9_-]` is base64url
+ * encoded under a distinct prefix instead of interpolated raw.
+ */
+function issuedTokenAccount(grantId: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(grantId)
+    ? `github-app:issued-token:${grantId}`
+    : `github-app:issued-token-b64:${Buffer.from(grantId, 'utf8').toString('base64url')}`;
+}
+
+function parseIssuedTokenEntries(raw: string | null): IssuedTokenEntry[] {
+  if (!raw) {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  const entries: IssuedTokenEntry[] = [];
+  for (const entry of parsed) {
+    if (
+      entry &&
+      typeof entry === 'object' &&
+      typeof (entry as { token?: unknown }).token === 'string' &&
+      (entry as { token: string }).token &&
+      typeof (entry as { expiresAtMs?: unknown }).expiresAtMs === 'number' &&
+      Number.isFinite((entry as { expiresAtMs: number }).expiresAtMs)
+    ) {
+      entries.push({
+        token: (entry as { token: string }).token,
+        expiresAtMs: (entry as { expiresAtMs: number }).expiresAtMs,
+      });
+    }
+  }
+  return entries;
+}
+
 /**
  * NOT-1289 minting service. One instance per process, bound to the
  * configured secret store; the provider and clock are injectable so the
@@ -272,13 +341,16 @@ export class GitHubRepositoryTokenService {
     private readonly now: () => number = Date.now,
   ) {}
 
+  /** One live (not yet provider-revoked, unexpired) issued token. */
+  private readonly issuedByGrant = new Map<string, IssuedTokenEntry[]>();
+
   /**
-   * In-memory revocable registry: grant id → the one live installation
-   * token minted for it. Process-local only (see the module note on
-   * restart), pruned once the provider expiry passes. A re-mint for
-   * the same grant revokes the superseded token at the provider.
+   * Grants whose in-memory entries are not yet mirrored in the secret
+   * store (a persist attempt failed). For those grants `loadIssued`
+   * unions memory with the store instead of treating the store as
+   * authoritative; the flag clears on the next successful persist.
    */
-  private readonly issuedByGrant = new Map<string, { token: string; expiresAtMs: number }>();
+  private readonly unpersistedGrants = new Set<string>();
 
   /**
    * Mint for a persisted grant: revoked and expired grants are denied
@@ -374,13 +446,33 @@ export class GitHubRepositoryTokenService {
     const verdict = this.verifyCreated(created, scope, permissions);
     if (!verdict.ok) {
       // A created-but-unusable token (expired, or wider/different than
-      // approved) must not linger at the provider: revoke it
-      // best-effort, then drop it. The denial still carries no token.
-      await this.revokeTokenBestEffort(created.token);
+      // approved) must not linger at the provider: revoke it, then
+      // drop it. If that revocation fails, retain it alongside the
+      // grant's live entries so a later revoke retries it instead of
+      // losing the only reference to a wider-than-approved credential.
+      // The denial still carries no token.
+      if (!(await this.tryRevokeToken(created.token)) && input.grantId) {
+        await this.trackIssuedForRevocation(
+          input.grantId,
+          created.token,
+          Date.parse(created.expiresAt),
+        );
+      }
       return verdict;
     }
     if (input.grantId) {
-      await this.retainIssued(input.grantId, verdict.token, Date.parse(verdict.expiresAt));
+      const retained = await this.retainIssued(
+        input.grantId,
+        verdict.token,
+        Date.parse(verdict.expiresAt),
+      );
+      if (!retained) {
+        // Renewal is atomic: the superseded token could not be revoked,
+        // so the new token is not handed out (retainIssued revoked it,
+        // or kept it tracked for a later retry if that failed too) and
+        // the grant's previous credential remains the live one.
+        return { ok: false, reason: 'provider_denied' };
+      }
     }
     return verdict;
   }
@@ -388,66 +480,201 @@ export class GitHubRepositoryTokenService {
   /**
    * Retain a token minted before its grant existed (issuance mints
    * first, persists second) under the new grant id, so a later revoke
-   * can invalidate it at GitHub. Supersedes any previous entry.
+   * can invalidate it at GitHub — including after a process restart,
+   * because the entry is persisted in the configured secret store.
+   * Supersedes any previous entry. Returns false when a superseded
+   * token could not be revoked (see `retainIssued`); the freshly
+   * issued grant has no predecessor, so callers normally see true.
    */
-  async rememberIssuedToken(grantId: string, token: string, expiresAt: string): Promise<void> {
+  async rememberIssuedToken(
+    grantId: string,
+    token: string,
+    expiresAt: string,
+  ): Promise<boolean> {
     const expiresAtMs = Date.parse(expiresAt);
     if (!grantId || !token || !Number.isFinite(expiresAtMs)) {
-      return;
+      return false;
     }
-    await this.retainIssued(grantId, token, expiresAtMs);
+    return this.retainIssued(grantId, token, expiresAtMs);
   }
 
   /**
-   * Invalidate the installation token issued for `grantId` at GitHub
-   * (`DELETE /installation/token`). Returns true only when a retained
-   * token existed and the provider revoked it; on provider failure the
-   * entry is kept so a repeated revoke request can retry, and callers
-   * must report the credential as not revoked. No retained token (a
-   * grant without a repository scope, or one minted by a previous
-   * process) is a provider-free false.
+   * Invalidate every live installation token retained for `grantId`
+   * at GitHub (`DELETE /installation/token` each). Returns true only
+   * when at least one retained token existed and the provider revoked
+   * all of them; tokens whose revocation fails are kept (in memory
+   * and in the secret store) so a repeated revoke request — possibly
+   * from a restarted process — can retry them, and callers must
+   * report the credential as not revoked. No retained token (a grant
+   * without a repository scope, or one whose tokens already expired
+   * or were revoked) is a provider-free false.
    */
   async revokeForGrant(grantId: string): Promise<boolean> {
-    this.pruneExpiredIssued();
-    const issued = this.issuedByGrant.get(grantId);
-    if (!issued) {
+    if (!grantId) {
       return false;
     }
-    try {
-      await this.provider.revokeInstallationToken({ token: issued.token });
-    } catch {
+    const existing = await this.loadIssued(grantId);
+    if (!existing.length) {
       return false;
     }
-    this.issuedByGrant.delete(grantId);
+    const remaining: IssuedTokenEntry[] = [];
+    for (const entry of existing) {
+      if (!(await this.tryRevokeToken(entry.token))) {
+        remaining.push(entry);
+      }
+    }
+    this.setIssued(grantId, remaining);
+    await this.persistIssued(grantId, remaining);
+    return remaining.length === 0;
+  }
+
+  /**
+   * Store `token` as the grant's one live credential, revoking every
+   * superseded entry first. Returns true only when no distinct
+   * previous token remains live. When a superseded revocation fails,
+   * the renewal fails atomically: those entries stay tracked for
+   * retry, the new token is revoked and not handed out — unless that
+   * revocation also fails, in which case the new token is tracked
+   * alongside them for a later revoke. A reference to a live provider
+   * credential is therefore never dropped on failure.
+   */
+  private async retainIssued(
+    grantId: string,
+    token: string,
+    expiresAtMs: number,
+  ): Promise<boolean> {
+    const existing = await this.loadIssued(grantId);
+    const sameToken = existing.find((entry) => entry.token === token);
+    const fresh: IssuedTokenEntry = {
+      token,
+      expiresAtMs: sameToken ? Math.max(sameToken.expiresAtMs, expiresAtMs) : expiresAtMs,
+    };
+    const failed: IssuedTokenEntry[] = [];
+    for (const entry of existing) {
+      if (entry.token !== token && !(await this.tryRevokeToken(entry.token))) {
+        failed.push(entry);
+      }
+    }
+    if (failed.length > 0) {
+      const retained = (await this.tryRevokeToken(token)) ? failed : [...failed, fresh];
+      this.setIssued(grantId, retained);
+      await this.persistIssued(grantId, retained);
+      return false;
+    }
+    const retained = [fresh];
+    this.setIssued(grantId, retained);
+    await this.persistIssued(grantId, retained);
     return true;
   }
 
-  /** Store the live token for a grant, revoking any superseded one. */
-  private async retainIssued(grantId: string, token: string, expiresAtMs: number): Promise<void> {
-    this.pruneExpiredIssued();
-    const previous = this.issuedByGrant.get(grantId);
-    this.issuedByGrant.set(grantId, { token, expiresAtMs });
-    if (previous && previous.token !== token) {
-      await this.revokeTokenBestEffort(previous.token);
+  /**
+   * Track a discarded token whose provider revocation failed,
+   * alongside (never instead of) the grant's live entries, so a
+   * later revoke retries it. Already-expired tokens need no tracking.
+   */
+  private async trackIssuedForRevocation(
+    grantId: string,
+    token: string,
+    expiresAtMs: number,
+  ): Promise<void> {
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= this.now()) {
+      return;
+    }
+    const existing = await this.loadIssued(grantId);
+    if (existing.some((entry) => entry.token === token)) {
+      return;
+    }
+    const retained = [...existing, { token, expiresAtMs }];
+    this.setIssued(grantId, retained);
+    await this.persistIssued(grantId, retained);
+  }
+
+  /** Provider revocation as a boolean; never throws, never logs the token. */
+  private async tryRevokeToken(token: string): Promise<boolean> {
+    try {
+      await this.provider.revokeInstallationToken({ token });
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  /** Best-effort provider revocation; never throws, never logs the token. */
-  private async revokeTokenBestEffort(token: string): Promise<void> {
+  private setIssued(grantId: string, entries: IssuedTokenEntry[]): void {
+    if (entries.length) {
+      this.issuedByGrant.set(grantId, entries);
+    } else {
+      this.issuedByGrant.delete(grantId);
+    }
+  }
+
+  /**
+   * Load a grant's live entries, merging the secret-store mirror so a
+   * restarted process sees its predecessor's tokens. When the store
+   * read succeeds and no persist is outstanding, the store is
+   * authoritative (a predecessor's revoke is not resurrected from this
+   * instance's stale memory); while a persist is outstanding, memory
+   * and store are unioned so unpersisted entries are never lost.
+   * Expired entries are pruned. Store failures degrade to memory.
+   */
+  private async loadIssued(grantId: string): Promise<IssuedTokenEntry[]> {
+    let persisted: IssuedTokenEntry[] | null = null;
     try {
-      await this.provider.revokeInstallationToken({ token });
+      persisted = parseIssuedTokenEntries(
+        await this.secretStore.get(issuedTokenAccount(grantId)),
+      );
     } catch {
-      // The token is dropped either way; an already-expired token is
-      // refused by the provider and needs no further action.
+      persisted = null;
+    }
+    const memory = this.issuedByGrant.get(grantId) ?? [];
+    let merged: IssuedTokenEntry[];
+    if (persisted === null) {
+      merged = memory;
+    } else if (this.unpersistedGrants.has(grantId)) {
+      const byToken = new Map<string, IssuedTokenEntry>();
+      for (const entry of [...persisted, ...memory]) {
+        const previous = byToken.get(entry.token);
+        if (!previous || entry.expiresAtMs > previous.expiresAtMs) {
+          byToken.set(entry.token, entry);
+        }
+      }
+      merged = [...byToken.values()];
+    } else {
+      merged = persisted;
+    }
+    const live = merged.filter((entry) => entry.expiresAtMs > this.now());
+    this.setIssued(grantId, live);
+    return live;
+  }
+
+  /**
+   * Mirror a grant's live entries into the configured secret store
+   * (deleting the account when none remain). Best-effort: on failure
+   * the grant is marked unpersisted so `loadIssued` keeps unioning
+   * memory until a later mutation persists successfully. Never throws
+   * and never logs entry contents.
+   */
+  private async persistIssued(grantId: string, entries: IssuedTokenEntry[]): Promise<boolean> {
+    try {
+      if (entries.length) {
+        await this.secretStore.set(issuedTokenAccount(grantId), JSON.stringify(entries));
+      } else {
+        await this.secretStore.delete(issuedTokenAccount(grantId));
+      }
+      this.unpersistedGrants.delete(grantId);
+      return true;
+    } catch {
+      this.unpersistedGrants.add(grantId);
+      return false;
     }
   }
 
   private pruneExpiredIssued(): void {
     const nowMs = this.now();
-    for (const [grantId, issued] of this.issuedByGrant) {
-      if (issued.expiresAtMs <= nowMs) {
-        this.issuedByGrant.delete(grantId);
-      }
+    for (const [grantId, entries] of this.issuedByGrant) {
+      this.setIssued(
+        grantId,
+        entries.filter((entry) => entry.expiresAtMs > nowMs),
+      );
     }
   }
 

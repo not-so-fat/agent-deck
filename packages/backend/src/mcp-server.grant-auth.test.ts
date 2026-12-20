@@ -1006,6 +1006,12 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     type GhCall = { method: string; url: string; authorization: string; body: string };
     const ghCalls: GhCall[] = [];
     let providerMode: 'ok' | 'expired' | 'wide' = 'ok';
+    // Token the mock installation returns for a successful create;
+    // the renewal-cleanup block below rotates it so the superseded
+    // and replacement credentials are distinguishable.
+    let mintedToken = fx.provider.token;
+    // When set, `DELETE /installation/token` for this token fails (500).
+    let failRevokeForToken: string | null = null;
     const ghFetch = async (
       url: string,
       init?: { method?: string; headers?: Record<string, string>; body?: string },
@@ -1023,22 +1029,43 @@ describe('MCP remote grant authorization (NOT-318)', () => {
         json: async () => body,
       });
       if (url.endsWith('/installation/token')) {
+        if (
+          failRevokeForToken &&
+          init?.headers?.Authorization === `Bearer ${failRevokeForToken}`
+        ) {
+          return {
+            ok: false,
+            status: 500,
+            headers: { get: (_name: string) => null },
+            json: async () => ({}),
+          };
+        }
         return respond({});
       }
       if (url.endsWith('/access_tokens')) {
         const requested = JSON.parse(init?.body ?? '{}') as {
-          repository_names?: string[];
+          repositories?: string[];
+          repository_ids?: number[];
           permissions: { contents: string };
         };
         const approvedFullName = `${fx.approvedRead.repository.owner}/${fx.approvedRead.repository.repo}`;
+        // Model GitHub's contract faithfully: only `repositories`
+        // (names) or `repository_ids` select the token's scope. Any
+        // other shape — including an unsupported `repository_names`
+        // field, which GitHub ignores — grants every repository the
+        // installation can access, i.e. a wider-than-approved token.
         const nameOk =
-          Array.isArray(requested.repository_names) &&
-          requested.repository_names.length === 1 &&
-          requested.repository_names[0].toLowerCase() ===
+          Array.isArray(requested.repositories) &&
+          requested.repositories.length === 1 &&
+          requested.repositories[0].toLowerCase() ===
             fx.approvedRead.repository.repo.toLowerCase();
-        const wideResponse = !nameOk || providerMode === 'wide';
+        const idOk =
+          Array.isArray(requested.repository_ids) &&
+          requested.repository_ids.length === 1 &&
+          requested.repository_ids[0] === fx.provider.repositoryId;
+        const wideResponse = !(nameOk || idOk) || providerMode === 'wide';
         return respond({
-          token: providerMode === 'expired' ? fx.provider.expiredToken : fx.provider.token,
+          token: providerMode === 'expired' ? fx.provider.expiredToken : mintedToken,
           expires_at:
             providerMode === 'expired'
               ? new Date(now - 1000).toISOString()
@@ -1112,12 +1139,16 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       permissions: { contents: 'read' },
     });
     // Exactly one provider call: the App-JWT token creation restricted
-    // by the approved repository name — no repository listing at all.
+    // via GitHub's supported `repositories` name selection — no
+    // repository listing at all. (An unsupported field such as
+    // `repository_names` would be ignored by GitHub and widen the
+    // token to every installation repository; the mock models that,
+    // and the exact-body assertion pins the supported field.)
     expect(ghCalls).toHaveLength(1);
     expect(ghCalls.every((call) => call.method !== 'GET')).toBe(true);
     expect(createCalls()).toHaveLength(1);
     expect(JSON.parse(createCalls()[0].body)).toEqual({
-      repository_names: [fx.approvedRead.repository.repo],
+      repositories: [fx.approvedRead.repository.repo],
       permissions: { contents: 'read' },
     });
     // The provider call is JWT-authenticated (never a PAT) and the JWT
@@ -1184,7 +1215,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     const pushMint = await mint.mintForGrant(pushIssued.grant);
     expect(pushMint.ok && pushMint.permissions).toEqual({ contents: 'write' });
     expect(JSON.parse(createCalls()[createCalls().length - 1].body)).toEqual({
-      repository_names: [fx.approvedPush.repository.repo],
+      repositories: [fx.approvedPush.repository.repo],
       permissions: { contents: 'write' },
     });
 
@@ -1248,16 +1279,30 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     // repository credential is revoked at the provider itself
     // (`DELETE /installation/token` with the issued token), not merely
     // blocked from re-minting. A repeat revoke is a provider-free no-op.
+    //
+    // The revoke is driven by a fresh service instance over the same
+    // configured secret store — a simulated VPS process restart. It
+    // still finds and revokes the credential minted by its predecessor
+    // because the revocable reference was persisted in the secret
+    // store at mint time, not held only in the old process's memory.
+    const restartedMint = new GitHubRepositoryTokenService(
+      secretStore,
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
     expect(grantStore.revokeGrant(pushIssued.grant.id)).toBe(true);
     expect(grantStore.authenticateToken(pushIssued.token)).toBeNull();
     const deletesBeforeRevoke = deleteCalls().length;
-    expect(await mint.revokeForGrant(pushIssued.grant.id)).toBe(true);
+    expect(await restartedMint.revokeForGrant(pushIssued.grant.id)).toBe(true);
     expect(deleteCalls()).toHaveLength(deletesBeforeRevoke + 1);
     expect(deleteCalls()[deleteCalls().length - 1].url.endsWith('/installation/token')).toBe(true);
     expect(deleteCalls()[deleteCalls().length - 1].authorization).toBe(
       `Bearer ${fx.provider.token}`,
     );
+    // The pre-restart instance shares the persisted registry: the
+    // revocation is not repeated, and a repeat revoke is a no-op.
     expect(await mint.revokeForGrant(pushIssued.grant.id)).toBe(false);
+    expect(await restartedMint.revokeForGrant(pushIssued.grant.id)).toBe(false);
     expect(deleteCalls()).toHaveLength(deletesBeforeRevoke + 1);
     const callsBeforeRevokedMint = ghCalls.length;
     expect(await mint.mintForGrant(grantStore.getGrant(pushIssued.grant.id)!)).toEqual({
@@ -1273,6 +1318,49 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     expect(JSON.stringify(afterRevoke.body)).not.toContain(fx.provider.token);
     expect(established).toHaveLength(1);
 
+    // Failed renewal cleanup is atomic and retryable: when revoking
+    // the superseded token fails, the renewal denies without handing
+    // out the new token (which is revoked at the provider), the old
+    // credential's reference is preserved — including across a
+    // restart — and a later revoke retries and completes it. The
+    // grant never ends up with a second live credential it cannot
+    // revoke, nor loses track of the first.
+    const trackedIssued = grantStore.issueRunnerGrant({
+      ...fx.approvedRead.issue,
+      label: 'repo-1289-renew-cleanup',
+      runId: 'run-1289-renew-cleanup',
+      repository: fx.approvedRead.repository,
+    });
+    mintedToken = 'gho_renew_old_token';
+    const trackedMint = await mint.mintForGrant(trackedIssued.grant);
+    expect(trackedMint.ok).toBe(true);
+    mintedToken = 'gho_renew_new_token';
+    failRevokeForToken = 'gho_renew_old_token';
+    const failedRenewalMint = await mint.mintForGrant(trackedIssued.grant);
+    expect(failedRenewalMint).toEqual({ ok: false, reason: 'provider_denied' });
+    expect(JSON.stringify(failedRenewalMint)).not.toContain('gho_renew_new_token');
+    const deletesFor = (token: string) =>
+      deleteCalls().filter((call) => call.authorization === `Bearer ${token}`);
+    // The replacement was revoked exactly once and never handed out;
+    // the superseded token's failed revocation was attempted once.
+    expect(deletesFor('gho_renew_new_token')).toHaveLength(1);
+    expect(deletesFor('gho_renew_old_token')).toHaveLength(1);
+    // After a simulated restart the preserved reference is still
+    // there: revoke retries it (still failing → false, entry kept)…
+    const restartedTrackedMint = new GitHubRepositoryTokenService(
+      secretStore,
+      new HttpGitHubInstallationProvider(ghFetch),
+      () => now,
+    );
+    expect(await restartedTrackedMint.revokeForGrant(trackedIssued.grant.id)).toBe(false);
+    expect(deletesFor('gho_renew_old_token')).toHaveLength(2);
+    // …and once the provider recovers, the retry revokes it for real.
+    failRevokeForToken = null;
+    expect(await restartedTrackedMint.revokeForGrant(trackedIssued.grant.id)).toBe(true);
+    expect(deletesFor('gho_renew_old_token')).toHaveLength(3);
+    expect(deletesFor('gho_renew_new_token')).toHaveLength(1);
+    mintedToken = fx.provider.token;
+
     // Boundary assertions: no signing key, no repository token, and no
     // grant secret appears in audit rows, logs, or MCP responses.
     const serializedAudit = JSON.stringify(auditStore.list({ limit: 50 }));
@@ -1280,6 +1368,8 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     for (const secret of [
       fx.provider.token,
       fx.provider.expiredToken,
+      'gho_renew_old_token',
+      'gho_renew_new_token',
       privateKeyPem,
       readIssued.token,
       pushIssued.token,
@@ -1290,5 +1380,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     }
     expect(JSON.stringify(readIssued.grant)).not.toContain(fx.provider.token);
     expect(JSON.stringify(pushIssued.grant)).not.toContain(privateKeyPem);
+    expect(JSON.stringify(trackedIssued.grant)).not.toContain('gho_renew_old_token');
+    expect(JSON.stringify(trackedIssued.grant)).not.toContain('gho_renew_new_token');
   });
 });

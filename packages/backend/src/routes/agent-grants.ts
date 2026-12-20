@@ -338,9 +338,10 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         ...(repositoryScope ? { repository: repositoryScope } : {}),
       });
       // NOT-1289: the token was minted before the grant existed; retain
-      // it (in memory only) under the new grant id so a later revoke
-      // can invalidate the issued credential at GitHub, not just block
-      // new mints. Renewal mints retain under the existing id directly.
+      // it under the new grant id (in the configured secret store, so
+      // the reference survives a restart) so a later revoke can
+      // invalidate the issued credential at GitHub, not just block new
+      // mints. Renewal mints retain under the existing id directly.
       if (repositoryMint) {
         await repositoryTokenServiceOf(fastify)?.rememberIssuedToken(
           issuedRunner.grant.id,
@@ -364,7 +365,9 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
           grant: issuedRunner.grant,
           token: issuedRunner.token,
           // NOT-1289: the installation token rides this one no-store
-          // issuance response only — never persisted, logged, or audited.
+          // issuance response only — never on the grant row, logged, or
+          // audited; its sole retained copy is the secret-store entry
+          // that lets a later revoke invalidate it at GitHub.
           ...(repositoryMint
             ? {
                 repositoryToken: {
@@ -495,9 +498,10 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
     // installation token valid at the provider until its expiry, so a
     // job holding it could keep repository access after revocation.
     // Invalidate that credential too (`DELETE /installation/token` via
-    // the service's in-memory registry); the outcome is reported as a
-    // boolean only — never the token. A provider failure keeps the
-    // registry entry so a repeated revoke can retry, and reports false.
+    // the service's secret-store-backed registry, so this also works
+    // after a process restart); the outcome is reported as a boolean
+    // only — never the token. A provider failure keeps the registry
+    // entry so a repeated revoke can retry, and reports false.
     const repositoryRevoked =
       (await repositoryTokenServiceOf(fastify)?.revokeForGrant(id)) ?? false;
 
