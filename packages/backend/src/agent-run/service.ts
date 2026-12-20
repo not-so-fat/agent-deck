@@ -214,9 +214,10 @@ export type AgentRunServiceDeps = {
   /** NOT-837: clock for the isolation re-probe interval (tests). */
   now?: () => number;
   /**
-   * NOT-1279: Runner executor transport. Production hosts wire the HTTP
-   * transport from the environment (`createRunnerExecutorFromEnv`); absent
-   * (embedders/tests that never opt in) every run stays local.
+   * NOT-1279: Runner executor transport. Production hosts wire the
+   * NOT-1272 submit-client transport from the environment
+   * (`createRunnerExecutorFromEnv`); absent (embedders/tests that never
+   * opt in) every run stays local.
    */
   runnerExecutor?: RunnerExecutorTransport;
   /**

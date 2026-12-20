@@ -377,9 +377,10 @@ export function createCliRunService(deps: RunDeps = {}): AgentRunService {
   const fakeBypassesGate = !deps.createAdapter && !deps.query && !deps.claude?.query && loadRunFakeBehavior();
   return createAgentRunService({
     homeDir: deps.homeDir ?? agentDeckHome(),
-    // NOT-1279: same reversible executor flag + HTTP Runner transport as
-    // the backend host, so `agent-deck run` forwards identically. The flag
-    // defaults off; a missing Runner URL fails confirmed pre-submit to local.
+    // NOT-1279: same reversible executor flag + NOT-1272 submit-client
+    // Runner transport as the backend host, so `agent-deck run` forwards
+    // identically. The flag defaults off; incomplete Runner configuration
+    // fails confirmed pre-submit to local.
     runnerExecutor: createRunnerExecutorFromEnv(),
     runnerExecutorEnabled: () => isRunnerExecutorEnabled(),
     resolveDeck: selectResolveDeck(deps),

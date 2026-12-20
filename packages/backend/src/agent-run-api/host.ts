@@ -28,11 +28,14 @@ export function backendAgentRunDeps(db: DatabaseManager, homeDir: string): Agent
   return {
     homeDir,
     // NOT-1279: reversible executor flag (per submission) plus the
-    // production HTTP Runner transport from the environment
-    // (`AGENT_DECK_RUNNER_URL`/`AGENT_DECK_RUNNER_TOKEN`). With the flag on
-    // and a URL configured, starts forward to the Runner; with the flag on
-    // but no URL, submits fail confirmed pre-submit and the service takes
-    // its local fallback. Tests may still override both via `overrides`.
+    // production Runner transport from the environment: the NOT-1272
+    // submit client over an HTTP message transport to
+    // `AGENT_DECK_RUNNER_URL`, authenticated by the grant env vars
+    // (`AGENT_DECK_RUNNER_OWNER_ID`/`_GRANT_ID`/`_GRANT_REFERENCE`). With
+    // the flag on and the environment complete, starts forward to the
+    // Runner; incomplete configuration refuses before send and the
+    // service takes its local fallback. Tests may still override both
+    // via `overrides`.
     runnerExecutor: createRunnerExecutorFromEnv(),
     runnerExecutorEnabled: () => isRunnerExecutorEnabled(),
     async resolveDeck(ref) {

@@ -13,7 +13,7 @@ export * from './muse';
 export * from './provenance';
 export * from './records';
 export * from './runner';
-export * from './runner-http';
+export * from './runner-submit';
 export * from './scratch';
 export * from './service';
 export * from './wake';
