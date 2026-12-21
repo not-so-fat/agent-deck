@@ -27,7 +27,6 @@ import { registerExportImportRoutes } from '../routes/export-import';
 import { registerTrustedSessionRoutes, registerDashboardAuthRoutes } from '../routes/trusted-session';
 import { registerAgentGrantRoutes } from '../routes/agent-grants';
 import { registerAgentRunRoutes } from '../routes/agent-runs';
-import { createBackendAgentRunService } from '../agent-run-api/host';
 import { ClientGrantStore } from '../auth/client-grants';
 import { GitHubRepositoryTokenService } from '../auth/github-repository-token';
 import { registerLaunchRoutes } from '../routes/launch';
@@ -260,10 +259,10 @@ export async function createServer(options: CreateServerOptions = {}) {
   await fastify.register(registerLocalMCPRoutes, { prefix: '/api/local-mcp' });
   await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
   await fastify.register(registerAgentGrantRoutes, { prefix: '/api' });
-  await fastify.register(registerAgentRunRoutes, {
-    prefix: '/api',
-    service: createBackendAgentRunService(db, resolveAgentDeckHome(), {}, grantStore),
-  });
+  // NOT-1313: no run service is constructed at startup — no process
+  // launches, memory/isolation checks, reconciliation, drain, or wake
+  // dispatch. Legacy execution endpoints answer retired 404s.
+  await fastify.register(registerAgentRunRoutes, { prefix: '/api' });
   await fastify.register(registerDashboardAuthRoutes, { prefix: '/api/dashboard-auth' });
   await fastify.register(registerLaunchRoutes, { prefix: '/api/launch' });
   await fastify.register(registerUsageRoutes, { prefix: '/api/usage' });
