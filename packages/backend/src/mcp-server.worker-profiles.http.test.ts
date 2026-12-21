@@ -3,10 +3,11 @@
  * server-side MCP enforcement, and the denial record.
  *
  * Through the real MCP server, HTTP policy layer, trusted-session routes,
- * and the one backend Agent Run service (fixture adapter — no model):
+ * and fixture run records written directly to the retained record store
+ * (NOT-1313: the run service and spawn adapters are retired):
  * a worker MCP session carrying a run token is denied immediately with
  * `PROFILE_DENIED` for tools outside its effective profile, each denial is
- * recorded on the run and visible through `get_run`, and leader sessions
+ * recorded on the run record, and leader sessions
  * keep the existing approval flow. Invalid or expired worker credentials
  * are rejected, and the token never appears in plain text.
  *
@@ -36,8 +37,20 @@ import {
   AGENT_DECK_WORKSPACE_HEADER,
 } from '@agent-deck/shared';
 
-import type { AdapterStartArgs, ClientAdapter, NormalizedEvent, RunClient } from './agent-run';
-import { createBackendAgentRunService } from './agent-run-api/host';
+import {
+  appendRunLogLine,
+  collectRunStatus,
+  hashRunToken,
+  mintRunToken,
+  newRunId,
+  readRunMeta,
+  runPaths,
+  withRunMetaLock,
+  writeRunMeta,
+  writeRunTokenPointer,
+  type RunMeta,
+} from './agent-run/records';
+import type { RunToolsProfile } from './agent-run/profiles';
 import { AuditStore } from './audit/store';
 import { ClientGrantStore, RUNNER_GRANT_TTL_MS } from './auth/client-grants';
 import {
@@ -69,7 +82,14 @@ import {
   postInitialize,
 } from './mcp-tools/test-harness';
 
-type Step = { event: NormalizedEvent; gate?: Promise<void> };
+/** Fixture stream event (NOT-1313: local stand-in for the retired adapter event). */
+type StepEvent =
+  | { kind: 'text'; text: string; sessionId?: string }
+  | { kind: 'tool'; name: string; sessionId?: string }
+  | { kind: 'notice'; message: string; sessionId?: string }
+  | { kind: 'result'; subtype: string; result: unknown; sessionId?: string }
+  | { kind: 'error'; message: string; sessionId?: string };
+type Step = { event: StepEvent; gate?: Promise<void> };
 
 /**
  * In-process HTTP dispatch (see the transport note at the top of this
@@ -288,35 +308,108 @@ describe('MCP worker profiles (NOT-669)', () => {
     const store = new TrustedSessionStore(db.getSqliteDatabase());
     const home = makeDir('ad-mcp-worker-home-');
 
-    const starts: AdapterStartArgs[] = [];
+    const starts: Array<{ runToken?: string }> = [];
+    const launchCalls: unknown[] = [];
     const steps = options.steps ?? successSteps;
-    const adapter: ClientAdapter = {
-      id: 'claude',
-      async preflight() {
-        return { ok: true };
-      },
-      planStart() {
-        return { ok: true, trustOverride: false };
-      },
-      profileEnforcement() {
-        return { ok: true };
-      },
-      async *start(args) {
-        starts.push(args);
+
+    // NOT-1313 repair: fixture runs are written straight to the retained
+    // run records (meta + token pointer + gated JSONL steps) instead of
+    // launching through the retired run service. The MCP worker listener
+    // under test reads exactly these records.
+    function launchFixtureRun(input: {
+      deckId: string;
+      deckName: string;
+      cwd: string;
+      tools: RunToolsProfile;
+      client?: RunMeta['client'];
+      startedBySessionId?: string;
+      logPath?: string;
+    }) {
+      launchCalls.push(input);
+      const runId = newRunId();
+      const token = mintRunToken();
+      const tokenHash = hashRunToken(token);
+      const paths = input.logPath
+        ? { logPath: input.logPath, metaPath: path.join(path.dirname(input.logPath), 'meta.json') }
+        : runPaths(home, runId);
+      const meta: RunMeta = {
+        runId,
+        deck: input.deckId,
+        deckName: input.deckName,
+        client: input.client ?? 'codex',
+        tools: input.tools,
+        cwd: input.cwd,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        state: 'running',
+        runTokenHash: tokenHash,
+        ...(input.startedBySessionId ? { startedBySessionId: input.startedBySessionId } : {}),
+      };
+      fs.mkdirSync(path.dirname(paths.metaPath), { recursive: true });
+      writeRunMeta(paths.metaPath, meta);
+      writeRunTokenPointer(home, tokenHash, runId, paths.metaPath);
+      starts.push({ runToken: token });
+      let resolveCompletion!: (finished: { runId: string; state: 'ended' | 'error'; sessionId: string | null }) => void;
+      const completion = new Promise<{ runId: string; state: 'ended' | 'error'; sessionId: string | null }>((resolve) => {
+        resolveCompletion = resolve;
+      });
+      void (async () => {
+        let sessionId: string | null = null;
+        let failed = false;
         for (const step of steps()) {
           if (step.gate) {
             await step.gate;
           }
-          yield step.event;
+          const ts = new Date().toISOString();
+          const event = step.event;
+          if (event.sessionId) {
+            sessionId = event.sessionId;
+          }
+          switch (event.kind) {
+            case 'text':
+              appendRunLogLine(paths.logPath, { t: 'text', ts, text: event.text });
+              break;
+            case 'tool':
+              appendRunLogLine(paths.logPath, { t: 'tool', ts, name: event.name });
+              break;
+            case 'notice':
+              appendRunLogLine(paths.logPath, { t: 'notice', ts, message: event.message, sessionId });
+              break;
+            case 'result':
+              appendRunLogLine(paths.logPath, {
+                t: 'result',
+                ts,
+                sessionId: sessionId ?? event.sessionId ?? null,
+                subtype: event.subtype,
+                result: event.result,
+              });
+              break;
+            case 'error':
+              appendRunLogLine(paths.logPath, { t: 'error', ts, sessionId, message: event.message });
+              failed = true;
+              break;
+          }
+          if (failed) {
+            break;
+          }
         }
-      },
-    };
-    const createAdapter = vi.fn((_client: RunClient): ClientAdapter => adapter);
-    const service = createBackendAgentRunService(db, home, {
-      createAdapter,
-      claudeProbe: async () => ({ ok: true }),
-    });
-    const launch = vi.spyOn(service, 'launch');
+        if (!failed) {
+          appendRunLogLine(paths.logPath, { t: 'end', ts: new Date().toISOString(), sessionId });
+        }
+        withRunMetaLock(paths.metaPath, () => {
+          const current = readRunMeta(paths.metaPath);
+          if (current.ok) {
+            writeRunMeta(paths.metaPath, {
+              ...current.meta,
+              state: failed ? 'error' : 'ended',
+              ...(sessionId ? { sessionId } : {}),
+            });
+          }
+        });
+        resolveCompletion({ runId, state: failed ? 'error' : 'ended', sessionId });
+      })();
+      return { runId, metaPath: paths.metaPath, logPath: paths.logPath, token, completion };
+    }
 
     const serviceTools = [
       { name: 'list_widgets', description: 'list', inputSchema: {}, annotations: { readOnlyHint: true } },
@@ -396,7 +489,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     await fastify.register(registerDeckRoutes, { prefix: '/api/decks', storeWriter: { writeDeck: async () => {} } });
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
-    await fastify.register(registerAgentRunRoutes, { prefix: '/api', service });
+    await fastify.register(registerAgentRunRoutes, { prefix: '/api' });
     await fastify.ready();
     servers.push(fastify);
     const backendPort = registerInjectedBackend(fastify);
@@ -406,7 +499,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     const started = await startInjectedMcpServer(backendUrl, { homeDir: home });
     mcpServer = started.server;
 
-    return { db, deckA, deckB, serviceRow, store, home, starts, createAdapter, launch, service, serviceCalls, backendUrl, port: started.port };
+    return { db, deckA, deckB, serviceRow, store, home, starts, launchCalls, launchFixtureRun, serviceCalls, backendUrl, port: started.port };
   }
 
   type Ctx = Awaited<ReturnType<typeof setup>>;
@@ -441,27 +534,21 @@ describe('MCP worker profiles (NOT-669)', () => {
   }
 
   // NOT-1313: Deck MCP run tools are retired, so fixtures mint worker
-  // runs through the retained run-service library directly (the same
-  // launch the exceptional host CLI uses) and read terminal state from
-  // the service instead of get_run.
+  // runs by writing the retained run records directly and read terminal
+  // state from those records instead of get_run.
   async function startRun(ctx: Ctx, session: Session, args: Record<string, unknown> = {}) {
     const before = ctx.starts.length;
     const launchCtx = sessionLaunch.get(session.id);
     const workspace = launchCtx?.cwd || ctx.store.getRuntimeSessionExecutionWorkspace(session.id) || '';
     const deckId = launchCtx?.deckId ?? ctx.deckA.id;
-    const launched = await ctx.service.launch({
-      deckRef: deckId,
-      client: 'codex',
+    const launched = ctx.launchFixtureRun({
+      deckId,
+      deckName: deckId === ctx.deckB.id ? ctx.deckB.name : ctx.deckA.name,
       cwd: workspace,
-      prompt: 'do the thing',
+      client: 'codex',
       tools: args.tools === 'edit' ? 'edit' : 'readonly',
-      trustedBinding: {
-        deckId,
-        deckName: deckId === ctx.deckB.id ? ctx.deckB.name : ctx.deckA.name,
-      },
       startedBySessionId: session.id,
     });
-    if (launched.kind !== 'launched') throw new Error(JSON.stringify(launched));
     await vi.waitFor(() => {
       expect(ctx.starts.length).toBe(before + 1);
     });
@@ -470,8 +557,9 @@ describe('MCP worker profiles (NOT-669)', () => {
 
   async function untilTerminal(ctx: Ctx, _session: Session, runId: string) {
     for (let i = 0; i < 400; i += 1) {
-      const status = ctx.service.status(runId);
-      const record = ctx.service.record(runId);
+      const status = collectRunStatus(runId, ctx.home);
+      const metaRead = readRunMeta(runPaths(ctx.home, runId).metaPath);
+      const record = metaRead.ok ? metaRead.meta : null;
       const info = status.found ? status.info : null;
       const state = info
         ? info.state === 'running' && info.lastLogTs === null
@@ -504,7 +592,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     expect(token).toMatch(/^[0-9a-f]{64}$/);
 
     const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    const launchesBefore = ctx.launch.mock.calls.length;
+    const launchesBefore = ctx.launchCalls.length;
     const deniedCalls: Array<[string, unknown]> = [
       ['switch_deck', { target: ctx.deckB.name }],
       ['exit_admin_mode', {}],
@@ -523,7 +611,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     // Nothing was opened for a human: no pending switch, no pending elevation, no launched run.
     expect(ctx.store.listPendingDeckSwitchRequests()).toEqual([]);
     expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
-    expect(ctx.launch.mock.calls.length).toBe(launchesBefore);
+    expect(ctx.launchCalls.length).toBe(launchesBefore);
 
     // The edit profile allows service writes and playbook proposals.
     const called = await call(ctx, worker, 'call_service_tool', {
@@ -568,18 +656,14 @@ describe('MCP worker profiles (NOT-669)', () => {
     const wt = worktree();
     const customLog = path.join(makeDir('ad-mcp-worker-customlog-'), 'custom.jsonl');
     const before = ctx.starts.length;
-    const launched = await ctx.service.launch(
-      {
-        deckRef: ctx.deckA.id,
-        client: 'codex',
-        cwd: wt,
-        prompt: 'do the thing',
-        tools: 'edit',
-        trustedBinding: { deckId: ctx.deckA.id, deckName: ctx.deckA.name },
-      },
-      { logPath: customLog },
-    );
-    if (launched.kind !== 'launched') throw new Error(JSON.stringify(launched));
+    const launched = ctx.launchFixtureRun({
+      deckId: ctx.deckA.id,
+      deckName: ctx.deckA.name,
+      client: 'codex',
+      cwd: wt,
+      tools: 'edit',
+      logPath: customLog,
+    });
     expect(launched.metaPath).toBe(path.join(path.dirname(customLog), 'meta.json'));
     await vi.waitFor(() => {
       expect(ctx.starts.length).toBe(before + 1);
@@ -819,28 +903,10 @@ describe('MCP worker profiles (NOT-669)', () => {
     expect(finished.denials).toHaveLength(1);
   });
 
-  it('a yielded denial event from the adapter is recorded with source client', async () => {
-    const ctx = await setup({
-      steps: () => [
-        { event: { kind: 'text', text: 'working', sessionId: 'ses_1' } },
-        { event: { kind: 'denial', target: 'gh pr create', reason: 'client refused the mutation', denialKind: 'client_tool', sessionId: 'ses_1' } },
-        { event: { kind: 'result', subtype: 'success', result: 'done', sessionId: 'ses_1' } },
-      ],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId } = await startRun(ctx, leader, { tools: 'readonly' });
-    const finished = await untilTerminal(ctx, leader, runId);
-    expect(finished.effectiveProfile).toBe('readonly');
-    expect(finished.denials).toHaveLength(1);
-    expect(finished.denials[0]).toMatchObject({
-      source: 'client',
-      kind: 'client_tool',
-      target: 'gh pr create',
-      profile: 'readonly',
-      client: 'codex',
-    });
-  });
+  // NOT-1313: the client-denial-event recording test retired with the
+  // spawn adapters/service that converted adapter denial events into
+  // run-record denials; server-side (agent-deck) denials remain covered
+  // by the tests above.
 
   it('the run token never appears in plain text in run records or logs', async () => {
     const ctx = await setup();

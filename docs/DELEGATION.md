@@ -61,7 +61,12 @@ there). Retirement deletes nothing: the daemon simply stops constructing
 the run service, so startup performs no reconciliation pass, no pid
 liveness checks, and no memory/isolation verification, and no HTTP
 endpoint reads the records anymore (legacy status/events/cancel/finalize
-calls answer `RUN_NOT_FOUND`). The CLI `run status|log|list` polls remain
+calls answer `RUN_NOT_FOUND`). The exported `@agent-deck/backend/agent-run`
+library likewise carries no execution stack anymore — no run-service
+factory, no Claude/Codex/Cursor/Muse spawn adapters, no worker-memory
+(`systemd-run`) wrapper, no wake dispatcher, and no Runner forwarding
+transport; only the record readers/writers, worker tool profiles, and the
+daemon-secret env scrubber remain. The CLI `run status|log|list` polls remain
 read-only over the same records. Operators keep the directory as the historical
 record; remove it manually only when retention allows. Wake pending
 entries under `$AGENT_DECK_HOME/run-wake/pending/` are likewise inert —
@@ -75,7 +80,10 @@ Deck owns no live runs; fleet nodes drain their own work.
 **Rollback.** Revert the NOT-1313 retirement commit(s) as one unit:
 restore the MCP run tools (including `run_with_credentials`), the HTTP
 agent-run routes (including drain and wake), the CLI launch path, and
-the daemon's startup service construction together.
+the daemon's startup service construction together — including the
+exported library execution stack (run service, spawn adapters,
+worker-memory wrapper, wake, and Runner forwarding), which rollback
+restores as one piece.
 Records written before retirement are readable again after rollback
 (status/events derive from `meta.json` + log); runs that completed on
 fleet nodes during the retired window exist only on the Runner and are

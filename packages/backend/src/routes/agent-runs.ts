@@ -18,7 +18,8 @@ import { agentRunError } from '@agent-deck/shared';
  * and logs under `$AGENT_DECK_HOME/runs/<runId>/` are left untouched on
  * disk (see docs/DELEGATION.md "Legacy run records"); no endpoint reads
  * them anymore. Rollback is reverting this retirement (restoring the
- * routes, service wiring, and MCP run tools together).
+ * routes, service wiring, the exported agent-run execution library, and
+ * MCP run tools together).
  *
  * `service` remains an accepted (ignored) legacy option so existing
  * registrations keep loading during the transition; production passes

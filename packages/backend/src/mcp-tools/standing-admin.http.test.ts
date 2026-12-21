@@ -24,13 +24,20 @@ import {
   generateId,
 } from '@agent-deck/shared';
 
-import type {
-  AdapterStartArgs,
-  ClientAdapter,
-  NormalizedEvent,
-  RunClient,
-} from '../agent-run';
-import { createBackendAgentRunService } from '../agent-run-api/host';
+import {
+  appendRunLogLine,
+  collectRunStatus,
+  hashRunToken,
+  mintRunToken,
+  newRunId,
+  readRunMeta,
+  runPaths,
+  withRunMetaLock,
+  writeRunMeta,
+  writeRunTokenPointer,
+  type RunMeta,
+} from '../agent-run/records';
+import type { RunToolsProfile } from '../agent-run/profiles';
 import { AuditStore } from '../audit/store';
 import { ClientGrantStore } from '../auth/client-grants';
 import { MCP_REQUIRE_BEARER_ENV_VAR, type AgentDeckMCPServer } from '../mcp-server';
@@ -53,7 +60,14 @@ import {
   startMcpServer,
 } from './test-harness';
 
-type Step = { event: NormalizedEvent; gate?: Promise<void> };
+/** Fixture stream event (NOT-1313: local stand-in for the retired adapter event). */
+type StepEvent =
+  | { kind: 'text'; text: string; sessionId?: string }
+  | { kind: 'tool'; name: string; sessionId?: string }
+  | { kind: 'notice'; message: string; sessionId?: string }
+  | { kind: 'result'; subtype: string; result: unknown; sessionId?: string }
+  | { kind: 'error'; message: string; sessionId?: string };
+type Step = { event: StepEvent; gate?: Promise<void> };
 
 function deferred(): { promise: Promise<void>; release: () => void } {
   let release!: () => void;
@@ -162,37 +176,97 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     grantDbs.push(grantDb);
     const grantStore = new ClientGrantStore(grantDb);
 
-    // Fixture agent-run service (no model) so the worker negative case can
-    // mint a real run token through the run service (NOT-1313:
-    // the start_run MCP tool is retired).
-    const starts: AdapterStartArgs[] = [];
+    // Fixture run records (no model) so the worker negative case can mint
+    // a real run token through the retained record store (NOT-1313: the
+    // start_run MCP tool and the run service are retired).
+    const starts: Array<{ runToken?: string }> = [];
     const steps = options.steps ?? successSteps;
-    const adapter: ClientAdapter = {
-      id: 'claude',
-      async preflight() {
-        return { ok: true };
-      },
-      planStart() {
-        return { ok: true, trustOverride: false };
-      },
-      profileEnforcement() {
-        return { ok: true };
-      },
-      async *start(args) {
-        starts.push(args);
+
+    function launchFixtureRun(input: {
+      deckId: string;
+      deckName: string;
+      cwd: string;
+      tools: RunToolsProfile;
+      client?: RunMeta['client'];
+      startedBySessionId?: string;
+    }) {
+      const runId = newRunId();
+      const token = mintRunToken();
+      const tokenHash = hashRunToken(token);
+      const paths = runPaths(home, runId);
+      const meta: RunMeta = {
+        runId,
+        deck: input.deckId,
+        deckName: input.deckName,
+        client: input.client ?? 'codex',
+        tools: input.tools,
+        cwd: input.cwd,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+        state: 'running',
+        runTokenHash: tokenHash,
+        ...(input.startedBySessionId ? { startedBySessionId: input.startedBySessionId } : {}),
+      };
+      fs.mkdirSync(path.dirname(paths.metaPath), { recursive: true });
+      writeRunMeta(paths.metaPath, meta);
+      writeRunTokenPointer(home, tokenHash, runId, paths.metaPath);
+      starts.push({ runToken: token });
+      void (async () => {
+        let sessionId: string | null = null;
+        let failed = false;
         for (const step of steps()) {
           if (step.gate) {
             await step.gate;
           }
-          yield step.event;
+          const ts = new Date().toISOString();
+          const event = step.event;
+          if (event.sessionId) {
+            sessionId = event.sessionId;
+          }
+          switch (event.kind) {
+            case 'text':
+              appendRunLogLine(paths.logPath, { t: 'text', ts, text: event.text });
+              break;
+            case 'tool':
+              appendRunLogLine(paths.logPath, { t: 'tool', ts, name: event.name });
+              break;
+            case 'notice':
+              appendRunLogLine(paths.logPath, { t: 'notice', ts, message: event.message, sessionId });
+              break;
+            case 'result':
+              appendRunLogLine(paths.logPath, {
+                t: 'result',
+                ts,
+                sessionId: sessionId ?? event.sessionId ?? null,
+                subtype: event.subtype,
+                result: event.result,
+              });
+              break;
+            case 'error':
+              appendRunLogLine(paths.logPath, { t: 'error', ts, sessionId, message: event.message });
+              failed = true;
+              break;
+          }
+          if (failed) {
+            break;
+          }
         }
-      },
-    };
-    const createAdapter = vi.fn((_client: RunClient): ClientAdapter => adapter);
-    const service = createBackendAgentRunService(db, home, {
-      createAdapter,
-      claudeProbe: async () => ({ ok: true }),
-    });
+        if (!failed) {
+          appendRunLogLine(paths.logPath, { t: 'end', ts: new Date().toISOString(), sessionId });
+        }
+        withRunMetaLock(paths.metaPath, () => {
+          const current = readRunMeta(paths.metaPath);
+          if (current.ok) {
+            writeRunMeta(paths.metaPath, {
+              ...current.meta,
+              state: failed ? 'error' : 'ended',
+              ...(sessionId ? { sessionId } : {}),
+            });
+          }
+        });
+      })();
+      return { runId, metaPath: paths.metaPath, logPath: paths.logPath, token };
+    }
 
     const fastify = Fastify();
     fastify.decorate('db', db);
@@ -259,7 +333,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     });
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
-    await fastify.register(registerAgentRunRoutes, { prefix: '/api', service });
+    await fastify.register(registerAgentRunRoutes, { prefix: '/api' });
     await fastify.listen({ port: 0, host: '127.0.0.1' });
     servers.push(fastify);
     const address = fastify.server.address();
@@ -278,7 +352,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       audit,
       home,
       starts,
-      service,
+      launchFixtureRun,
       deckA,
       deckB,
       grantStore,
@@ -317,7 +391,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
 
   async function untilTerminal(ctx: Ctx, _session: Session, runId: string) {
     for (let i = 0; i < 400; i += 1) {
-      const status = ctx.service.status(runId);
+      const status = collectRunStatus(runId, ctx.home);
       const info = status.found ? status.info : null;
       const state = info
         ? info.state === 'running' && info.lastLogTs === null
@@ -325,7 +399,8 @@ describe('MCP standing deck-admin (NOT-703)', () => {
           : info.state
         : 'died';
       if (['ended', 'error', 'died', 'canceled'].includes(state)) {
-        return { runId, state };
+        const metaRead = readRunMeta(runPaths(ctx.home, runId).metaPath);
+        return { runId, state, effectiveProfile: metaRead.ok ? metaRead.meta.tools : null };
       }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
@@ -455,16 +530,14 @@ describe('MCP standing deck-admin (NOT-703)', () => {
         [AGENT_DECK_WORKSPACE_HEADER]: wt,
       });
       const before = ctx.starts.length;
-      const launched = await ctx.service.launch({
-        deckRef: ctx.deckA.id,
+      const launched = ctx.launchFixtureRun({
+        deckId: ctx.deckA.id,
+        deckName: ctx.deckA.name,
         client: 'codex',
         cwd: wt,
-        prompt: 'do the thing',
         tools: 'edit',
-        trustedBinding: { deckId: ctx.deckA.id, deckName: ctx.deckA.name },
         startedBySessionId: leader.id,
       });
-      if (launched.kind !== 'launched') throw new Error(JSON.stringify(launched));
       await vi.waitFor(() => {
         expect(ctx.starts.length).toBe(before + 1);
       });
@@ -488,7 +561,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       }
 
       hold.release();
-      const finished = await untilTerminal(ctx, leader, started.data.runId as string);
+      const finished = await untilTerminal(ctx, leader, launched.runId);
       expect(finished.effectiveProfile).toBe('edit');
     } finally {
       hold.release();

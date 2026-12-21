@@ -199,8 +199,7 @@ export function newRunId(): string {
 
 /**
  * NOT-669: mint one run's unguessable worker token (32 random bytes, hex).
- * Passed to the adapter as `AdapterStartArgs.runToken`; only
- * {@link hashRunToken} of it is ever stored.
+ * Only {@link hashRunToken} of it is ever stored.
  */
 export function mintRunToken(): string {
   return randomBytes(32).toString('hex');

@@ -13,11 +13,7 @@ import {
   AGENT_DECK_WORKSPACE_HEADER,
   generateId,
 } from '@agent-deck/shared';
-import type { ClientAdapter, NormalizedEvent } from './agent-run';
 import { hashRunToken, mintRunToken, runPaths, writeRunTokenPointer } from './agent-run/records';
-import { listRunWakes, runWakeHookFile } from './agent-run/wake';
-import { createBackendAgentRunService } from './agent-run-api/host';
-import { registerAgentRunRoutes } from './routes/agent-runs';
 import {
   AgentDeckMCPServer,
   DEFAULT_LIVE_TOUCH_KEEPALIVE_MS,

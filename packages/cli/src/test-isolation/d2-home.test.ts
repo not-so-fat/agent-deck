@@ -18,7 +18,7 @@
  *   stat — of the bare recorded root, which read no content and list no
  *   names; anything strictly under the root fails),
  * - CLI output never contains the canary tripwire markers.
- * Plus: a scratch symlink into the operator store is rejected, and the
+ * Plus: a store symlink into the operator store is rejected, and the
  * worker's own suite roots are asserted private.
  */
 import { afterEach, describe, expect, it } from 'vitest';
@@ -28,7 +28,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { resolveAgentDeckHome } from '@agent-deck/shared';
-import { createRunScratchDir } from '@agent-deck/backend/agent-run';
 
 import { sanitizeSpawnEnv } from '../cli-integration-harness';
 import {
@@ -404,16 +403,11 @@ describe('D2 private HOME and config roots', () => {
     }
   }, 300_000);
 
-  it('rejects a scratch symlink into the operator store', () => {
+  it('rejects a store symlink into the operator store', () => {
     const outer = makeOuterHome();
-    // Run-scratch creation refuses a symlink at the scratch path without
-    // touching its target.
-    const daemonTmp = track(fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-d2-scratch-')));
-    const link = path.join(daemonTmp, 'agent-deck-run-run-d2-canary-1');
-    fs.symlinkSync(path.join(outer.root, '.agent-deck'), link);
-    expect(() => createRunScratchDir(link)).toThrow(/not a directory/);
     // A store override through a symlink into the operator store is an
-    // outer-HOME escape.
+    // outer-HOME escape. (The run-scratch symlink assertion retired with
+    // the scratch dirs, NOT-1313.)
     saveEnv('AGENT_DECK_HOME');
     saveEnv('AGENT_DECK_TEST_OUTER_HOME');
     saveEnv('AGENT_DECK_ALLOW_REAL_HOME_IN_TESTS');
