@@ -2,7 +2,7 @@
 
 Canonical install and environment reference. For OAuth / hosting / Slack confusion, start with **[OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md)**.
 
-**Delegating a task to another session:** Deck execution delegation is retired (NOT-1313): `start_run`, `get_run`, and `cancel_run` are removed, so agents hand work to the fleet placement flow their launcher provides. Deck serves scoped grants, skills (playbooks), and feedback only; moving your own session stays a human-approved `switch_deck`. The caller's shell is not the Agent Deck host, so an agent or coding sandbox never runs the Agent Deck CLI, calls host loopback ports, or installs a second copy to delegate. The host CLI run command is exceptional legacy operator tooling: a human operator uses it in a terminal on the Agent Deck host itself, for installation checks, diagnostics, and recovery. See [DELEGATION.md](./DELEGATION.md) for legacy records, rollback, and per-client resume and trust behavior.
+**Delegating a task to another session:** Deck execution delegation is retired (NOT-1313): `start_run`, `get_run`, and `cancel_run` are removed, so agents hand work to the fleet placement flow their launcher provides. Deck serves scoped grants, skills (playbooks), and feedback only; moving your own session stays a human-approved `switch_deck`. The caller's shell is not the Agent Deck host, so an agent or coding sandbox never runs the Agent Deck CLI, calls host loopback ports, or installs a second copy to delegate. The host CLI launch command is retired too: it prints a retired message and launches nothing. Only the read-only `run status|log|list` polls remain, for inspecting pre-retirement run records. See [DELEGATION.md](./DELEGATION.md) for legacy records, rollback, and per-client resume and trust behavior.
 
 ## Prerequisites
 
@@ -187,13 +187,9 @@ Sensitive values use the same **OS secret store** as API keys (macOS Keychain by
 
 **Performance:** Keychain reads are typically **sub‑millisecond to a few ms** on macOS — negligible next to MCP network calls (tens–hundreds of ms). Tokens are resolved when opening an MCP connection (cached for that session); refresh hits Keychain only when a token expires. You should not notice this in normal use. See [ARCHITECTURE.md — Secret storage](./ARCHITECTURE.md#secret-storage) for implementation detail.
 
-### Running commands with deck credentials (`run_with_credentials`)
+### Running commands with deck credentials (`run_with_credentials`) — retired
 
-A leader agent that needs a real secret in a child process (for example `hf jobs run … --secrets HF_TOKEN`) calls the `run_with_credentials` MCP tool instead of reading the credential: the daemon resolves the secrets from its own vault, spawns `argv` directly with no shell, and returns the output with every secret value (raw, base64, and URL-encoded) replaced by `[REDACTED]`. The agent never sees the values. Each listed credential must sit on the session's deck; `env` optionally renames targets (`{"HF_TOKEN":"cred_huggingface"}`, otherwise each credential keeps its own `envName`); `cwd` must stay inside the session workspace.
-
-Every call needs a fresh owner approval through the same flow as `switch_deck`: the client's permission prompt on hosts that opt into client approval, else the host approval form, else a pending request approved in the dashboard. Approvals are single-use, expire after 10 minutes, and bind the exact argv, env aliases, cwd, credential ids, deck, and session — after a dashboard approval the leader retries with identical input to execute. Headless `start_run` workers (readonly and edit) are denied the tool; only interactive leaders may call it.
-
-**Known limitation:** the daemon and agents currently share one Linux user, so there is no OS-level isolation between the daemon's vault and a process the agent runs — a leader that can already run arbitrary host commands could read daemon memory or files outside this tool's sandbox. Host/user isolation is tracked separately (NOT-674).
+**Retired (NOT-1313):** the `run_with_credentials` MCP tool and its backend endpoint are removed; Deck executes no host commands and resolves no secrets for child processes. `POST /api/trusted-session/credential-run` answers a retired 404. Credential approval requests created before retirement stay readable and can be drained (approved/declined) from the dashboard or menubar inbox, but resolving one executes nothing. Deck serves scoped grants, skills, and feedback only; commands that need deck credentials run on the fleet node that needs them, under that node's own secret handling.
 
 Legacy reference:
 

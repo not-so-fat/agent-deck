@@ -60,7 +60,6 @@ function printUsage() {
   agent-deck use <deck> [--client cursor|claude|codex|muse|both] [--refresh] [--mcp-port PORT]
   agent-deck default [<deck>] [--clear]
   agent-deck worker-decks <deck> [<worker-deck>...|--clear]
-  agent-deck run <deck> --client claude|codex|cursor|muse --cwd <dir> (--prompt <text>|--prompt-file <path>) [--tools readonly|edit] [--log <path>] [--resume <sessionId>] [--detach]
   agent-deck run status <runId> [--json]
   agent-deck run log <runId> [--tail <n>] [--follow] [--json]
   agent-deck run list [--json] [--limit <n>]

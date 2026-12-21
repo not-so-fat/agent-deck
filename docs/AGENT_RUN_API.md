@@ -1,6 +1,6 @@
 # Agent run HTTP API (same host)
 
-> **Retired (NOT-1313):** Deck run execution — MCP tools, forwarding, and local spawn — is removed. Legacy endpoints answer 404 `RUN_NOT_FOUND`; Deck serves grants, skills, and feedback only. The reference below is kept as legacy record for the exceptional host-operator CLI path. See [DELEGATION.md](./DELEGATION.md#legacy-run-records-and-rollback-not-1313).
+> **Retired (NOT-1313):** Deck run execution — MCP tools, forwarding, and local spawn — is removed. Legacy endpoints answer 404 `RUN_NOT_FOUND`; Deck serves grants, skills, and feedback only. The reference below is kept as a legacy record of the retired execution surface; the CLI launch is retired as well, and only the read-only `run status|log|list` polls remain. See [DELEGATION.md](./DELEGATION.md#legacy-run-records-and-rollback-not-1313).
 
 
 The integration surface for coordinators (Botmancers, Tank, your own scripts)

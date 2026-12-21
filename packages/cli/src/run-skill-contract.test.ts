@@ -104,7 +104,7 @@ describe('NOT-540 static no-CLI regression check', () => {
     }
   });
 
-  it('setup guide delegation paragraph names MCP as the agent path and the host CLI as exceptional', () => {
+  it('setup guide delegation paragraph retires both MCP delegation and the host CLI launch', () => {
     const setup = fs.readFileSync(path.join(repoRoot, 'docs', 'SETUP.md'), 'utf8');
     const start = setup.indexOf('**Delegating a task to another session:**');
     expect(start).toBeGreaterThanOrEqual(0);
@@ -116,8 +116,9 @@ describe('NOT-540 static no-CLI regression check', () => {
     expect(paragraph).toContain('NOT-1313');
     expect(paragraph).toContain('retired');
     expect(paragraph).toContain('fleet');
-    expect(paragraph).toContain('exceptional');
-    expect(paragraph).toContain('on the Agent Deck host itself');
+    // NOT-1313 repair: the CLI launch is retired too — no exceptional path.
+    expect(paragraph).not.toContain('exceptional');
+    expect(paragraph).toContain('run status|log|list');
     // The pre-NOT-540 sentence presented the CLI as the delegation path.
     expect(forbiddenFallbacks('To delegate a task to a local session on a deck, `agent-deck run` launches a signed-in client')).not.toEqual([]);
     expect(setup).not.toMatch(/To delegate a task[^\n]*`agent-deck run`/);

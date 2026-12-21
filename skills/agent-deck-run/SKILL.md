@@ -5,7 +5,7 @@ description: "Use when delegating a task to another coding session on a deck: br
 
 ># Agent Deck run (orchestrator)
 
-> **Retired from Deck MCP (NOT-1313):** Deck no longer forwards runs or spawns local workers, and `start_run`/`get_run`/`cancel_run` are no longer in the Agent Deck MCP inventory. Delegate through the fleet placement flow your launcher provides instead; Deck serves scoped grants, skills, and feedback only. The protocol below is retained only as a legacy reference for the exceptional host-operator CLI path. See `docs/DELEGATION.md` ("Legacy run records and rollback (NOT-1313)").
+> **Retired from Deck MCP (NOT-1313):** Deck no longer forwards runs or spawns local workers, and `start_run`/`get_run`/`cancel_run` are no longer in the Agent Deck MCP inventory. Delegate through the fleet placement flow your launcher provides instead; Deck serves scoped grants, skills, and feedback only. The protocol below is retained only as a legacy reference; the CLI launch path is retired too (only the read-only `run status|log|list` polls remain). See `docs/DELEGATION.md` ("Legacy run records and rollback (NOT-1313)").
 
 You are the caller of a session, not the session. The run executes on the Agent Deck host, in the workspace your session was launched for. By default it inherits your session's current deck; when the user names an owner-approved worker deck, it runs there while your session stays on its own deck. You drive it only through Agent Deck MCP tools: `get_session_context`, `start_run`, `get_run`, `cancel_run`, and `switch_deck` only when your own session must move. Your own shell is not the Agent Deck host.
 
