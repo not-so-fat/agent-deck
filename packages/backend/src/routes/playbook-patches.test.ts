@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   AGENT_DECK_AGENT_CLIENT,
   AGENT_DECK_CLIENT_HEADER,
+  AGENT_DECK_SESSION_HEADER,
 } from '@agent-deck/shared';
 import { DatabaseManager } from '../models/database';
 import { PlaybookManager } from '../playbooks/playbook-manager';
@@ -13,10 +14,6 @@ import { PatchManager } from '../playbooks/patch-manager';
 import { registerPlaybookPatchRoutes } from './playbook-patches';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
 import { TrustedSessionStore } from '../trusted-session/store';
-
-const agentHeaders = {
-  [AGENT_DECK_CLIENT_HEADER]: AGENT_DECK_AGENT_CLIENT,
-};
 
 describe('playbook-patches routes', () => {
   let dbPath: string;
@@ -26,6 +23,8 @@ describe('playbook-patches routes', () => {
   let app: ReturnType<typeof Fastify>;
   let playbookId: string;
   let dashboardHeaders: Record<string, string>;
+  let agentHeaders: Record<string, string>;
+  let sessionId: string;
 
   beforeEach(async () => {
     dbPath = path.join(os.tmpdir(), `agent-deck-patch-routes-${Date.now()}.db`);
@@ -44,6 +43,16 @@ describe('playbook-patches routes', () => {
     const trustedSessionStore = new TrustedSessionStore(db.getSqliteDatabase());
     app.decorate('trustedSessionStore', trustedSessionStore);
     dashboardHeaders = dashboardAuthHeaders(trustedSessionStore);
+    // NOT-1313: agent proposals are scoped to the connection's bound deck,
+    // so the playbook lives on a deck and agent posts carry a runtime
+    // session bound to it.
+    const deck = await db.createDeck({ name: 'Product demo', isActive: false });
+    await playbookManager.addToDeck({ deckId: deck.id, playbookId });
+    sessionId = trustedSessionStore.createRuntimeSession({ deckId: deck.id }).sessionId;
+    agentHeaders = {
+      [AGENT_DECK_CLIENT_HEADER]: AGENT_DECK_AGENT_CLIENT,
+      [AGENT_DECK_SESSION_HEADER]: sessionId,
+    };
     app.decorate('playbookManager', playbookManager);
     app.decorate('patchManager', patchManager);
     await app.register(registerPlaybookPatchRoutes, { prefix: '/api/playbook-patches' });
@@ -139,7 +148,11 @@ describe('playbook-patches routes', () => {
     const proposed = await app.inject({
       method: 'POST',
       url: '/api/playbook-patches',
-      headers: { [AGENT_DECK_CLIENT_HEADER]: 'dealer', 'x-agent-deck-source-ref': 'run-1' },
+      headers: {
+        [AGENT_DECK_CLIENT_HEADER]: 'dealer',
+        [AGENT_DECK_SESSION_HEADER]: sessionId,
+        'x-agent-deck-source-ref': 'run-1',
+      },
       payload: {
         kind: 'update',
         playbook_id: playbookId,
@@ -163,9 +176,6 @@ describe('playbook-patches routes', () => {
   });
 
   it('lists proposed patches with display title and deck names', async () => {
-    const deck = await db.createDeck({ name: 'Product demo', isActive: false });
-    await playbookManager.addToDeck({ deckId: deck.id, playbookId });
-
     const proposed = await app.inject({
       method: 'POST',
       url: '/api/playbook-patches',
