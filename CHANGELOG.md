@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.0.0 — 2026-12-21
+
+Retire Deck forwarding and local worker execution
+
+- **Breaking (#330): local worker execution is removed; delegated runs now need agent-runner.** Agent Deck no longer launches, forwards or reconciles worker runs. The MCP tools `start_run`, `get_run`, `cancel_run` and `run_with_credentials` are gone from every profile. The agent-run, trusted-session run, credential-run, drain and wake-cleanup HTTP endpoints answer a retired 404 (`RUN_NOT_FOUND`). `agent-deck run <deck> …` (including `--detach` and `--resume`) prints a retired message and exits non-zero. The `@agent-deck/backend/agent-run` export keeps only the record readers/writers, worker tool profiles and the env scrubber. Deck still serves scoped grants, skills (playbooks), feedback and the run-token worker listener.
+- NOT-1313: Retire Deck forwarding and local worker execution (#330)
+- NOT-1347: Allow agent-deck run from unpinned folders on the default or an approved worker deck (#329). The launch path it changed is retired by #330, so in 3.0.0 this is superseded: no `start_run` or `agent-deck run` launch remains.
+- NOT-1279 follow-up: keep Runner reconciliation in the awaited startup pass only (#328)
+
+### Upgrading from 2.x
+
+- Before upgrading, install agent-runner and enroll a Runner node. Delegated runs execute only on Runner nodes from 3.0.0, so stay on 2.13.x until agent-runner is ready on your host.
+- Remove `start_run`, `get_run`, `cancel_run`, `run_with_credentials` and `agent-deck run` launches from your scripts and prompts. Use your launcher's fleet placement instead.
+- Existing run records under `$AGENT_DECK_HOME/runs/` are kept and stay readable with `agent-deck run status|log|list`. No data migration is needed. To roll back, reinstall 2.13.0.
+
 ## 2.13.0 — 2026-12-20
 
 Add opt-in Runner delegation and scoped grants
