@@ -449,6 +449,8 @@ export type AgentRunService = {
    * Restart recovery: every `running` record not owned by this service is
    * re-derived from its owner process and canonical log; terminal results are
    * persisted and orphaned process groups signaled. Still-live runs stay.
+   * Runner-routed records are excluded: only the awaited
+   * `reconcileRunnerRuns()` pass re-adopts them.
    */
   reconcile(): RunReconciliation[];
   /**
@@ -1754,9 +1756,13 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       return { kind: 'not_cancelable' };
     },
     reconcile() {
-      // NOT-1279: routed records re-adopt asynchronously by submit key;
-      // the pid-derived pass below skips them (their state is the Runner's).
-      void reconcileRunnerRuns();
+      // NOT-1279: routed records are NOT reconciled here. Their state is
+      // the Runner's, so the pid-derived pass below leaves them `running`;
+      // re-adoption happens only in the explicitly awaited
+      // reconcileRunnerRuns() startup pass, whose returned terminal
+      // reconciliations the caller audits. A fire-and-forget pass here
+      // would register each routed run before its network read, make the
+      // awaited pass skip it, and discard its terminal result.
       let entries: string[];
       try {
         entries = fs.readdirSync(runsRoot(deps.homeDir));
