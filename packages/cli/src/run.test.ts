@@ -243,6 +243,125 @@ describe('agent-deck run (NOT-400)', () => {
     expect(errors.join('\n')).toMatch(/No deck assigned/);
   });
 
+  it('unpinned quest launch: default and approved-worker decks start, pins win, unauthorized fails closed', async () => {
+    const LEADER = { id: 'deck-leader', name: 'leader' };
+    const OTHER = { id: 'deck-other', name: 'other' };
+    const decks = [LEADER, DECK, OTHER];
+    const homeDir = makeDir('agent-deck-run-home-');
+    // Owner-configured authorization in the run home: leader is the default
+    // deck and planner is approved as a worker deck for leader (NOT-1347).
+    fs.writeFileSync(
+      path.join(homeDir, 'default-deck.json'),
+      `${JSON.stringify({
+        version: 1,
+        deckId: LEADER.id,
+        deckName: LEADER.name,
+        updatedAt: new Date().toISOString(),
+      })}\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(homeDir, 'worker-decks.json'),
+      `${JSON.stringify({
+        version: 1,
+        approvals: { [LEADER.id]: [DECK.id] },
+        updatedAt: new Date().toISOString(),
+      })}\n`,
+      'utf8',
+    );
+
+    const unassignedPlan = (cwd: string): McpLaunchPlan => ({
+      workspaceRoot: cwd,
+      mcpUrl: 'http://127.0.0.1:1110/mcp',
+      headers: [],
+      unassigned: true,
+    });
+    const pinnedPlan = (cwd: string, deck: { id: string; name: string }): McpLaunchPlan => ({
+      workspaceRoot: cwd,
+      mcpUrl: 'http://127.0.0.1:1110/mcp',
+      deckId: deck.id,
+      deckName: deck.name,
+      headers: [],
+    });
+    const questDeps = (cwd: string, plan: McpLaunchPlan) => {
+      const deps = makeDeps(cwd, homeDir, successMessages(), plan);
+      deps.resolveDeck = vi.fn(async (ref: string) =>
+        decks.find((deck) => deck.name === ref || deck.id === ref) ?? null,
+      );
+      return deps;
+    };
+    const questArgs = (cwd: string, deckName: string): string[] => [
+      deckName,
+      '--client',
+      'claude',
+      '--cwd',
+      cwd,
+      '--prompt',
+      'quest brief',
+      '--tools',
+      'edit',
+    ];
+    const launchDeckHeader = (deps: ReturnType<typeof questDeps>): string | undefined => {
+      const params = deps.query.mock.calls.at(-1)?.[0] as
+        | { options?: { mcpServers?: Record<string, { headers?: Record<string, string> }> } }
+        | undefined;
+      return params?.options?.mcpServers?.['agent-deck']?.headers?.['x-agent-deck-deck-id'];
+    };
+    const readMetaDeck = (): string | undefined => {
+      const runsDir = path.join(homeDir, 'runs');
+      const runIds = fs.existsSync(runsDir) ? fs.readdirSync(runsDir) : [];
+      const metas = runIds
+        .map((runId) => {
+          try {
+            return JSON.parse(
+              fs.readFileSync(path.join(runsDir, runId, 'meta.json'), 'utf8'),
+            ) as RunMeta;
+          } catch {
+            return null;
+          }
+        })
+        .filter((meta): meta is RunMeta => meta !== null)
+        .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+      return metas.at(-1)?.deck;
+    };
+
+    // Unpinned folder: the default deck (leader) and its approved worker
+    // deck (planner) each start a run bound to the requested deck through
+    // the launch header, without any pin being written.
+    const cwd = makeDir('agent-deck-run-cwd-');
+    for (const deck of [LEADER, DECK]) {
+      const deps = questDeps(cwd, unassignedPlan(cwd));
+      expect(await runRunCommand(questArgs(cwd, deck.name), deps)).toBe(0);
+      expect(deps.query).toHaveBeenCalledTimes(1);
+      expect(launchDeckHeader(deps)).toBe(deck.id);
+      expect(readMetaDeck()).toBe(deck.id);
+      expect(fs.existsSync(path.join(cwd, '.agent-deck', 'use.json'))).toBe(false);
+    }
+
+    // Unpinned folder, a deck that is neither the default nor an approved
+    // worker for it: the supplied name alone establishes no trust.
+    const unauthorized = questDeps(cwd, unassignedPlan(cwd));
+    expect(await runRunCommand(questArgs(cwd, OTHER.name), unauthorized)).not.toBe(0);
+    expect(unauthorized.query).not.toHaveBeenCalled();
+    expect(errors.join('\n')).toMatch(/No deck assigned/);
+
+    // An existing pin takes precedence: a matching request starts on the
+    // pinned deck...
+    const pinnedCwd = makeDir('agent-deck-run-cwd-');
+    const matching = questDeps(pinnedCwd, pinnedPlan(pinnedCwd, LEADER));
+    expect(await runRunCommand(questArgs(pinnedCwd, LEADER.name), matching)).toBe(0);
+    expect(matching.query).toHaveBeenCalledTimes(1);
+    expect(readMetaDeck()).toBe(LEADER.id);
+
+    // ...and a conflicting request refuses before spawning, even when the
+    // requested deck is an approved worker deck.
+    errors = [];
+    const conflicting = questDeps(pinnedCwd, pinnedPlan(pinnedCwd, LEADER));
+    expect(await runRunCommand(questArgs(pinnedCwd, DECK.name), conflicting)).not.toBe(0);
+    expect(conflicting.query).not.toHaveBeenCalled();
+    expect(errors.join('\n')).toMatch(/is bound to|mis-bound/);
+  });
+
   it('unknown deck exits non-zero before any query() call', async () => {
     const cwd = makeDir('agent-deck-run-cwd-');
     const homeDir = makeDir('agent-deck-run-home-');

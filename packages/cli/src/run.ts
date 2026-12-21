@@ -45,7 +45,12 @@ import {
   type RunToolsProfile,
   claudeQueryPromptText,
 } from '@agent-deck/backend/agent-run';
-import { normalizePlaybookPin, type PlaybookPin } from '@agent-deck/shared';
+import {
+  approvedWorkerDeckIds,
+  normalizePlaybookPin,
+  readDefaultDeck,
+  type PlaybookPin,
+} from '@agent-deck/shared';
 
 import { createCliRunnerGrantProvider, createCollectionAdmin } from './backend-runtime';
 import { agentDeckHome } from './managed/paths';
@@ -215,6 +220,11 @@ export type RunDeps = {
   createAdapter?: (client: RunClient) => ClientAdapter;
   /** Injected in tests; production reads the local database (NOT-537). */
   resolvePlaybookPin?: AgentRunServiceDeps['resolvePlaybookPin'];
+  /**
+   * Injected in tests; production authorizes an unpinned launch from the
+   * user default deck and its owner-approved worker decks (NOT-1347).
+   */
+  resolveAuthorizedUnpinnedBinding?: AgentRunServiceDeps['resolveAuthorizedUnpinnedBinding'];
 };
 
 /**
@@ -375,8 +385,9 @@ export function createCliRunService(deps: RunDeps = {}): AgentRunService {
   // profile mapping is proven, so it bypasses the NOT-669 gate the same way
   // unit tests do via `createAdapter`. Never set in production.
   const fakeBypassesGate = !deps.createAdapter && !deps.query && !deps.claude?.query && loadRunFakeBehavior();
+  const homeDir = deps.homeDir ?? agentDeckHome();
   return createAgentRunService({
-    homeDir: deps.homeDir ?? agentDeckHome(),
+    homeDir,
     // NOT-1279: same reversible executor flag + NOT-1272 submit-client
     // Runner transport as the backend host, so `agent-deck run` forwards
     // identically — including per-run NOT-1268 scoped grants minted
@@ -394,6 +405,29 @@ export function createCliRunService(deps: RunDeps = {}): AgentRunService {
         ...(plan.deckName ? { deckName: plan.deckName } : {}),
       };
     },
+    // NOT-1347: an unpinned folder may launch on the user default deck, or
+    // on a deck the owner approved as a worker deck for that default
+    // (`agent-deck worker-decks`). The requested deck name alone proves
+    // nothing — no default (or an unreadable one) and no matching approval
+    // both fail closed as unassigned, and a folder pin never reaches this
+    // resolver. The detached child re-derives the same authorization when
+    // it validates, so the selection is carried into its MCP session as
+    // the launch deck header without writing a pin.
+    resolveAuthorizedUnpinnedBinding:
+      deps.resolveAuthorizedUnpinnedBinding ??
+      (async ({ deck }) => {
+        const defaultDeck = readDefaultDeck(homeDir);
+        if (!defaultDeck) {
+          return null;
+        }
+        if (deck.id === defaultDeck.deckId) {
+          return { deckId: deck.id, deckName: deck.name };
+        }
+        if (approvedWorkerDeckIds(homeDir, defaultDeck.deckId).includes(deck.id)) {
+          return { deckId: deck.id, deckName: deck.name };
+        }
+        return null;
+      }),
     // Selected per probe so the fake is only consulted for claude runs.
     // Forwards the run context so a run-tied probe keeps its scratch dir.
     claudeProbe: (input) => selectClaudeProbe(deps)(input),
@@ -425,14 +459,19 @@ function runRequest(options: RunOptions, prompt: string): AgentRunRequest {
 
 /**
  * Everything a run must prove before it may start streaming: a readable brief,
- * an existing cwd, a known deck, and a folder assignment already bound to that
- * deck. Shared by the foreground run and the `--detach` starter so both fail
- * closed on the same inputs with the same messages.
+ * an existing cwd, a known deck, and either a folder assignment already bound
+ * to that deck or — in an unpinned folder — the default-deck / approved-worker
+ * authorization for it (NOT-1347). Shared by the foreground run and the
+ * `--detach` starter so both fail closed on the same inputs with the same
+ * messages; the detached child re-validates the same way before it starts.
  */
 export async function validateRunPrereqs(
   options: RunOptions,
   deps: RunPrereqDeps = {},
-): Promise<{ promptText: string; deck: RunDeck; resumedFrom?: RunResumeOrigin } | { error: string }> {
+): Promise<
+  | { promptText: string; deck: RunDeck; resumedFrom?: RunResumeOrigin; launchDeckId?: string }
+  | { error: string }
+> {
   let promptText: string;
   if (options.promptFile !== undefined) {
     try {
@@ -451,6 +490,7 @@ export async function validateRunPrereqs(
     promptText,
     deck: validated.deck,
     ...(validated.resumedFrom ? { resumedFrom: validated.resumedFrom } : {}),
+    ...(validated.launchDeckId ? { launchDeckId: validated.launchDeckId } : {}),
   };
 }
 
@@ -464,6 +504,10 @@ export function printRunHelp(): void {
 Starts a local agent session bound to <deck> and streams a JSONL log.
 The folder's assignment must already name <deck> (agent-deck use <deck>);
 run never rewrites .agent-deck/use.json and fails closed on a mismatch.
+In a folder with no assignment, run may still start on the user default
+deck or on a deck approved as a worker deck for that default
+(agent-deck worker-decks <default> <deck>), bound through the launch
+header without writing a pin; any other deck fails closed as unassigned.
 Claude runs require the Claude Code CLI on this machine, signed in
 ('claude auth login'); otherwise run fails before any model call.
 A set ANTHROPIC_API_KEY skips the sign-in check (the SDK accepts the
@@ -523,10 +567,15 @@ export async function runRun(options: RunOptions, deps: RunDeps = {}): Promise<n
     console.error(prereq.error);
     return 1;
   }
-  const { promptText, deck, resumedFrom } = prereq;
+  const { promptText, deck, resumedFrom, launchDeckId } = prereq;
 
   const outcome = await createCliRunService(deps).execute(
-    { request: runRequest(options, promptText), deck, ...(resumedFrom ? { resumedFrom } : {}) },
+    {
+      request: runRequest(options, promptText),
+      deck,
+      ...(resumedFrom ? { resumedFrom } : {}),
+      ...(launchDeckId ? { launchDeckId } : {}),
+    },
     {
       ...(options.runIdOverride ? { runId: options.runIdOverride } : {}),
       ...(options.log ? { logPath: options.log } : {}),
