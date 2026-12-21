@@ -1,5 +1,8 @@
 # MCP run tools: `start_run`, `get_run`, `cancel_run`
 
+> **Retired (NOT-1313):** Deck run execution — MCP tools, forwarding, and local spawn — is removed. Legacy endpoints answer 404 `RUN_NOT_FOUND`; Deck serves grants, skills, and feedback only. The reference below is kept as legacy record for the exceptional host-operator CLI path. See [DELEGATION.md](./DELEGATION.md#legacy-run-records-and-rollback-not-1313).
+
+
 A bound Agent Deck MCP session — for example an agent that Agent Dealer
 launched in a role worktree — can start, observe, resume, and cancel
 coding-agent runs through MCP alone. It never executes the `agent-deck` CLI

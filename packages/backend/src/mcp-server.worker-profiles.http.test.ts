@@ -426,32 +426,73 @@ describe('MCP worker profiles (NOT-669)', () => {
     return callToolMcpResult(ctx.port, session.id, name, args, rpcId, headers ?? session.headers);
   }
 
+  // NOT-1313: launch context per MCP session id, recorded at open so
+  // startRun can launch through the service library with the session's
+  // deck/workspace (the retired start_run tool used to resolve them).
+  const sessionLaunch = new Map<string, { cwd: string; deckId: string }>();
   async function open(ctx: Ctx, headers: Record<string, string>) {
     rpcId += 1;
-    return { id: await openSession(ctx.port, rpcId, headers), headers };
+    const id = await openSession(ctx.port, rpcId, headers);
+    sessionLaunch.set(id, {
+      cwd: headers[AGENT_DECK_WORKSPACE_HEADER] ?? '',
+      deckId: headers[AGENT_DECK_DECK_ID_HEADER] ?? ctx.deckA.id,
+    });
+    return { id, headers };
   }
 
+  // NOT-1313: Deck MCP run tools are retired, so fixtures mint worker
+  // runs through the retained run-service library directly (the same
+  // launch the exceptional host CLI uses) and read terminal state from
+  // the service instead of get_run.
   async function startRun(ctx: Ctx, session: Session, args: Record<string, unknown> = {}) {
     const before = ctx.starts.length;
-    const result = await call(ctx, session, 'start_run', { client: 'codex', prompt: 'do the thing', ...args });
-    expect(result.isError, JSON.stringify(result.data)).toBe(false);
-    expect(ctx.starts.length).toBe(before + 1);
-    return { runId: result.data.runId as string, token: ctx.starts[before].runToken as string };
+    const launchCtx = sessionLaunch.get(session.id);
+    const workspace = launchCtx?.cwd || ctx.store.getRuntimeSessionExecutionWorkspace(session.id) || '';
+    const deckId = launchCtx?.deckId ?? ctx.deckA.id;
+    const launched = await ctx.service.launch({
+      deckRef: deckId,
+      client: 'codex',
+      cwd: workspace,
+      prompt: 'do the thing',
+      tools: args.tools === 'edit' ? 'edit' : 'readonly',
+      trustedBinding: {
+        deckId,
+        deckName: deckId === ctx.deckB.id ? ctx.deckB.name : ctx.deckA.name,
+      },
+      startedBySessionId: session.id,
+    });
+    if (launched.kind !== 'launched') throw new Error(JSON.stringify(launched));
+    await vi.waitFor(() => {
+      expect(ctx.starts.length).toBe(before + 1);
+    });
+    return { runId: launched.runId, token: ctx.starts[before].runToken as string };
   }
 
-  async function untilTerminal(ctx: Ctx, session: Session, runId: string) {
+  async function untilTerminal(ctx: Ctx, _session: Session, runId: string) {
     for (let i = 0; i < 400; i += 1) {
-      const read = await call(ctx, session, 'get_run', { runId, limit: 1000 });
-      expect(read.isError, JSON.stringify(read.data)).toBe(false);
-      if (['ended', 'error', 'died', 'canceled'].includes(String(read.data.state))) {
-        return read.data;
+      const status = ctx.service.status(runId);
+      const record = ctx.service.record(runId);
+      const info = status.found ? status.info : null;
+      const state = info
+        ? info.state === 'running' && info.lastLogTs === null
+          ? 'starting'
+          : info.state
+        : 'died';
+      if (['ended', 'error', 'died', 'canceled'].includes(state)) {
+        return {
+          runId,
+          state,
+          sessionId: info?.sessionId ?? record?.sessionId ?? null,
+          effectiveProfile: record?.tools ?? null,
+          denials: record?.denials ?? [],
+        };
       }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     throw new Error('run did not reach a terminal state');
   }
 
-  it('edit worker: switch_deck, start_run, request_admin_elevation denied immediately with no pending approval; writes succeed', async () => {
+  it('edit worker: switch_deck, exit_admin_mode, request_admin_elevation denied immediately with no pending approval; writes succeed', async () => {
     const hold = deferred();
     const release = hold.release;
     const ctx = await setup({
@@ -466,7 +507,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     const launchesBefore = ctx.launch.mock.calls.length;
     const deniedCalls: Array<[string, unknown]> = [
       ['switch_deck', { target: ctx.deckB.name }],
-      ['start_run', { client: 'codex', prompt: 're-delegate' }],
+      ['exit_admin_mode', {}],
       ['request_admin_elevation', {}],
     ];
     for (const [name, args] of deniedCalls) {
@@ -692,8 +733,8 @@ describe('MCP worker profiles (NOT-669)', () => {
     const swapped = await call(
       ctx,
       worker,
-      'start_run',
-      { client: 'codex', prompt: 'x' },
+      'switch_deck',
+      { target: ctx.deckB.name },
       dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: second.token }),
     );
     expect(swapped.isError).toBe(true);
@@ -729,12 +770,12 @@ describe('MCP worker profiles (NOT-669)', () => {
     // same run's identity and keeps enforcing its profile.
     const reconnected = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
     expect(reconnected.id).not.toBe(first.id);
-    const again = await call(ctx, reconnected, 'cancel_run', { runId });
+    const again = await call(ctx, reconnected, 'bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
     expect(again.isError).toBe(true);
-    expect(again.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'cancel_run' });
+    expect(again.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'bind_workspace' });
 
     // Reads keep working on the reconnected session.
-    const read = await call(ctx, reconnected, 'get_run', { runId, limit: 10 });
+    const read = await call(ctx, reconnected, 'get_session_context', {});
     expect(read.isError, JSON.stringify(read.data)).toBe(false);
 
     // Both denials — before and after the reconnect — landed on the run.
@@ -743,7 +784,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     expect(finished.effectiveProfile).toBe('readonly');
     expect((finished.denials as Array<Record<string, unknown>>).map((denial) => denial.target)).toEqual([
       'switch_deck',
-      'cancel_run',
+      'bind_workspace',
     ]);
   });
 
@@ -801,7 +842,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     });
   });
 
-  it('the run token never appears in plain text in run records, logs, or get_run', async () => {
+  it('the run token never appears in plain text in run records or logs', async () => {
     const ctx = await setup();
     const wt = worktree();
     const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
@@ -818,7 +859,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     expect(meta.runTokenHash).not.toBe(token);
   });
 
-  it('readonly worker: cancel_run and bind_workspace denied with no side effects', async () => {
+  it('readonly worker: switch_deck and bind_workspace denied with no side effects', async () => {
     const hold = deferred();
     const release = hold.release;
     const ctx = await setup({
@@ -829,20 +870,20 @@ describe('MCP worker profiles (NOT-669)', () => {
     const { runId, token } = await startRun(ctx, leader, { tools: 'readonly' });
     const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
 
-    const canceled = await call(ctx, worker, 'cancel_run', { runId });
+    const canceled = await call(ctx, worker, 'switch_deck', { target: ctx.deckB.name });
     expect(canceled.isError).toBe(true);
-    expect(canceled.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'cancel_run' });
+    expect(canceled.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'switch_deck' });
 
     const bound = await call(ctx, worker, 'bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
     expect(bound.isError).toBe(true);
     expect(bound.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'bind_workspace' });
 
-    // The denied cancel changed nothing: the run still ends on its own.
+    // The denied switch changed nothing: the run still ends on its own.
     release();
     const finished = await untilTerminal(ctx, leader, runId);
     expect(finished.state).toBe('ended');
     expect((finished.denials as Array<Record<string, unknown>>).map((denial) => denial.target)).toEqual([
-      'cancel_run',
+      'switch_deck',
       'bind_workspace',
     ]);
   });

@@ -27,15 +27,17 @@ describe('tool tiers by profile', () => {
     // minimal tier (creates a pending request, commits nothing).
     // NOT-304: get_card_usage_events is the 14th runtime tool — a read-only,
     // bound-deck-scoped usage read for the coordinator, no dashboard auth.
-    // NOT-539: start_run / get_run / cancel_run ride the runtime tier (15-17)
-    // so a Dealer-launched agent can delegate host-local runs through MCP.
-    // run_with_credentials rides the runtime tier (18): like start_run it
-    // executes host-side, but each call needs a fresh owner approval.
-    // create_dashboard_access_url rides the runtime tier (19): a no-argument
+    // NOT-1313: start_run / get_run / cancel_run are retired (fleet
+    // execution lives on Runner nodes); runtime now holds 16 tools.
+    // run_with_credentials rides the runtime tier: it executes host-side,
+    // but each call needs a fresh owner approval.
+    // create_dashboard_access_url rides the runtime tier: a no-argument
     // read-shaped mint that stays denied unless the single-owner opt-in and
     // an eligible local session both hold at call time.
-    expect(names.length).toBeLessThanOrEqual(19);
-    expect(names).toEqual(expect.arrayContaining(['start_run', 'get_run', 'cancel_run']));
+    expect(names.length).toBeLessThanOrEqual(16);
+    expect(names).not.toContain('start_run');
+    expect(names).not.toContain('get_run');
+    expect(names).not.toContain('cancel_run');
     expect(names).toContain('run_with_credentials');
     expect(names).toContain('create_dashboard_access_url');
     expect(names).toContain('get_card_usage_events');
@@ -57,12 +59,12 @@ describe('tool tiers by profile', () => {
     expect(names).not.toContain('delete_playbook');
     expect(names).not.toContain('add_service_to_bound_deck');
     expect(names).not.toContain('list_playbooks');
-    // NOT-304: get_card_usage_events rides the runtime tier, so standard
-    // grows from 20 to 21 with it; NOT-539's three run tools take it to 24;
-    // run_with_credentials takes it to 25; create_dashboard_access_url to 26.
+    // NOT-304: get_card_usage_events rides the runtime tier;
+    // run_with_credentials and create_dashboard_access_url follow.
+    // NOT-1313 retired the three run tools, so standard holds 23.
     expect(names).toContain('get_card_usage_events');
     expect(names).toContain('create_dashboard_access_url');
-    expect(names.length).toBeLessThanOrEqual(26);
+    expect(names.length).toBeLessThanOrEqual(23);
   });
 
   it('legacy adds deprecated aliases', () => {

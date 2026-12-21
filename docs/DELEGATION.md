@@ -1,14 +1,20 @@
 # `agent-deck run` delegation reference (per-client)
 
-## Agent-operated delegation is MCP; the host CLI is exceptional
+## Agent-operated delegation is retired (NOT-1313); the host CLI is exceptional legacy tooling
 
-There are two ways to start a run. They use the same Agent Run service on the
-Agent Deck host.
+Deck forwarding and local worker execution are retired. `start_run`,
+`get_run`, and `cancel_run` no longer exist in the MCP inventory, the
+grant and trusted-session agent-run HTTP endpoints answer retired 404s,
+and the daemon constructs no run service at startup (no process launches,
+worker-memory/isolation checks, restart reconciliation, drain admission,
+or wake dispatch). Fleet execution lives on Runner nodes (NOT-1312
+enrollment); Deck serves scoped grants, skills (playbooks), and feedback
+only, and owner dashboard access stays local.
 
 | | Who | How | When |
 |---|---|---|---|
-| **Normal: agent-operated** | An agent in a bound Agent Deck MCP session, including a Dealer role worktree or any coding sandbox | MCP tools only: `get_session_context`, optional human-approved `switch_deck` (or an owner-approved worker `deck` on `start_run`), `start_run`, `get_run`, `cancel_run` ([MCP_RUN_TOOLS.md](./MCP_RUN_TOOLS.md)); protocol in the [`agent-deck-run` skill](../skills/agent-deck-run/SKILL.md) | Every delegation an agent performs |
-| **Exceptional: host CLI** | A human operator (or a script) in a terminal on the Agent Deck host itself | `agent-deck run …` and the poll subcommands below | Installation checks, diagnostics, and recovery |
+| **Normal: fleet placement** | An agent in a bound Agent Deck MCP session, including a Dealer role worktree or any coding sandbox | The fleet/Dealer placement flow the launcher provides (not Deck MCP tools); Deck supplies grants, `get_playbook`, and feedback capture | Every delegation an agent performs |
+| **Exceptional legacy: host CLI** | A human operator (or a script) in a terminal on the Agent Deck host itself | `agent-deck run …` library path and the poll subcommands below, retained only for installation checks, diagnostics, and recovery | Diagnostics and recovery only |
 
 The caller's shell is not the Agent Deck host. A delegating agent never runs
 the `agent-deck` CLI, writes a prompt file for it, calls the host's loopback
@@ -41,6 +47,36 @@ is marked `<TBD: confirm>`.
 Remote coordinators use the same service over HTTP instead of the CLI: see
 [AGENT_RUN_API.md](./AGENT_RUN_API.md) (same-host execution, run grants,
 capabilities, cancel, restart recovery).
+
+
+## Legacy run records and rollback (NOT-1313)
+
+**Records on disk.** Runs started before retirement keep their records
+under `$AGENT_DECK_HOME/runs/<runId>/` (`meta.json` plus the canonical
+`run.jsonl` log; Runner-routed runs also have their mirrored shadow log
+there). Retirement deletes nothing: the daemon simply stops constructing
+the run service, so startup performs no reconciliation pass, no pid
+liveness checks, and no memory/isolation verification, and no endpoint
+reads the records anymore (legacy status/events/cancel/finalize calls
+answer `RUN_NOT_FOUND`). Operators keep the directory as the historical
+record; remove it manually only when retention allows. Wake pending
+entries under `$AGENT_DECK_HOME/run-wake/pending/` are likewise inert —
+no dispatcher runs — and can be deleted with the records.
+
+**Drain and wake.** The operator drain (`/api/agent-run-drain*`) and the
+wake-cleanup eligibility endpoint are retired with the execution
+surface. There is nothing to drain before a Deck restart anymore because
+Deck owns no live runs; fleet nodes drain their own work.
+
+**Rollback.** Revert the NOT-1313 retirement commit(s) as one unit:
+restore the MCP run tools, the HTTP agent-run routes (including drain
+and wake), and the daemon's startup service construction together.
+Records written before retirement are readable again after rollback
+(status/events derive from `meta.json` + log); runs that completed on
+fleet nodes during the retired window exist only on the Runner and are
+not reconstructed locally. Do not roll back partially — a restored
+service without its routes (or vice versa) leaves execution unreachable
+or unguarded.
 
 ## Launch
 

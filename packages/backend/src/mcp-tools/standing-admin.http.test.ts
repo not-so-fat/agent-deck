@@ -163,7 +163,8 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const grantStore = new ClientGrantStore(grantDb);
 
     // Fixture agent-run service (no model) so the worker negative case can
-    // mint a real run token through start_run.
+    // mint a real run token through the run service (NOT-1313:
+    // the start_run MCP tool is retired).
     const starts: AdapterStartArgs[] = [];
     const steps = options.steps ?? successSteps;
     const adapter: ClientAdapter = {
@@ -314,12 +315,17 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     return ctx.store.findActiveRuntimeSessionByMcpSessionId(mcpSessionId)?.sessionId ?? null;
   }
 
-  async function untilTerminal(ctx: Ctx, session: Session, runId: string) {
+  async function untilTerminal(ctx: Ctx, _session: Session, runId: string) {
     for (let i = 0; i < 400; i += 1) {
-      const read = await call(ctx, session, 'get_run', { runId, limit: 1000 });
-      expect(read.isError, JSON.stringify(read.data)).toBe(false);
-      if (['ended', 'error', 'died', 'canceled'].includes(String(read.data.state))) {
-        return read.data;
+      const status = ctx.service.status(runId);
+      const info = status.found ? status.info : null;
+      const state = info
+        ? info.state === 'running' && info.lastLogTs === null
+          ? 'starting'
+          : info.state
+        : 'died';
+      if (['ended', 'error', 'died', 'canceled'].includes(state)) {
+        return { runId, state };
       }
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
@@ -449,17 +455,19 @@ describe('MCP standing deck-admin (NOT-703)', () => {
         [AGENT_DECK_WORKSPACE_HEADER]: wt,
       });
       const before = ctx.starts.length;
-      rpcId += 1;
-      const started = await callToolMcpResult(
-        ctx.port,
-        leader.id,
-        'start_run',
-        { client: 'codex', prompt: 'do the thing', tools: 'edit' },
-        rpcId,
-        leader.headers,
-      );
-      expect(started.isError, JSON.stringify(started.data)).toBe(false);
-      expect(ctx.starts.length).toBe(before + 1);
+      const launched = await ctx.service.launch({
+        deckRef: ctx.deckA.id,
+        client: 'codex',
+        cwd: wt,
+        prompt: 'do the thing',
+        tools: 'edit',
+        trustedBinding: { deckId: ctx.deckA.id, deckName: ctx.deckA.name },
+        startedBySessionId: leader.id,
+      });
+      if (launched.kind !== 'launched') throw new Error(JSON.stringify(launched));
+      await vi.waitFor(() => {
+        expect(ctx.starts.length).toBe(before + 1);
+      });
       const token = ctx.starts[before].runToken as string;
       expect(token).toMatch(/^[0-9a-f]{64}$/);
 

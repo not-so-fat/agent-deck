@@ -29,8 +29,6 @@ import { runUseCommand } from './use';
 import { runDefaultCommand } from './default-deck';
 import { runWorkerDecksCommand } from './worker-decks';
 import { runRunCommand } from './run';
-import { runDrainRuns } from './drain-runs';
-import { runWakeCleanupEligibility } from './wake-cleanup-eligibility';
 import { runMcpLaunch } from './mcp-launcher';
 import { runExperimentCommand } from './experiment';
 import { getAgentDeckVersion } from './version';
@@ -66,10 +64,6 @@ function printUsage() {
   agent-deck run status <runId> [--json]
   agent-deck run log <runId> [--tail <n>] [--follow] [--json]
   agent-deck run list [--json] [--limit <n>]
-  agent-deck drain-runs --timeout <seconds> [--hold <seconds>] | --release
-    Before a planned restart: close run admission and wait for daemon-managed runs to finish.
-  agent-deck wake-cleanup-eligibility --runs <runId,runId,...>
-    Host-only: which run ids are safe for agent-box wake-claim cleanup (JSON).
   agent-deck install [--to VERSION] [--migrate-cli] [--purge-global]
   agent-deck upgrade [--check] [--to VERSION] [--scan DIR]...
   agent-deck doctor
@@ -106,8 +100,6 @@ const TOP_LEVEL_COMMANDS = [
   'default',
   'worker-decks',
   'run',
-  'drain-runs',
-  'wake-cleanup-eligibility',
   'install',
   'upgrade',
   'doctor',
@@ -454,10 +446,6 @@ export async function runCli(argv: string[]): Promise<number> {
       return runWorkerDecksCommand(rest);
     case 'run':
       return runRunCommand(rest);
-    case 'drain-runs':
-      return runDrainRuns(rest);
-    case 'wake-cleanup-eligibility':
-      return runWakeCleanupEligibility(rest);
     // NOT-566/567/572: retained stdio launcher for Claude Desktop
     // (plus legacy entries until `agent-deck upgrade` or `setup`/`use`
     // rewrites them). Hidden from usage — hosts invoke it, humans need not.

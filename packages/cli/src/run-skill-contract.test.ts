@@ -111,9 +111,11 @@ describe('NOT-540 static no-CLI regression check', () => {
     const end = setup.indexOf('\n\n', start);
     const paragraph = setup.slice(start, end === -1 ? undefined : end);
     expect(forbiddenFallbacks(paragraph)).toEqual([]);
-    for (const tool of ['get_session_context', 'switch_deck', 'start_run', 'get_run', 'cancel_run']) {
-      expect(paragraph).toContain(`\`${tool}\``);
-    }
+    // NOT-1313: Deck MCP delegation is retired; the paragraph names the
+    // removed tools only to retire them and points at fleet placement.
+    expect(paragraph).toContain('NOT-1313');
+    expect(paragraph).toContain('retired');
+    expect(paragraph).toContain('fleet');
     expect(paragraph).toContain('exceptional');
     expect(paragraph).toContain('on the Agent Deck host itself');
     // The pre-NOT-540 sentence presented the CLI as the delegation path.

@@ -1,5 +1,8 @@
 # Agent run HTTP API (same host)
 
+> **Retired (NOT-1313):** Deck run execution — MCP tools, forwarding, and local spawn — is removed. Legacy endpoints answer 404 `RUN_NOT_FOUND`; Deck serves grants, skills, and feedback only. The reference below is kept as legacy record for the exceptional host-operator CLI path. See [DELEGATION.md](./DELEGATION.md#legacy-run-records-and-rollback-not-1313).
+
+
 The integration surface for coordinators (Botmancers, Tank, your own scripts)
 that start and observe coding-agent runs through Agent Deck without shelling
 out to `agent-deck run` or reading host files. The local operator surface is
