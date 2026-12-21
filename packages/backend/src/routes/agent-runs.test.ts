@@ -353,4 +353,78 @@ describe('worker grant boundary after retirement (NOT-1313)', () => {
     expect(fs.existsSync(path.join(app.home, 'runs'))).toBe(false);
     expect(filesUnder(app.home).filter((file) => file.endsWith('.pid'))).toEqual([]);
   });
+
+  it('enforces runner profile and explicit allowlist on HTTP skill/feedback routes', async () => {
+    const app = await buildApp();
+    const DENIED_EXCERPT = 'RUNNER_SCOPED_DENIED_EXCERPT_1313';
+    const ALLOWED_EXCERPT = 'RUNNER_SCOPED_ALLOWED_EXCERPT_1313';
+
+    const issueRunner = (
+      profile: 'readonly' | 'edit',
+      allowedTools?: string[],
+    ) =>
+      app.grants.issueRunnerGrant({
+        label: `runner-${profile}`,
+        defaultDeck: app.deck.id,
+        runId: 'run-not1313-runner',
+        workspaceRoot: '/tmp/not1313-runner-ws',
+        profile,
+        submitter: 'fleet-submitter',
+        issuer: 'fleet-dispatcher',
+        ...(allowedTools !== undefined ? { allowedTools } : {}),
+      });
+
+    const getSkill = (token: string) =>
+      app.fastify.inject({
+        method: 'GET',
+        url: `/api/playbooks/${app.playbook.id}`,
+        headers: bearer(token),
+      });
+    const postFeedback = (token: string, excerpt: string = DENIED_EXCERPT) =>
+      app.fastify.inject({
+        method: 'POST',
+        url: '/api/playbook-patches',
+        headers: bearer(token),
+        payload: {
+          kind: 'signal_only',
+          playbook_id: app.playbook.id,
+          evidence: { failure_summary: 'runner scope case', user_feedback_excerpt: excerpt },
+          rationale: 'must respect runner grant scope',
+        },
+      });
+
+    // Omitted allowlist: the bound profile decides (readonly denies
+    // propose_playbook_patch, allows get_playbook).
+    const readonlyGrant = issueRunner('readonly');
+    expect((await getSkill(readonlyGrant.token)).statusCode).toBe(200);
+    const readonlyFeedback = await postFeedback(readonlyGrant.token);
+    expect(readonlyFeedback.statusCode, readonlyFeedback.body).toBe(403);
+    expect(readonlyFeedback.json()).toMatchObject({ error_code: 'RESOURCE_OUT_OF_SCOPE' });
+
+    // Edit control with omitted allowlist: profile allows both routes.
+    const editGrant = issueRunner('edit');
+    expect((await getSkill(editGrant.token)).statusCode).toBe(200);
+    expect((await postFeedback(editGrant.token, ALLOWED_EXCERPT)).statusCode).toBe(201);
+
+    // Explicit empty allowlist denies every tool, skills included.
+    const emptyGrant = issueRunner('edit', []);
+    expect((await getSkill(emptyGrant.token)).statusCode).toBe(403);
+    expect((await postFeedback(emptyGrant.token)).statusCode).toBe(403);
+
+    // Explicit allowlist narrows exactly, even for an edit grant.
+    const skillOnlyGrant = issueRunner('edit', ['get_playbook']);
+    expect((await getSkill(skillOnlyGrant.token)).statusCode).toBe(200);
+    expect((await postFeedback(skillOnlyGrant.token)).statusCode).toBe(403);
+
+    // An allowlist cannot widen past the profile: readonly still cannot
+    // file feedback even when propose_playbook_patch is listed.
+    const widenedGrant = issueRunner('readonly', ['propose_playbook_patch']);
+    expect((await getSkill(widenedGrant.token)).statusCode).toBe(403);
+    expect((await postFeedback(widenedGrant.token)).statusCode).toBe(403);
+
+    const signals = await app.db.listFeedbackSignals({ status: 'open' });
+    expect(signals.map((signal) => signal.userFeedbackExcerpt)).toContain(ALLOWED_EXCERPT);
+    expect(signals.map((signal) => signal.userFeedbackExcerpt)).not.toContain(DENIED_EXCERPT);
+    expect(filesUnder(app.home)).toEqual([]);
+  });
 });
