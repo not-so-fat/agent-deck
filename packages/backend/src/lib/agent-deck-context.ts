@@ -32,6 +32,16 @@ export async function resolveAgentDeckId(
     return principal.deckId;
   }
 
+  // NOT-1313: a bearer-grant principal is scoped to the grant's default
+  // deck (the retained skill/feedback boundary; no deck switching).
+  if (principal?.kind === 'grant') {
+    const deck = await db.getDeck(principal.grant.defaultDeck);
+    if (!deck) {
+      throw new TrustedAuthError('GRANT_REQUIRED', 'No deck selected for this connection');
+    }
+    return principal.grant.defaultDeck;
+  }
+
   const sessionId = headerValue(request, AGENT_DECK_SESSION_HEADER);
   if (!sessionId) {
     throw new AgentDeckContextError(

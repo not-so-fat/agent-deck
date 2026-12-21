@@ -29,6 +29,7 @@ import { FileStoreWriter } from '../store/writer';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import { registerAgentRunRoutes } from './agent-runs';
+import { registerPlaybookPatchRoutes } from './playbook-patches';
 import { registerPlaybookRoutes } from './playbooks';
 
 const SKILL_BODY = 'SKILL_BODY_retrieve_me_1313';
@@ -122,6 +123,7 @@ async function buildApp() {
   fastify.decorate('patchManager', patchManager);
   registerHttpPolicyHook(fastify);
   await fastify.register(registerPlaybookRoutes, { prefix: '/api/playbooks' });
+  await fastify.register(registerPlaybookPatchRoutes, { prefix: '/api/playbook-patches' });
   // Legacy option kept so this fixture also loads against the pre-retirement
   // routes; the retired implementation ignores it.
   await fastify.register(registerAgentRunRoutes, {
@@ -152,6 +154,7 @@ describe('agent-run retirement (NOT-1313)', () => {
       expect(names, profile).not.toContain('start_run');
       expect(names, profile).not.toContain('get_run');
       expect(names, profile).not.toContain('cancel_run');
+      expect(names, profile).not.toContain('run_with_credentials');
     }
     expect(listToolNamesForProfile('runtime')).toContain('get_playbook');
     expect(listToolNamesForProfile('runtime')).toContain('propose_playbook_patch');
@@ -212,32 +215,34 @@ describe('worker grant boundary after retirement (NOT-1313)', () => {
   it('retrieves a skill, records feedback, and rejects a revoked token without pid or run files', async () => {
     const app = await buildApp();
 
-    // Skill retrieval on the bound deck (the retained worker path).
+    // Skill retrieval with the issued fleet-worker grant bearer (the
+    // retained worker boundary — no local runtime session involved).
     const skill = await app.fastify.inject({
       method: 'GET',
       url: `/api/playbooks/${app.playbook.id}`,
-      headers: agentHeaders(app),
+      headers: bearer(app.grant.token),
     });
     expect(skill.statusCode, skill.body).toBe(200);
     expect(skill.body).toContain(SKILL_BODY);
 
-    // Feedback capture through the same manager the MCP propose tool uses.
-    const proposed = await app.patchManager.propose(
-      {
+    // Feedback recorded over HTTP with the same grant bearer.
+    const feedback = await app.fastify.inject({
+      method: 'POST',
+      url: '/api/playbook-patches',
+      headers: bearer(app.grant.token),
+      payload: {
         kind: 'signal_only',
         playbook_id: app.playbook.id,
         evidence: { failure_summary: 'skill missed a case', user_feedback_excerpt: FEEDBACK_EXCERPT },
         rationale: 'correction worth reviewing',
       },
-      'agent_session',
-      app.session.sessionId,
-      app.deck.id,
-    );
-    expect(proposed.kind).toBe('signal_only');
+    });
+    expect(feedback.statusCode, feedback.body).toBe(201);
+    expect(feedback.json()).toMatchObject({ success: true, data: { kind: 'signal_only' } });
     const signals = await app.db.listFeedbackSignals({ status: 'open' });
     expect(signals.map((signal) => signal.userFeedbackExcerpt)).toContain(FEEDBACK_EXCERPT);
 
-    // A revoked grant token is rejected before any skill read.
+    // A revoked grant token is rejected before any skill read or feedback.
     const revoked = app.grants.issueGrant({ label: 'revoked-worker', defaultDeck: app.deck.id });
     app.grants.revokeGrant(revoked.grant.id);
     const denied = await app.fastify.inject({
@@ -246,6 +251,18 @@ describe('worker grant boundary after retirement (NOT-1313)', () => {
       headers: bearer(revoked.token),
     });
     expect(denied.statusCode).toBe(401);
+    const deniedFeedback = await app.fastify.inject({
+      method: 'POST',
+      url: '/api/playbook-patches',
+      headers: bearer(revoked.token),
+      payload: {
+        kind: 'signal_only',
+        playbook_id: app.playbook.id,
+        evidence: { failure_summary: 'skill missed a case', user_feedback_excerpt: FEEDBACK_EXCERPT },
+        rationale: 'correction worth reviewing',
+      },
+    });
+    expect(deniedFeedback.statusCode).toBe(401);
 
     // Nothing above created run records or pid files anywhere under home.
     expect(filesUnder(app.home)).toEqual([]);

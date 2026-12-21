@@ -20,6 +20,8 @@ export type AuthPolicy =
   | 'requireTrustedWriter'
   | 'requireAgentResource'
   | 'requireAgentOrDashboard'
+  /** NOT-1313: dashboard, agent session, or a live bearer grant scoped to its default deck (skill/feedback only). */
+  | 'requireAgentGrantOrDashboard'
   | 'requireDeckAdmin'
   | 'requireDashboard'
   /** Remote bearer grant with the explicit agent-run capability (NOT-480). */
@@ -141,7 +143,7 @@ export function enforcePolicy(policy: AuthPolicy, principal: RequestPrincipal): 
     return;
   }
 
-  if (policy === 'requireAgentOrDashboard') {
+  if (policy === 'requireAgentOrDashboard' || policy === 'requireAgentGrantOrDashboard') {
     if (principal.kind === 'dashboard' || principal.kind === 'agent') {
       return;
     }

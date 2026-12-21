@@ -89,8 +89,8 @@ export function credentialRunApprovalUrl(
 /** Human-readable pointer to the approval link for a still-pending run. */
 export function credentialRunPendingMessage(approvalUrl: string, requestId: string): string {
   return (
-    `Credential run ${requestId} is pending human approval; nothing has executed and no secrets were resolved. ` +
+    `Credential run ${requestId} is a legacy pending request; nothing has executed and no secrets were resolved. ` +
     `The human can approve or decline it at ${approvalUrl} or from the menubar pending-requests inbox. ` +
-    `After approval, call run_with_credentials again with identical input to execute.`
+    `Credential-run execution was retired (NOT-1313), so resolving a legacy request executes nothing.`
   );
 }

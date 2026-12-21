@@ -4,20 +4,17 @@ import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   DeckSwitchResolveBodySchema,
+  agentRunError,
   type RuntimeSession,
   countDeckCards,
 } from '@agent-deck/shared';
 import {
   AGENT_DECK_DASHBOARD_COOKIE,
   AGENT_DECK_SESSION_HEADER,
-  AGENT_DECK_WORKER_PROFILE_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
-  CREDENTIAL_RUN_TIMEOUT_SEC_DEFAULT,
   CredentialRunResolveBodySchema,
   DASHBOARD_NONCE_TTL_MS,
   DASHBOARD_COOKIE_MAX_AGE_MS,
-  RunWithCredentialsRequestSchema,
-  validateCredentialRunEnvAlias,
 } from '@agent-deck/shared';
 
 import { resolveDeckRef } from '../lib/deck-resolve';
@@ -33,14 +30,13 @@ import {
   deckSwitchApprovalUrl,
   deckSwitchPendingMessage,
 } from '../lib/deck-switch-approval-url';
-import { executeCredentialRun, resolveCredentialRunCwd } from '../credential-runs/executor';
 import {
   requireTrustedWriterBearer,
   sendTrustedAuthError,
   TrustedAuthError,
 } from '../trusted-session/auth';
 import { isDashboardAuthenticated, parseDashboardCookie } from '../lib/dashboard-auth';
-import { canonicalCredentialRunBinding, type TrustedSessionStore } from '../trusted-session/store';
+import type { TrustedSessionStore } from '../trusted-session/store';
 import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from '../trusted-session/admin-secret';
 import type { OwnerAuthProvider } from '../auth/owner-auth';
 import { auditDeckTarget, type AuditActor } from '../audit/store';
@@ -128,47 +124,6 @@ function requireGrantDeckScope(
       "Deck is outside this grant's allowed decks",
     );
   }
-}
-
-/**
- * Duplicate target-env detection for one credential-run call. Every listed
- * credential lands under exactly one child env name (its explicit alias
- * targets, else its own envName); when two *different* ids map to the same
- * name the request is ambiguous — default assignment would resolve
- * first-wins and silently drop a secret — so it must be rejected before any
- * approval is opened or consumed. The same id listed twice is harmless (one
- * resolution) and ignored. Reads credential metadata only, never secrets.
- */
-async function findDuplicateCredentialRunTarget(
-  getCredential: (id: string) => Promise<{ envName: string } | null>,
-  credentialIds: string[],
-  env?: Record<string, string>,
-): Promise<string | null> {
-  const seen = new Map<string, string>();
-  for (const [target, id] of Object.entries(env ?? {})) {
-    seen.set(target, id);
-  }
-  const aliased = new Set(Object.values(env ?? {}));
-  const processed = new Set<string>();
-  for (const id of credentialIds) {
-    if (processed.has(id)) {
-      continue;
-    }
-    processed.add(id);
-    if (aliased.has(id)) {
-      continue;
-    }
-    const credential = await getCredential(id);
-    if (!credential) {
-      continue;
-    }
-    const prior = seen.get(credential.envName);
-    if (prior !== undefined && prior !== id) {
-      return credential.envName;
-    }
-    seen.set(credential.envName, id);
-  }
-  return null;
 }
 
 export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
@@ -1031,273 +986,17 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
     },
   );
 
-  // Owner-approved credential runs (`run_with_credentials` MCP tool).
-  // Request-only creation plus execute-on-identical-retry: the deck comes
-  // from the runtime session (never the body), and secrets resolve only
-  // after a live approval for the exact binding is single-use consumed.
-  // Worker-profile callers are denied before anything else. Mirrors the
-  // deck-switch approval shape: pending request → dashboard resolve (or
-  // host elicitation / client approval driven by the MCP tool) → an
-  // identical retry executes.
-  fastify.post('/credential-run', async (request, reply) => {
-    try {
-      const workerHeader = request.headers[AGENT_DECK_WORKER_PROFILE_HEADER];
-      const workerValue = (Array.isArray(workerHeader) ? workerHeader[0] : workerHeader)?.trim();
-      if (workerValue) {
-        fastify.auditStore?.append({
-          actor: 'local-launch',
-          event: 'credential_run.denied',
-          targetId: 'worker-profile-call',
-          outcome: 'denied',
-          reasonCode: 'profile_denied',
-        });
-        return reply.status(403).send({
-          success: false,
-          error: `run_with_credentials is not allowed for worker profile "${workerValue}"`,
-          error_code: 'PROFILE_DENIED',
-        });
-      }
-
-      const parsed = RunWithCredentialsRequestSchema.safeParse(request.body);
-      if (!parsed.success) {
-        return reply.status(400).send({
-          success: false,
-          error: parsed.error.issues.map((issue) => issue.message).join('; '),
-        });
-      }
-      const input = parsed.data;
-      const aliasError = validateCredentialRunEnvAlias(input);
-      if (aliasError) {
-        return reply.status(400).send({ success: false, error: aliasError });
-      }
-      const session = resolveRuntimeSessionFromHeader(request, store);
-      const row = store.getRuntimeSessionRow(session.sessionId);
-      const actor = (row?.grant_id ?? 'local-launch') as AuditActor;
-
-      const workspaceHeader = request.headers[AGENT_DECK_WORKSPACE_HEADER];
-      const workspaceRoot = (
-        Array.isArray(workspaceHeader) ? workspaceHeader[0] : workspaceHeader
-      )?.trim();
-      if (!workspaceRoot || !path.isAbsolute(workspaceRoot)) {
-        return reply.status(400).send({ success: false, error: 'session has no bound workspace' });
-      }
-      let cwd: string;
-      try {
-        cwd = resolveCredentialRunCwd(input.cwd, workspaceRoot);
-      } catch (error) {
-        return reply.status(400).send({
-          success: false,
-          error: error instanceof Error ? error.message : 'invalid cwd',
-        });
-      }
-
-      // Deck membership before anything that could resolve secrets.
-      const assertOnDeck = async (): Promise<void> => {
-        try {
-          await fastify.credentialManager.assertCredentialsOnDeck(session.deckId, input.credentials);
-        } catch (error) {
-          fastify.auditStore?.append({
-            actor,
-            event: 'credential_run.denied',
-            targetId: auditDeckTarget(session.deckId),
-            outcome: 'denied',
-            reasonCode: 'resource_out_of_scope',
-          });
-          throw new TrustedAuthError(
-            'RESOURCE_OUT_OF_SCOPE',
-            error instanceof Error ? error.message : 'Credential is not on this deck',
-          );
-        }
-      };
-      await assertOnDeck();
-
-      const duplicateTarget = await findDuplicateCredentialRunTarget(
-        (id) => fastify.db.getCredential(id),
-        input.credentials,
-        input.env,
-      );
-      if (duplicateTarget) {
-        return reply.status(400).send({
-          success: false,
-          error:
-            `credentials map to the same child env name "${duplicateTarget}"; ` +
-            `give each a distinct env alias`,
-        });
-      }
-
-      const binding = canonicalCredentialRunBinding({
-        argv: input.argv,
-        credentials: input.credentials,
-        ...(input.env ? { env: input.env } : {}),
-        cwd,
-      });
-      const timeoutSec = input.timeoutSec ?? CREDENTIAL_RUN_TIMEOUT_SEC_DEFAULT;
-
-      const approved = store.findApprovedCredentialRunRequest({
-        runtimeSessionId: session.sessionId,
-        deckId: session.deckId,
-        binding,
-      });
-      if (approved) {
-        const consumed = store.consumeCredentialRunRequest(approved.requestId);
-        if (consumed) {
-          // Binding matched by construction; re-check deck membership
-          // immediately before resolving secrets. Every step after the
-          // single-use consume lands a terminal outcome on the row plus a
-          // finished audit event — a vault miss or a deck move after
-          // approval must never leave a consumed row unfinished.
-          let secrets: Record<string, string>;
-          try {
-            await assertOnDeck();
-            const resolved = await fastify.credentialManager.resolveSecrets(input.credentials);
-            // Explicit aliases win; listed credentials without an alias keep
-            // their own envName. Duplicate targets were rejected above, so
-            // each name is written exactly once.
-            secrets = {};
-            for (const [target, id] of Object.entries(input.env ?? {})) {
-              secrets[target] = resolved.get(id)!.secret;
-            }
-            const aliased = new Set(Object.values(input.env ?? {}));
-            for (const [id, { envName, secret }] of resolved) {
-              if (!aliased.has(id) && !(envName in secrets)) {
-                secrets[envName] = secret;
-              }
-            }
-          } catch (error) {
-            store.recordCredentialRunOutcome(consumed.requestId, {
-              exitCode: null,
-              timedOut: false,
-            });
-            if (error instanceof TrustedAuthError) {
-              fastify.auditStore?.append({
-                actor,
-                event: 'credential_run.finished',
-                targetId: consumed.requestId,
-                outcome: 'denied',
-                reasonCode: 'resource_out_of_scope',
-              });
-              throw error;
-            }
-            fastify.auditStore?.append({
-              actor,
-              event: 'credential_run.finished',
-              targetId: consumed.requestId,
-              outcome: 'failed',
-              reasonCode: 'run_error',
-            });
-            return reply.status(500).send({
-              success: false,
-              error: error instanceof Error ? error.message : 'credential run failed',
-            });
-          }
-          let result;
-          try {
-            result = await executeCredentialRun({ argv: input.argv, cwd, timeoutSec, secrets });
-          } catch (error) {
-            // Persist the failure outcome on the consumed row (never secrets).
-            store.recordCredentialRunOutcome(consumed.requestId, { exitCode: null, timedOut: false });
-            fastify.auditStore?.append({
-              actor,
-              event: 'credential_run.finished',
-              targetId: consumed.requestId,
-              outcome: 'failed',
-              reasonCode: 'run_error',
-            });
-            return reply.status(500).send({
-              success: false,
-              error: error instanceof Error ? error.message : 'credential run failed',
-            });
-          }
-          // Persist the outcome (exit code, timeout, finish time) on the
-          // consumed row — the durable audit trail beside the audit event.
-          store.recordCredentialRunOutcome(consumed.requestId, {
-            exitCode: result.exitCode,
-            timedOut: result.timedOut,
-          });
-          fastify.auditStore?.append({
-            actor,
-            event: 'credential_run.finished',
-            targetId: consumed.requestId,
-            outcome: 'succeeded',
-            reasonCode: null,
-          });
-          // Metadata only: argv[0] plus counts — argv may carry sensitive
-          // arguments and secret values never reach logs.
-          fastify.log.info(
-            {
-              requestId: consumed.requestId,
-              runtimeSessionId: session.sessionId,
-              deckId: session.deckId,
-              credentialIds: input.credentials,
-              program: input.argv[0],
-              argvCount: input.argv.length,
-              exitCode: result.exitCode,
-              timedOut: result.timedOut,
-            },
-            'credential run executed',
-          );
-          return reply.send({
-            success: true,
-            data: {
-              requestId: consumed.requestId,
-              status: 'executed',
-              exitCode: result.exitCode,
-              timedOut: result.timedOut,
-              stdout: result.stdout,
-              stdoutTruncated: result.stdoutTruncated,
-              stderr: result.stderr,
-              stderrTruncated: result.stderrTruncated,
-            },
-          });
-        }
-        // Lost the single-use race (or it expired mid-call): fall through
-        // to a fresh pending request needing new approval.
-      }
-
-      const record = store.createCredentialRunRequest({
-        runtimeSessionId: session.sessionId,
-        ...(row?.mcp_session_id ? { mcpSessionId: row.mcp_session_id } : {}),
-        deckId: session.deckId,
-        binding,
-        timeoutSec,
-      });
-      fastify.auditStore?.append({
-        actor,
-        event: 'credential_run.requested',
-        targetId: record.requestId,
-        outcome: 'succeeded',
-        reasonCode: null,
-      });
-      const approvalUrl = credentialRunApprovalUrl(record.requestId, session.sessionId);
-      return reply.send({
-        success: true,
-        data: {
-          requestId: record.requestId,
-          status: record.status,
-          createdAt: record.createdAt,
-          expiresAt: record.expiresAt,
-          approvalUrl,
-          message: credentialRunPendingMessage(approvalUrl, record.requestId),
-          presentation: {
-            kind: 'credential_run_request',
-            title: `Run "${input.argv[0]}" with deck credentials?`,
-            body:
-              `Agent requested a daemon-side run of "${input.argv[0]}" ` +
-              `(${input.argv.length} argument${input.argv.length === 1 ? '' : 's'}) with ` +
-              `${input.credentials.length} deck credential${input.credentials.length === 1 ? '' : 's'}. ` +
-              'Nothing has executed; secrets resolve only after a human approves this exact command.',
-            status: record.status,
-            expiresAt: record.expiresAt,
-            channels: ['host-elicitation', 'browser'],
-          },
-        },
-      });
-    } catch (error) {
-      if (error instanceof TrustedAuthError) {
-        return sendTrustedAuthError(reply, error);
-      }
-      throw error;
-    }
+  // NOT-1313: owner-approved credential runs are retired with Deck local
+  // execution. This endpoint spawns no process and resolves no secret.
+  // Legacy pending rows remain readable and drainable (pending list,
+  // status read, resolve) below; execution never happens.
+  fastify.post('/credential-run', async (_request, reply) => {
+    return reply.status(404).send(
+      agentRunError(
+        'RUN_NOT_FOUND',
+        'Credential-run execution was retired from Deck (NOT-1313); Deck serves grants, skills, and feedback only.',
+      ),
+    );
   });
 
   // Menubar approval inbox for credential runs. Mirrors the deck-switch

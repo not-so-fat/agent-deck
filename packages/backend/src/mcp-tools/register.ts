@@ -26,7 +26,6 @@ import { McpToolProfile, profileIncludes } from './profile';
 import { SWITCH_BEFORE_BIND_MESSAGE, mcpPolicyError, mcpPolicyErrorWithMessage, requireMcpAdmin, requireMcpDashboard } from './policy';
 import { BackendApiError, parseBackendErrorBody } from '../lib/backend-api-error';
 import { unassignedDeckBinding, type UnassignedDefaultDeckIssue } from '../mcp-unassigned';
-import { registerCredentialRunTools } from './run-with-credentials';
 import {
   CREATE_DASHBOARD_ACCESS_URL_DESCRIPTION,
   CREATE_DASHBOARD_ACCESS_URL_TITLE,
@@ -211,9 +210,9 @@ export function registerMcpTools(host: McpToolHost): void {
     return;
   }
   registerRuntimeTools(host);
-  // NOT-1313: start_run/get_run/cancel_run are retired. Fleet execution
-  // lives on Runner nodes; Deck serves grants, skills, and feedback only.
-  registerCredentialRunTools(host);
+  // NOT-1313: start_run/get_run/cancel_run and run_with_credentials are
+  // retired. Fleet execution lives on Runner nodes and Deck executes no
+  // commands; it serves grants, skills, and feedback only.
   if (profileIncludes(host.profile, 'editing')) {
     registerEditingTools(host);
   }

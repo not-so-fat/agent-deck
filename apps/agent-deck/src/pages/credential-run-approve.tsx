@@ -37,13 +37,13 @@ function readApprovalContext(): { requestId: string; runtimeSessionId: string } 
 
 function terminalStatusCopy(status: string): string {
   if (status === "expired") {
-    return "This credential-run request expired. Nothing executed and no secrets were resolved. Ask the agent to request the run again.";
+    return "This legacy credential-run request expired. Nothing executed and no secrets were resolved. Credential runs were retired (NOT-1313).";
   }
   if (status === "declined") {
     return "This credential-run request was already declined. Nothing executed and no secrets were resolved.";
   }
   if (status === "approved") {
-    return "This credential-run request was already approved and is waiting for the agent's identical retry to execute it.";
+    return "This legacy credential-run request was already approved. Credential runs were retired (NOT-1313), so it will never execute.";
   }
   return "This credential-run request was already resolved. The command was not run twice — check with the agent before requesting again.";
 }
@@ -70,7 +70,7 @@ export default function CredentialRunApprovePage() {
     if (!requestId) {
       setState("error");
       setRetryable(false);
-      setMessage("This link is incomplete. Ask the agent to request the run again.");
+      setMessage("This link is incomplete. Credential runs were retired (NOT-1313).");
       return;
     }
     setState("loading");
@@ -110,7 +110,7 @@ export default function CredentialRunApprovePage() {
     if (!requestId || !sessionId) {
       setState("error");
       setRetryable(false);
-      setMessage("This link is incomplete. Ask the agent to request the run again.");
+      setMessage("This link is incomplete. Credential runs were retired (NOT-1313).");
       return;
     }
     inFlightRef.current = true;
@@ -123,7 +123,7 @@ export default function CredentialRunApprovePage() {
       });
       setMessage(
         decision === "approve"
-          ? "Approved. The agent's identical retry will now run this exact command with the deck credentials; the secret values stay daemon-side and never reach the agent."
+          ? "Approved. Credential runs were retired (NOT-1313), so nothing will execute and no secrets were resolved."
           : "Declined. Nothing executed and no secrets were resolved.",
       );
       setState("success");
@@ -164,7 +164,7 @@ export default function CredentialRunApprovePage() {
           <CardTitle>Approve credential run</CardTitle>
           <CardDescription>
             The agent wants to run the exact command below with deck credentials in its environment.
-            Approving runs it once; secrets resolve daemon-side and never reach the agent. Declining
+            Credential-run execution was retired (NOT-1313): approving or declining only drains this legacy request — nothing runs and no secrets resolve. Declining
             leaves everything unchanged.
           </CardDescription>
         </CardHeader>
