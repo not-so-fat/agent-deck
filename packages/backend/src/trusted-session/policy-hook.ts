@@ -1,6 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { isMcpToolDeniedByProfile } from '../agent-run/profiles';
 import { authenticateRunGrant } from '../agent-run-api/auth';
+import { RUNNER_GRANT_KIND, type GrantPrincipal } from '../auth/client-grants';
+import { parseBearerToken } from '../lib/http-auth';
 import {
   enforcePolicy,
   requireTrustedWriterBearer,
@@ -24,6 +27,35 @@ declare module 'fastify' {
 }
 
 export const registeredHttpRoutes: RegisteredRoute[] = [];
+
+/**
+ * NOT-1313: the MCP tool each grant-authenticated HTTP route stands in
+ * for. Mirrors the MCP runner-grant gate (`runnerGrantToolDenial`):
+ * legacy agent grants keep the full retained skill/feedback surface;
+ * scoped runner grants must satisfy BOTH their bound worker profile and,
+ * when one was issued, their exact `allowedTools` allowlist — an omitted
+ * allowlist (null) lets the profile decide, while an explicit empty list
+ * denies every tool. Fail closed on unmapped routes and on a runner
+ * grant whose stored profile did not survive parsing.
+ */
+function grantAllowsRoute(grant: GrantPrincipal, method: string, pathname: string): boolean {
+  if (grant.grantKind !== RUNNER_GRANT_KIND) {
+    return true;
+  }
+  const tool =
+    method === 'POST' && pathname === '/api/playbook-patches'
+      ? 'propose_playbook_patch'
+      : method === 'GET' && /^\/api\/playbooks\/[^/]+$/.test(pathname)
+        ? 'get_playbook'
+        : null;
+  if (tool === null || !grant.profile) {
+    return false;
+  }
+  if (grant.allowedTools != null && !grant.allowedTools.includes(tool)) {
+    return false;
+  }
+  return !isMcpToolDeniedByProfile(grant.profile, tool);
+}
 
 export function registerHttpPolicyHook(fastify: FastifyInstance): void {
   registeredHttpRoutes.length = 0;
@@ -73,6 +105,36 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
         throw error;
       }
       return;
+    }
+
+    if (policy === 'requireAgentGrantOrDashboard') {
+      const owner = await resolveDashboardPrincipal(request, fastify.trustedSessionStore);
+      if (owner) {
+        request.requestPrincipal = owner;
+        return;
+      }
+      const bearer = parseBearerToken(request);
+      if (bearer) {
+        // A presented bearer must authenticate as a live grant — invalid
+        // or revoked tokens are rejected here with no fallback to the
+        // session header, matching the MCP grant listener.
+        const grant = fastify.grantStore?.authenticateToken(bearer) ?? null;
+        if (!grant) {
+          return sendTrustedAuthError(
+            reply,
+            new TrustedAuthError('GRANT_REQUIRED', 'A valid agent grant bearer token is required'),
+          );
+        }
+        if (!grantAllowsRoute(grant, request.method, pathname)) {
+          return sendTrustedAuthError(
+            reply,
+            new TrustedAuthError('RESOURCE_OUT_OF_SCOPE', 'Grant does not allow this tool'),
+          );
+        }
+        request.requestPrincipal = { kind: 'grant', grant };
+        return;
+      }
+      // No bearer: fall through to agent-session resolution below.
     }
 
     if (policy === 'requireRunGrantOrDashboard') {

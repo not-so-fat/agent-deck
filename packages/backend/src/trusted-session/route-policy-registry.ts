@@ -252,10 +252,12 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/credentials\/[^/]+$/, policy: 'requireAgentOrDashboard' },
   { methods: ['GET'], pattern: /^\/api\/playbooks\/summaries$/, policy: 'requireAgentOrDashboard' },
   { methods: ['GET'], pattern: /^\/api\/playbooks$/, policy: 'requireAgentOrDashboard' },
-  { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+$/, policy: 'requireAgentOrDashboard' },
+  // NOT-1313: skill read and feedback capture also accept a live bearer
+  // grant scoped to its default deck (the retained worker boundary).
+  { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+$/, policy: 'requireAgentGrantOrDashboard' },
   // NOT-537: one stored snapshot for a pinned MCP session (deck-scoped in the route).
   { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+\/versions\/[^/]+$/, policy: 'requireAgentOrDashboard' },
-  { methods: ['POST'], pattern: /^\/api\/playbook-patches$/, policy: 'requireAgentOrDashboard' },
+  { methods: ['POST'], pattern: /^\/api\/playbook-patches$/, policy: 'requireAgentGrantOrDashboard' },
   // NOT-292: raw usage events for local pandas/Jupyter analysis.
   { methods: ['GET'], pattern: /^\/api\/usage\/events$/, policy: 'requireAgentOrDashboard' },
   // NOT-293: trailing-30-day card usage classification.

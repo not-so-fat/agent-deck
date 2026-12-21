@@ -1,14 +1,23 @@
 # `agent-deck run` delegation reference (per-client)
 
-## Agent-operated delegation is MCP; the host CLI is exceptional
+## Agent-operated delegation is retired (NOT-1313); local worker execution is removed
 
-There are two ways to start a run. They use the same Agent Run service on the
-Agent Deck host.
+Deck forwarding and local worker execution are retired. `start_run`,
+`get_run`, `cancel_run`, and `run_with_credentials` no longer exist in the
+MCP inventory, the grant and trusted-session agent-run HTTP endpoints
+answer retired 404s, and the daemon constructs no run service at startup
+(no process launches, worker-memory/isolation checks, restart
+reconciliation, drain admission, or wake dispatch). The host CLI launch
+(`agent-deck run <deck> …`, including `--detach`/`--resume`) is retired
+the same way: it prints a retired message and launches nothing. Fleet
+execution lives on Runner nodes (NOT-1312 enrollment); Deck serves scoped
+grants, skills (playbooks), and feedback only, and owner dashboard access
+stays local.
 
 | | Who | How | When |
 |---|---|---|---|
-| **Normal: agent-operated** | An agent in a bound Agent Deck MCP session, including a Dealer role worktree or any coding sandbox | MCP tools only: `get_session_context`, optional human-approved `switch_deck` (or an owner-approved worker `deck` on `start_run`), `start_run`, `get_run`, `cancel_run` ([MCP_RUN_TOOLS.md](./MCP_RUN_TOOLS.md)); protocol in the [`agent-deck-run` skill](../skills/agent-deck-run/SKILL.md) | Every delegation an agent performs |
-| **Exceptional: host CLI** | A human operator (or a script) in a terminal on the Agent Deck host itself | `agent-deck run …` and the poll subcommands below | Installation checks, diagnostics, and recovery |
+| **Normal: fleet placement** | An agent in a bound Agent Deck MCP session, including a Dealer role worktree or any coding sandbox | The fleet/Dealer placement flow the launcher provides (not Deck MCP tools); Deck supplies grants, `get_playbook`, and feedback capture | Every delegation an agent performs |
+| **Legacy records (read-only)** | A human operator in a terminal on the Agent Deck host itself | `agent-deck run status|log|list` over pre-retirement run records; launches are retired | Inspecting legacy records only |
 
 The caller's shell is not the Agent Deck host. A delegating agent never runs
 the `agent-deck` CLI, writes a prompt file for it, calls the host's loopback
@@ -18,10 +27,10 @@ reports the structured error (`WORKSPACE_REQUIRED`, `CLIENT_UNAVAILABLE`, …)
 and stops. `packages/cli/src/run-skill-contract.test.ts` enforces this for the
 skill and every generated harness paragraph.
 
-The rest of this file is the host-side reference. Per-client behavior
-(resume ids, tool mappings, trust, sign-in) applies to both paths: `start_run`
-passes the same `client`, `tools`, `resumeSessionId`, and `playbookVersion` to
-the same adapters.
+The rest of this file is the retained host-side reference for the
+pre-retirement behavior below (per-client resume ids, tool mappings,
+trust, sign-in). It describes records and mappings that exist only in
+legacy runs; no path in it can launch work anymore.
 
 One reference for orchestrators and operators: how `agent-deck run` behaves per
 client. The brief–launch–monitor–review–resume protocol lives in the
@@ -29,9 +38,9 @@ orchestrator skill, and the first-run walk-through lives in the friend path
 (see [Links](#links)); this file is the per-client detail both point to.
 
 Source of truth is the code. The CLI, `packages/cli/src/`, owns `run.ts`
-(flags, console output), `run-status.ts` (status/log/list rendering), and
-`run-detach.ts` (`--detach`). The host-local run service the CLI and backend
-share (NOT-479), `packages/backend/src/agent-run/`, owns `service.ts` (binding
+(retired-launch dispatch plus help), and `run-status.ts` (status/log/list
+rendering over legacy records). The host-local run service the CLI and backend
+historically shared (NOT-479), `packages/backend/src/agent-run/`, owns `service.ts` (binding
 gate, run lifecycle), `records.ts` (log, meta.json, status reads),
 `adapter.ts` (client list, tool profiles, `trustOverride`), and
 `<client>.ts` (flag mappings, resume, trust and sign-in gates).
@@ -42,11 +51,51 @@ Remote coordinators use the same service over HTTP instead of the CLI: see
 [AGENT_RUN_API.md](./AGENT_RUN_API.md) (same-host execution, run grants,
 capabilities, cancel, restart recovery).
 
+
+## Legacy run records and rollback (NOT-1313)
+
+**Records on disk.** Runs started before retirement keep their records
+under `$AGENT_DECK_HOME/runs/<runId>/` (`meta.json` plus the canonical
+`run.jsonl` log; Runner-routed runs also have their mirrored shadow log
+there). Retirement deletes nothing: the daemon simply stops constructing
+the run service, so startup performs no reconciliation pass, no pid
+liveness checks, and no memory/isolation verification, and no HTTP
+endpoint reads the records anymore (legacy status/events/cancel/finalize
+calls answer `RUN_NOT_FOUND`). The exported `@agent-deck/backend/agent-run`
+library likewise carries no execution stack anymore — no run-service
+factory, no Claude/Codex/Cursor/Muse spawn adapters, no worker-memory
+(`systemd-run`) wrapper, no wake dispatcher, and no Runner forwarding
+transport; only the record readers/writers, worker tool profiles, and the
+daemon-secret env scrubber remain. The CLI `run status|log|list` polls remain
+read-only over the same records. Operators keep the directory as the historical
+record; remove it manually only when retention allows. Wake pending
+entries under `$AGENT_DECK_HOME/run-wake/pending/` are likewise inert —
+no dispatcher runs — and can be deleted with the records.
+
+**Drain and wake.** The operator drain (`/api/agent-run-drain*`) and the
+wake-cleanup eligibility endpoint are retired with the execution
+surface. There is nothing to drain before a Deck restart anymore because
+Deck owns no live runs; fleet nodes drain their own work.
+
+**Rollback.** Revert the NOT-1313 retirement commit(s) as one unit:
+restore the MCP run tools (including `run_with_credentials`), the HTTP
+agent-run routes (including drain and wake), the CLI launch path, and
+the daemon's startup service construction together — including the
+exported library execution stack (run service, spawn adapters,
+worker-memory wrapper, wake, and Runner forwarding), which rollback
+restores as one piece.
+Records written before retirement are readable again after rollback
+(status/events derive from `meta.json` + log); runs that completed on
+fleet nodes during the retired window exist only on the Runner and are
+not reconstructed locally. Do not roll back partially — a restored
+service without its routes (or vice versa) leaves execution unreachable
+or unguarded.
+
 ## Launch
 
-Launch form (`run.ts` `printRunHelp`): `agent-deck run <deck> --client claude|codex|cursor|muse --cwd <dir> (--prompt <text>|--prompt-file <path>) [--tools readonly|edit] [--log <path>] [--resume <sessionId>] [--detach]`, plus the poll subcommands `agent-deck run status <runId> [--json]`, `agent-deck run log <runId> [--tail <n>] [--follow] [--json]`, and `agent-deck run list [--json] [--limit <n>]`. The full text is `agent-deck run --help`.
+**Retired:** the launch form below (`agent-deck run <deck> --client … [--detach] [--resume …]`) no longer launches anything (NOT-1313); it is kept here as the legacy record of pre-retirement behavior. The poll subcommands `agent-deck run status <runId> [--json]`, `agent-deck run log <runId> [--tail <n>] [--follow] [--json]`, and `agent-deck run list [--json] [--limit <n>]` remain read-only; `agent-deck run --help` prints the retired notice plus those polls.
 
-| Flag | Meaning (`run.ts` `parseRunArgs`) |
+| Flag | Meaning (legacy `run.ts` `parseRunArgs`, retired) |
 |------|-----------------------------------|
 | `--client` | Required. One of `claude`, `codex`, `cursor`, `muse` (`agent-run/adapter.ts` `RUN_SUPPORTED_CLIENTS`). |
 | `--cwd` | Required. Session working directory; its deck assignment must already name `<deck>` (`run` never rewrites it). |
@@ -55,7 +104,7 @@ Launch form (`run.ts` `printRunHelp`): `agent-deck run <deck> --client claude|co
 | `--log` | Log file. Default `~/.agent-deck/runs/<runId>/run.jsonl`; `meta.json` sits next to the log either way. |
 | `--resume <sessionId>` | Continue a previous client session id under a new run log. |
 | `--playbook-version <playbookId>=<versionId>` | Pin one playbook to a stored version for this run only (baseline evaluation). |
-| `--detach` | Start in the background in a new session, so the run survives the launching shell going away (`run-detach.ts`). Prints `run <runId> detached: pid <pid> log <path>`; child stdout/stderr go to `run.out` next to the log. Stop a run with `kill <pid>` (`run.ts` `printRunHelp`). |
+| `--detach` | Start in the background in a new session, so the run survives the launching shell going away (formerly `run-detach.ts`, deleted). Prints `run <runId> detached: pid <pid> log <path>`; child stdout/stderr go to `run.out` next to the log. Stop a run with `kill <pid>` (`run.ts` `printRunHelp`). |
 
 Examples (one per client, plus polling):
 
@@ -68,7 +117,7 @@ agent-deck run status <runId> --json
 agent-deck run log <runId> --tail 50
 ```
 
-Pinned playbook runs (`run.ts` `parseRunArgs`, `agent-run/service.ts` validation): `agent-deck run mydeck --client codex --cwd /path/to/repo --prompt "..." --tools readonly --playbook-version pb_my_playbook=<versionId>` runs one session against a stored older version of one playbook, so a baseline-vs-candidate evaluation can test each version with a real agent. The run's MCP session reads that version's title, body and triggers with no open patches (the `get_playbook` result carries `pinnedVersionId`) and cannot file playbook proposals; the live playbook is never modified, the pin dies with the run's session, and a repeated flag, a malformed value, an unknown version, a version from another playbook, or a playbook off the run's deck all fail before any model work starts. Supported on all four clients: `--client codex` (pin travels as a `-c mcp_servers.agent-deck` override), `--client claude` (pin travels as an inline SDK MCP server), `--client cursor` (pin travels as a header in the worker home's per-run MCP entry), and `--client muse` (pin travels as a header in the worker config's per-run entry). The pin is recorded in the run's `meta.json` as `playbookPin`.
+Pinned playbook runs (legacy `run.ts` `parseRunArgs`, `agent-run/service.ts` validation; retired with launch): `agent-deck run mydeck --client codex --cwd /path/to/repo --prompt "..." --tools readonly --playbook-version pb_my_playbook=<versionId>` runs one session against a stored older version of one playbook, so a baseline-vs-candidate evaluation can test each version with a real agent. The run's MCP session reads that version's title, body and triggers with no open patches (the `get_playbook` result carries `pinnedVersionId`) and cannot file playbook proposals; the live playbook is never modified, the pin dies with the run's session, and a repeated flag, a malformed value, an unknown version, a version from another playbook, or a playbook off the run's deck all fail before any model work starts. Supported on all four clients: `--client codex` (pin travels as a `-c mcp_servers.agent-deck` override), `--client claude` (pin travels as an inline SDK MCP server), `--client cursor` (pin travels as a header in the worker home's per-run MCP entry), and `--client muse` (pin travels as a header in the worker config's per-run entry). The pin is recorded in the run's `meta.json` as `playbookPin`.
 
 ## Clients at a glance
 

@@ -83,7 +83,7 @@ describe("CredentialRunApprovePage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Approve and run" }));
 
     const status = await screen.findByRole("status");
-    expect(status.textContent).toContain("secret values stay daemon-side");
+    expect(status.textContent).toContain("no secrets were resolved");
     expect(apiRequestMock).toHaveBeenCalledWith(
       "POST",
       "/api/trusted-session/credential-run/crn_1/resolve",
@@ -173,7 +173,7 @@ describe("CredentialRunApprovePage", () => {
         data: { requestId: "crn_1", decision: "approve", status: "approved" },
       }),
     );
-    expect((await screen.findByRole("status")).textContent).toContain("secret values stay daemon-side");
+    expect((await screen.findByRole("status")).textContent).toContain("no secrets were resolved");
     expect(apiRequestMock.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
   });
 

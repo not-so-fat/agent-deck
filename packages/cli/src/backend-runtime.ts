@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 
-import { workerEnv, type RunnerGrantProvider } from '@agent-deck/backend/agent-run';
+import { workerEnv } from '@agent-deck/backend/agent-run';
 
 import { getCliPackageRoot } from './paths';
 
@@ -73,32 +73,6 @@ export type CliExportImport = {
     | { ok: false; error: string }
   >;
 };
-
-/**
- * NOT-1279: lazy per-run scoped-grant provider for Runner forwarding.
- * Constructing the wrapper loads nothing; the cli-runtime factory (and
- * its database) load on the first issuance/renewal.
- */
-export function createCliRunnerGrantProvider(): RunnerGrantProvider {
-  let provider: RunnerGrantProvider | null = null;
-  const ensure = (): RunnerGrantProvider => {
-    if (!provider) {
-      const cliRuntime = require.resolve('@agent-deck/backend/cli-runtime', {
-        paths: [getCliPackageRoot()],
-      });
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { createCliRunnerGrantProvider: create } = require(cliRuntime) as {
-        createCliRunnerGrantProvider: () => RunnerGrantProvider;
-      };
-      provider = create();
-    }
-    return provider;
-  };
-  return {
-    issueForRun: (input) => ensure().issueForRun(input),
-    credentialForRun: (runId, current) => ensure().credentialForRun(runId, current),
-  };
-}
 
 export function createExportImport(): CliExportImport {
   const cliRuntime = require.resolve('@agent-deck/backend/cli-runtime', {

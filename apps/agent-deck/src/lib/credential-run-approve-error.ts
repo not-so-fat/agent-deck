@@ -24,7 +24,7 @@ export function credentialRunApproveFailure(error: unknown): CredentialRunApprov
     if (error.errorCode === "CREDENTIAL_RUN_EXPIRED" || error.status === 410) {
       return {
         message:
-          "This credential-run request expired. Nothing executed and no secrets were resolved. Ask the agent to request the run again.",
+          "This credential-run request expired. Nothing executed and no secrets were resolved. Credential runs were retired (NOT-1313).",
         retryable: false,
       };
     }
@@ -45,14 +45,14 @@ export function credentialRunApproveFailure(error: unknown): CredentialRunApprov
     if (error.errorCode === "SESSION_INVALID") {
       return {
         message:
-          "The agent session for this request is gone. Ask the agent to reconnect and request the run again.",
+          "The agent session for this request is gone. Credential runs were retired (NOT-1313).",
         retryable: false,
       };
     }
     if (error.status === 404) {
       return {
         message:
-          "This credential-run request was not found. It may have been cleaned up. Ask the agent to request the run again.",
+          "This credential-run request was not found. It may have been cleaned up. Credential runs were retired (NOT-1313).",
         retryable: false,
       };
     }

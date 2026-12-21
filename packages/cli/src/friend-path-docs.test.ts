@@ -3,10 +3,9 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { getCliPackageRoot } from './paths';
-import { parseRunArgs } from './run';
 import { parseRunListArgs, parseRunLogArgs, parseRunStatusArgs } from './run-status';
 
-const SECTION_HEADING = '## First delegated run (detach, check, resume)';
+const SECTION_HEADING = '## First delegated run (retired records, NOT-1313)';
 
 function repoRoot(): string {
   return path.resolve(getCliPackageRoot(), '..', '..');
@@ -126,14 +125,6 @@ function dryParse(words: string[], source: string): void {
     ).not.toHaveProperty('error');
     return;
   }
-  if (command === 'run') {
-    const parsed = parseRunArgs(argv.slice(1));
-    expect(
-      parsed,
-      `${source} does not parse against the shipped run usage: ${JSON.stringify(parsed)}`,
-    ).not.toHaveProperty('error');
-    return;
-  }
   throw new Error(
     `${source}: no dry parser for \`agent-deck ${command}\` — extend friend-path-docs.test.ts`,
   );
@@ -160,13 +151,16 @@ describe('friend-path delegated-run section (NOT-405)', () => {
         dryParse(splitCommand(line), line);
       }
     }
-    // The ticket's four commands must stay fenced in the section.
+    // NOT-1313: only the read-only legacy-record polls stay fenced; the
+    // retired launch/detach/resume commands must not be documented as paths.
     expect(commands.length, 'no fenced agent-deck commands found in the section').toBeGreaterThan(0);
     const joined = commands.join('\n');
-    expect(joined).toMatch(/--detach/);
     expect(joined).toMatch(/run status/);
     expect(joined).toMatch(/run log/);
-    expect(joined).toMatch(/--resume/);
+    expect(joined).toMatch(/run list/);
+    expect(joined).not.toMatch(/--detach/);
+    expect(joined).not.toMatch(/--resume/);
+    expect(joined).not.toMatch(/--client/);
   });
 
   it('relative doc links resolve to files that exist', () => {

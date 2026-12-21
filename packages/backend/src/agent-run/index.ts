@@ -1,25 +1,19 @@
 /**
- * `@agent-deck/backend/agent-run` — the host-local agent run service shared
- * by the `agent-deck run` CLI and the backend (NOT-479). Node built-ins only:
- * importing it never loads the store, HTTP server, or vault.
+ * `@agent-deck/backend/agent-run` — retained run-record and worker-
+ * env surface (NOT-1313).
+ *
+ * Deck forwarding and local worker execution are retired: there is no
+ * run service factory, no client spawn adapter, no worker-memory
+ * wrapper, no wake dispatcher, and no Runner forwarding transport here.
+ * What remains serves the retained boundaries only — legacy run-record
+ * reads (`records`), worker tool profiles (`profiles`), client/pin
+ * vocabulary (`adapter`), and the daemon-secret env scrubber
+ * (`worker-env`). Node built-ins only: importing it never loads the
+ * store, HTTP server, or vault.
  */
 export * from './adapter';
-export * from './claude';
-export * from './claude-policy';
-export * from './claude-probe';
-export * from './codex';
-export * from './cursor';
-export * from './muse';
-export * from './provenance';
 export * from './records';
-export * from './runner';
-export * from './runner-submit';
-export * from './scratch';
-export * from './service';
-export * from './wake';
 export * from './worker-env';
-export * from './worker-extra-mcp-servers';
-export * from './worker-memory';
 // Named (not `export *`): `RUN_TOOL_PROFILES`/`RunToolsProfile` already come
 // through `./adapter`'s re-export, and a second star-export would shadow them.
 export {

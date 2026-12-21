@@ -341,11 +341,13 @@ describe('NOT-425 delegating to another session', () => {
   it('delegates through Agent Deck MCP with the safety defaults in global and project scope (NOT-540)', () => {
     for (const [label, text] of texts()) {
       const paragraph = delegationParagraph(text);
+      // NOT-1313: the paragraph names the retired tools only to retire them.
+      expect(paragraph, label).toContain('NOT-1313');
       expect(paragraph, label).toContain('start_run');
       expect(paragraph, label).toContain('get_run');
       expect(paragraph, label).toContain('cancel_run');
+      expect(paragraph, label).toContain('retired');
       expect(paragraph, label).not.toContain('agent-deck run');
-      expect(paragraph, label).toContain('tools: "readonly"');
       expect(paragraph, label).toContain('must not choose the deck');
       expect(paragraph, label).toContain('skills/agent-deck-run/SKILL.md');
       expect(paragraph, label).toContain('docs/DELEGATION.md');
