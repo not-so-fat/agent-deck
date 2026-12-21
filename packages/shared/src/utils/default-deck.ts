@@ -22,8 +22,8 @@ export const DefaultDeckFileSchema = z.object({
 
 export type DefaultDeckFile = z.infer<typeof DefaultDeckFileSchema>;
 
-export function resolveDefaultDeckPath(): string {
-  return path.join(resolveAgentDeckHome(), DEFAULT_DECK_FILENAME);
+export function resolveDefaultDeckPath(homeDir: string = resolveAgentDeckHome()): string {
+  return path.join(homeDir, DEFAULT_DECK_FILENAME);
 }
 
 /**
@@ -38,8 +38,8 @@ export type DefaultDeckReadState =
   | { status: 'ok'; deck: DefaultDeckFile }
   | { status: 'unreadable'; path: string };
 
-export function readDefaultDeckState(): DefaultDeckReadState {
-  const target = resolveDefaultDeckPath();
+export function readDefaultDeckState(homeDir?: string): DefaultDeckReadState {
+  const target = resolveDefaultDeckPath(homeDir);
   let raw: string;
   try {
     raw = fs.readFileSync(target, 'utf8');
@@ -76,8 +76,8 @@ export function readDefaultDeckState(): DefaultDeckReadState {
  * content (an unresolvable home still throws, as everywhere). Callers that
  * need to tell "never set" from "set but broken" use `readDefaultDeckState`.
  */
-export function readDefaultDeck(): DefaultDeckFile | null {
-  const state = readDefaultDeckState();
+export function readDefaultDeck(homeDir?: string): DefaultDeckFile | null {
+  const state = readDefaultDeckState(homeDir);
   return state.status === 'ok' ? state.deck : null;
 }
 

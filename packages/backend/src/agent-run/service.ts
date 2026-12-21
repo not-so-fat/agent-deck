@@ -162,6 +162,20 @@ export type AgentRunServiceDeps = {
   resolveDeck: (ref: string) => Promise<RunDeck | null>;
   /** Read-only folder assignment lookup. The service never rewrites it. */
   resolveDeckBinding: (cwd: string) => Promise<RunDeckBinding>;
+  /**
+   * NOT-1347: authorization for a run whose folder has NO assignment. Hosts
+   * that can prove the requested deck from owner-configured state (the CLI:
+   * the user default deck, or a deck approved as a worker deck for that
+   * default) return that deck's binding here; anything else returns null
+   * and the run stays unassigned. Consulted only when the folder binding
+   * is empty, so an existing pin always keeps precedence — a pinned folder
+   * still refuses a conflicting deck, approved or not. A binding naming
+   * any deck other than the requested one is ignored.
+   */
+  resolveAuthorizedUnpinnedBinding?: (input: {
+    cwd: string;
+    deck: RunDeck;
+  }) => Promise<RunDeckBinding | null>;
   /** Defaults to the real `claude auth status` probe. */
   claudeProbe?: ClaudeClientProbe;
   /** Process seams for the shipped adapters (spawn, probe, SDK loader, ...). */
@@ -675,7 +689,23 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
 
     // Fail closed before any model call: the session's MCP launch must already
     // resolve to the requested deck. Never rewrite the folder assignment here.
-    const binding = request.trustedBinding ?? (await deps.resolveDeckBinding(request.cwd));
+    // NOT-1347: an unpinned folder may still start on a deck the host
+    // authorizes from owner-configured state (the CLI's default / approved
+    // worker decks); that authorization replaces the empty binding only —
+    // a present pin is never bypassed, and a supplied deck name alone
+    // establishes nothing.
+    let binding = request.trustedBinding ?? (await deps.resolveDeckBinding(request.cwd));
+    let authorizedUnpinned = false;
+    if (!binding.deckId && !request.trustedBinding && deps.resolveAuthorizedUnpinnedBinding) {
+      const authorized = await deps.resolveAuthorizedUnpinnedBinding({
+        cwd: request.cwd,
+        deck,
+      });
+      if (authorized?.deckId === deck.id) {
+        binding = authorized;
+        authorizedUnpinned = true;
+      }
+    }
     if (binding.deckId !== deck.id) {
       if (!binding.deckId) {
         return {
@@ -786,14 +816,15 @@ export function createAgentRunService(deps: AgentRunServiceDeps): AgentRunServic
       }
     }
 
-    // A trusted caller (an MCP session) proved the deck, but a worker's own
+    // A trusted caller (an MCP session) proved the deck, or the host
+    // authorized it for an unpinned folder (NOT-1347), but a worker's own
     // headerless MCP connection would resolve its deck again from the folder
-    // assignment or the user default (wrong after a session-only switch, or
-    // on a host with no folder pins). Always carry the run's deck: every
-    // adapter sends it as the launch deck header in its per-run MCP
-    // override.
+    // assignment or the user default (wrong after a session-only switch, on
+    // a host with no folder pins, or for an approved worker deck). Always
+    // carry the run's deck: every adapter sends it as the launch deck
+    // header in its per-run MCP override.
     let launchDeckId: string | undefined;
-    if (request.trustedBinding) {
+    if (request.trustedBinding || authorizedUnpinned) {
       launchDeckId = deck.id;
     }
 
