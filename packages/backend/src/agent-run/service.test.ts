@@ -31,6 +31,7 @@ import {
   type RunQueryFn,
   type RunnerExecutorTransport,
   type RunnerGrantProvider,
+  type RunnerRunSnapshot,
   type RunnerRunState,
   type RunnerSubmitTransport,
   createRunnerExecutorFromEnv,
@@ -2090,6 +2091,71 @@ describe('runner executor forwarding (NOT-1279)', () => {
     expect(restarted.events(bareEnded.runId)?.events.map((entry) => entry.event.t)).toEqual(['result', 'end']);
     expect(restarted.record(bareFailed.runId)).toMatchObject({ executorRoute: 'runner', state: 'error' });
     expect(restarted.events(bareCanceled.runId)?.events.map((entry) => entry.event.t)).toEqual(['canceled']);
+  });
+
+  it('reconciles Runner runs only in the awaited startup pass, exactly once', async () => {
+    const home = makeDir('ad-svc-runner-reconcile-home-');
+    const cwd = makeDir('ad-svc-runner-reconcile-cwd-');
+    const adapter = fixtureAdapter('codex', { events: successEvents() });
+    const runId = 'run-20260102T000000-rec001';
+    const paths = runPaths(home, runId);
+    fs.mkdirSync(path.dirname(paths.metaPath), { recursive: true });
+    writeRunMeta(paths.metaPath, {
+      runId,
+      deck: DECK.id,
+      client: 'codex',
+      tools: 'readonly',
+      cwd,
+      pid: DEAD_PID,
+      startedAt: new Date().toISOString(),
+      state: 'running',
+      executorRoute: 'runner',
+      runnerRunId: runId,
+      runnerSubmitKey: runId,
+    });
+    // Gated transport: the one refresh parks until the test releases it,
+    // so a pass that starts early is observable before it can finish.
+    let releaseFetch!: (snapshot: RunnerRunSnapshot | null) => void;
+    const gate = new Promise<RunnerRunSnapshot | null>((resolve) => {
+      releaseFetch = resolve;
+    });
+    let fetches = 0;
+    const transport: RunnerExecutorTransport = {
+      async submit(input) {
+        return { runId: input.runId, state: 'running', sessionId: null, events: [] };
+      },
+      async lookupBySubmitKey() {
+        fetches += 1;
+        return gate;
+      },
+      async getRun() {
+        fetches += 1;
+        return gate;
+      },
+      async cancelRun() {
+        return null;
+      },
+    };
+    const { service } = makeService(home, adapter, {
+      runnerExecutor: transport,
+      runnerExecutorEnabled: () => true,
+      runnerPollMs: 60_000,
+      runnerSleep: () => new Promise(() => {}),
+    });
+    // Route startup order: the synchronous pass runs first. It must not
+    // start a Runner refresh — a fire-and-forget pass would register the
+    // run mid-read, make the awaited pass below skip it, and discard the
+    // terminal reconciliation it eventually returns.
+    expect(service.reconcile()).toEqual([]);
+    expect(fetches).toBe(0);
+    const awaited = service.reconcileRunnerRuns();
+    releaseFetch({ runId, state: 'ended', sessionId: 'ses_runner', events: [] });
+    await expect(awaited).resolves.toEqual([{ runId, state: 'ended', orphanSignaled: false }]);
+    expect(fetches).toBe(1);
+    expect(service.record(runId)).toMatchObject({ executorRoute: 'runner', state: 'ended' });
+    // Exactly once: a second awaited pass returns nothing and refetches nothing.
+    await expect(service.reconcileRunnerRuns()).resolves.toEqual([]);
+    expect(fetches).toBe(1);
   });
 });
 
