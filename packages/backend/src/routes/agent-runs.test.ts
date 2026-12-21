@@ -105,6 +105,16 @@ async function buildApp() {
     triggers: ['retired skill'],
   });
   await db.addPlaybookToDeck({ deckId: deck.id, playbookId: playbook.id, position: 0 });
+  // A second deck the issued grant is NOT scoped to: bearer feedback naming
+  // its playbook (or creating onto it) must be rejected (NOT-1313 repair).
+  const otherDeck = await db.createDeck({ name: 'other-deck' });
+  const otherPlaybook = await db.createPlaybook({
+    id: 'pb_other_deck_skill',
+    title: 'Other deck skill',
+    body: 'OTHER_DECK_BODY',
+    triggers: ['other deck skill'],
+  });
+  await db.addPlaybookToDeck({ deckId: otherDeck.id, playbookId: otherPlaybook.id, position: 0 });
 
   const sessions = new TrustedSessionStore(db.getSqliteDatabase());
   const grants = new ClientGrantStore(db.getSqliteDatabase());
@@ -134,7 +144,7 @@ async function buildApp() {
   apps.push(fastify);
 
   const grant = grants.issueGrant({ label: 'fleet-worker', defaultDeck: deck.id, runsEnabled: true });
-  return { fastify, db, home, sessions, grants, deck, playbook, session, grant, service, patchManager };
+  return { fastify, db, home, sessions, grants, deck, otherDeck, playbook, otherPlaybook, session, grant, service, patchManager };
 }
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -148,7 +158,7 @@ function agentHeaders(app: App): Record<string, string> {
 }
 
 describe('agent-run retirement (NOT-1313)', () => {
-  it('exposes no execution tools in any MCP profile, while skills stay', () => {
+  it('exposes no execution tools in any MCP profile, while skills stay', async () => {
     for (const profile of ['runtime', 'standard', 'legacy'] as const) {
       const names = listToolNamesForProfile(profile);
       expect(names, profile).not.toContain('start_run');
@@ -158,6 +168,26 @@ describe('agent-run retirement (NOT-1313)', () => {
     }
     expect(listToolNamesForProfile('runtime')).toContain('get_playbook');
     expect(listToolNamesForProfile('runtime')).toContain('propose_playbook_patch');
+
+    // The exported agent-run surface carries no execution stack either:
+    // no run service factory, no client spawn adapters, no worker-memory
+    // wrapper, no Runner forwarding transport (NOT-1313 repair). Record
+    // readers and the env scrubber remain for the retained boundaries.
+    const agentRun = (await import('../agent-run')) as Record<string, unknown>;
+    for (const retired of [
+      'createAgentRunService',
+      'createClaudeAdapter',
+      'createCodexAdapter',
+      'createCursorAdapter',
+      'createMuseAdapter',
+      'verifyWorkerMemoryIsolation',
+      'createRunnerExecutorFromEnv',
+    ]) {
+      expect(agentRun, retired).not.toHaveProperty(retired);
+    }
+    expect(agentRun.readRunMeta).toBeTypeOf('function');
+    expect(agentRun.collectRunStatus).toBeTypeOf('function');
+    expect(agentRun.workerEnv).toBeTypeOf('function');
   });
 
   it('retires every legacy execution endpoint with no launches and no run files', async () => {
@@ -241,6 +271,60 @@ describe('worker grant boundary after retirement (NOT-1313)', () => {
     expect(feedback.json()).toMatchObject({ success: true, data: { kind: 'signal_only' } });
     const signals = await app.db.listFeedbackSignals({ status: 'open' });
     expect(signals.map((signal) => signal.userFeedbackExcerpt)).toContain(FEEDBACK_EXCERPT);
+
+    // Scoped-grant boundary (NOT-1313 repair): the same bearer may only
+    // file feedback for playbooks on its bound deck, and may only create
+    // playbooks onto that deck. Naming another deck's playbook — for
+    // signal-only feedback or an update proposal — or targeting a create
+    // at another deck is rejected and records nothing.
+    const WRONG_DECK_EXCERPT = 'WRONG_DECK_EXCERPT_1313';
+    const wrongDeckSignal = await app.fastify.inject({
+      method: 'POST',
+      url: '/api/playbook-patches',
+      headers: bearer(app.grant.token),
+      payload: {
+        kind: 'signal_only',
+        playbook_id: app.otherPlaybook.id,
+        evidence: { failure_summary: 'cross-deck case', user_feedback_excerpt: WRONG_DECK_EXCERPT },
+        rationale: 'must not land on another deck',
+      },
+    });
+    expect(wrongDeckSignal.statusCode, wrongDeckSignal.body).toBe(403);
+    expect(wrongDeckSignal.json()).toMatchObject({ success: false });
+
+    const wrongDeckUpdate = await app.fastify.inject({
+      method: 'POST',
+      url: '/api/playbook-patches',
+      headers: bearer(app.grant.token),
+      payload: {
+        kind: 'update',
+        playbook_id: app.otherPlaybook.id,
+        ops: [{ op: 'rewrite_body', text: '# cross-deck edit' }],
+        evidence: { failure_summary: 'cross-deck case', user_feedback_excerpt: WRONG_DECK_EXCERPT },
+        rationale: 'must not land on another deck',
+      },
+    });
+    expect(wrongDeckUpdate.statusCode, wrongDeckUpdate.body).toBe(403);
+
+    const wrongDeckCreate = await app.fastify.inject({
+      method: 'POST',
+      url: '/api/playbook-patches',
+      headers: bearer(app.grant.token),
+      payload: {
+        kind: 'create',
+        new_playbook: {
+          title: 'Cross deck genesis',
+          body: 'must not be created',
+          triggers: ['cross deck genesis'],
+          deck_id: app.otherDeck.id,
+        },
+        rationale: 'must not land on another deck',
+      },
+    });
+    expect(wrongDeckCreate.statusCode, wrongDeckCreate.body).toBe(403);
+
+    const signalsAfter = await app.db.listFeedbackSignals({ status: 'open' });
+    expect(signalsAfter.map((signal) => signal.userFeedbackExcerpt)).not.toContain(WRONG_DECK_EXCERPT);
 
     // A revoked grant token is rejected before any skill read or feedback.
     const revoked = app.grants.issueGrant({ label: 'revoked-worker', defaultDeck: app.deck.id });

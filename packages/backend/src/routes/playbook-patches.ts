@@ -46,13 +46,44 @@ export async function registerPlaybookPatchRoutes(fastify: FastifyInstance) {
   fastify.post('/', async (request, reply) => {
     try {
       const body = ProposePlaybookPatchSchema.parse(request.body);
-      const deckId = await resolveAgentDeckId(request, fastify.db).catch(() => null);
+      // NOT-1313 repair: deck-bound principals (bearer grant, agent
+      // session) are scoped to their bound deck(s) — a grant may only file
+      // feedback for playbooks on its deck(s) and may only create onto
+      // them. Resolution failures are no longer swallowed into an unscoped
+      // proposal. The dashboard owner is unbound (owner access stays
+      // local) and skips resolution; creates name their deck explicitly.
+      let deckId: string | undefined;
+      if (request.requestPrincipal?.kind !== 'dashboard') {
+        deckId = await resolveAgentDeckId(request, fastify.db);
+        const boundDeckIds =
+          request.requestPrincipal?.kind === 'grant'
+            ? request.requestPrincipal.grant.allowedDecks
+            : [deckId];
+        if (body.playbook_id) {
+          const playbookDeckIds = await fastify.db.listDeckIdsForPlaybook(body.playbook_id);
+          if (!playbookDeckIds.some((candidate) => boundDeckIds.includes(candidate))) {
+            return reply.status(403).send({
+              success: false,
+              error: 'Playbook is not on this connection\'s deck',
+            } satisfies ApiResponse);
+          }
+        }
+        if (body.kind === 'create') {
+          const targetDeckId = body.new_playbook?.deck_id ?? deckId;
+          if (!boundDeckIds.includes(targetDeckId)) {
+            return reply.status(403).send({
+              success: false,
+              error: 'Create target deck is not this connection\'s deck',
+            } satisfies ApiResponse);
+          }
+        }
+      }
       const { source, sourceRef } = resolvePatchProvenance(request);
       const result = await fastify.patchManager.propose(
         body,
         source,
         sourceRef,
-        deckId ?? undefined,
+        deckId,
       );
       if (result.kind === 'signal_only') {
         return reply.status(201).send({
