@@ -1,3 +1,5 @@
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +9,7 @@ import { writeAssignment } from './assignment';
 import { claudeQueryPromptText, createRunAdapter, type RunQueryPrompt } from '@agent-deck/backend/agent-run';
 import { runCli, suggestTopLevelCommand } from './index';
 import { resolveMcpLaunchPlan, type McpLaunchPlan } from './mcp-launcher';
+import type { DetachedStarterDeps } from './run-detach';
 import {
   runRunCommand,
   type RunDeps,
@@ -300,6 +303,7 @@ describe('agent-deck run (NOT-400)', () => {
       'quest brief',
       '--tools',
       'edit',
+      '--detach',
     ];
     const launchDeckHeader = (deps: ReturnType<typeof questDeps>): string | undefined => {
       const params = deps.query.mock.calls.at(-1)?.[0] as
@@ -307,59 +311,157 @@ describe('agent-deck run (NOT-400)', () => {
         | undefined;
       return params?.options?.mcpServers?.['agent-deck']?.headers?.['x-agent-deck-deck-id'];
     };
-    const readMetaDeck = (): string | undefined => {
-      const runsDir = path.join(homeDir, 'runs');
-      const runIds = fs.existsSync(runsDir) ? fs.readdirSync(runsDir) : [];
-      const metas = runIds
-        .map((runId) => {
-          try {
-            return JSON.parse(
-              fs.readFileSync(path.join(runsDir, runId, 'meta.json'), 'utf8'),
-            ) as RunMeta;
-          } catch {
-            return null;
-          }
-        })
-        .filter((meta): meta is RunMeta => meta !== null)
-        .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-      return metas.at(-1)?.deck;
+    // Detached-starter seam (NOT-401): the starter validates, allocates the
+    // run record, and "spawns" the child through spawnFn. This fake spawn
+    // runs the exact child argument list back through runRunCommand
+    // in-process with fresh fake deps — so the child re-parses its args,
+    // re-validates the deck binding (the NOT-1347 authorization included),
+    // and executes with its own query(), exactly as the detached child
+    // process would, without needing a built CLI for this unit regression.
+    // The built-CLI detached path itself is covered by run-detach.test.ts.
+    type ChildRun = {
+      childArgs: string[];
+      deps: ReturnType<typeof questDeps>;
+      done: Promise<number>;
     };
+    const childRuns: ChildRun[] = [];
+    let nextChildPid = 9100;
+    function detachedStarter(cwd: string, plan: McpLaunchPlan) {
+      const starterDeps = questDeps(cwd, plan);
+      const spawnFn = vi.fn((command: string, spawnArgs: string[], _options: SpawnOptions) => {
+        void command;
+        void _options;
+        const childDeps = questDeps(cwd, plan);
+        const childArgs = spawnArgs.slice(2);
+        const done = runRunCommand(childArgs, childDeps);
+        childRuns.push({ childArgs, deps: childDeps, done });
+        const child = new EventEmitter() as EventEmitter & {
+          pid: number;
+          unref: ReturnType<typeof vi.fn>;
+        };
+        child.pid = nextChildPid;
+        nextChildPid += 1;
+        child.unref = vi.fn();
+        return child as unknown as ChildProcess;
+      });
+      const deps: DetachedStarterDeps = {
+        ...starterDeps,
+        spawnFn,
+        cliEntry: '/fake/agent-deck.js',
+      };
+      return { deps, spawnFn, query: starterDeps.query };
+    }
+
+    async function launchDetached(cwd: string, plan: McpLaunchPlan, deckName: string) {
+      const starter = detachedStarter(cwd, plan);
+      const before = childRuns.length;
+      const code = await runRunCommand(questArgs(cwd, deckName), starter.deps);
+      const child = childRuns.length > before ? childRuns[before] : undefined;
+      return {
+        code,
+        starter,
+        child,
+        childCode: child ? await child.done : undefined,
+      };
+    }
+
+    function parseDetachedLine(): { runId: string; pid: number; logPath: string } {
+      const match = /run (\S+) detached: pid (\d+) log (\S+)/.exec(logs.join('\n'));
+      expect(match, `detached starter line in: ${logs.join('\n')}`).toBeTruthy();
+      const [, runId, pid, logPath] = match as unknown as [string, string, string, string];
+      return { runId, pid: Number(pid), logPath };
+    }
+
+    async function expectDetachedStart(
+      cwd: string,
+      plan: McpLaunchPlan,
+      deck: { id: string; name: string },
+    ): Promise<{ meta: RunMeta; child: ChildRun }> {
+      logs = [];
+      errors = [];
+      const { code, starter, child, childCode } = await launchDetached(cwd, plan, deck.name);
+      expect(code).toBe(0);
+      // The starter only validates and spawns; the child is what executes.
+      expect(starter.query).not.toHaveBeenCalled();
+      expect(starter.spawnFn).toHaveBeenCalledTimes(1);
+      const [command, spawnArgs, spawnOpts] = starter.spawnFn.mock.calls[0] as unknown as [
+        string,
+        string[],
+        SpawnOptions & { detached?: boolean; stdio?: unknown },
+      ];
+      expect(command).toBe(process.execPath);
+      expect(spawnArgs[0]).toBe('/fake/agent-deck.js');
+      expect(spawnArgs[1]).toBe('run');
+      expect(spawnArgs).not.toContain('--detach');
+      expect(spawnOpts.detached).toBe(true);
+      expect(Array.isArray(spawnOpts.stdio) ? spawnOpts.stdio[0] : undefined).toBe('ignore');
+      expect(child).toBeTruthy();
+      expect(childCode).toBe(0);
+      const childRun = child as ChildRun;
+      // Child argument construction: deck first, --tools edit preserved,
+      // allocated --log and --_run-id appended by the starter.
+      const childArgs = childRun.childArgs;
+      expect(childArgs[0]).toBe(deck.name);
+      expect(childArgs[childArgs.indexOf('--tools') + 1]).toBe('edit');
+      const { runId, logPath } = parseDetachedLine();
+      expect(childArgs[childArgs.indexOf('--_run-id') + 1]).toBe(runId);
+      expect(childArgs[childArgs.indexOf('--log') + 1]).toBe(logPath);
+      expect(logPath).toContain(path.join(homeDir, 'runs', runId));
+      // The child's own (re-validated) execution is the accepted run.
+      expect(childRun.deps.query).toHaveBeenCalledTimes(1);
+      const meta = JSON.parse(
+        fs.readFileSync(path.join(path.dirname(logPath), 'meta.json'), 'utf8'),
+      ) as RunMeta;
+      expect(meta).toMatchObject({ runId, deck: deck.id, state: 'ended' });
+      return { meta, child: childRun };
+    }
+
+    async function expectDetachedRefusal(
+      cwd: string,
+      plan: McpLaunchPlan,
+      deckName: string,
+      pattern: RegExp,
+    ): Promise<void> {
+      logs = [];
+      errors = [];
+      const before = childRuns.length;
+      const { code, starter } = await launchDetached(cwd, plan, deckName);
+      expect(code).not.toBe(0);
+      // Refused by the starter's validation — before any child is spawned.
+      expect(starter.spawnFn).not.toHaveBeenCalled();
+      expect(starter.query).not.toHaveBeenCalled();
+      expect(childRuns).toHaveLength(before);
+      expect(errors.join('\n')).toMatch(pattern);
+    }
+
+    // An existing pin takes precedence: a matching request starts on the
+    // pinned deck through the detached starter and child...
+    const pinnedCwd = makeDir('agent-deck-run-cwd-');
+    await writeAssignment(pinnedCwd, { deckId: LEADER.id, deckName: LEADER.name });
+    const pinPath = path.join(pinnedCwd, '.agent-deck', 'use.json');
+    const pinBefore = fs.readFileSync(pinPath, 'utf8');
+    const matching = await expectDetachedStart(pinnedCwd, pinnedPlan(pinnedCwd, LEADER), LEADER);
+    expect(matching.meta.deck).toBe(LEADER.id);
+    expect(fs.readFileSync(pinPath, 'utf8')).toBe(pinBefore);
+
+    // ...and a conflicting request refuses before spawning, even when the
+    // requested deck is an approved worker deck for the default.
+    await expectDetachedRefusal(pinnedCwd, pinnedPlan(pinnedCwd, LEADER), DECK.name, /is bound to|mis-bound/);
+    expect(fs.readFileSync(pinPath, 'utf8')).toBe(pinBefore);
+
+    // Unpinned folder, a deck that is neither the default nor an approved
+    // worker for it: the supplied name alone establishes no trust.
+    const cwd = makeDir('agent-deck-run-cwd-');
+    await expectDetachedRefusal(cwd, unassignedPlan(cwd), OTHER.name, /No deck assigned/);
 
     // Unpinned folder: the default deck (leader) and its approved worker
     // deck (planner) each start a run bound to the requested deck through
     // the launch header, without any pin being written.
-    const cwd = makeDir('agent-deck-run-cwd-');
     for (const deck of [LEADER, DECK]) {
-      const deps = questDeps(cwd, unassignedPlan(cwd));
-      expect(await runRunCommand(questArgs(cwd, deck.name), deps)).toBe(0);
-      expect(deps.query).toHaveBeenCalledTimes(1);
-      expect(launchDeckHeader(deps)).toBe(deck.id);
-      expect(readMetaDeck()).toBe(deck.id);
+      const started = await expectDetachedStart(cwd, unassignedPlan(cwd), deck);
+      expect(launchDeckHeader(started.child.deps)).toBe(deck.id);
       expect(fs.existsSync(path.join(cwd, '.agent-deck', 'use.json'))).toBe(false);
     }
-
-    // Unpinned folder, a deck that is neither the default nor an approved
-    // worker for it: the supplied name alone establishes no trust.
-    const unauthorized = questDeps(cwd, unassignedPlan(cwd));
-    expect(await runRunCommand(questArgs(cwd, OTHER.name), unauthorized)).not.toBe(0);
-    expect(unauthorized.query).not.toHaveBeenCalled();
-    expect(errors.join('\n')).toMatch(/No deck assigned/);
-
-    // An existing pin takes precedence: a matching request starts on the
-    // pinned deck...
-    const pinnedCwd = makeDir('agent-deck-run-cwd-');
-    const matching = questDeps(pinnedCwd, pinnedPlan(pinnedCwd, LEADER));
-    expect(await runRunCommand(questArgs(pinnedCwd, LEADER.name), matching)).toBe(0);
-    expect(matching.query).toHaveBeenCalledTimes(1);
-    expect(readMetaDeck()).toBe(LEADER.id);
-
-    // ...and a conflicting request refuses before spawning, even when the
-    // requested deck is an approved worker deck.
-    errors = [];
-    const conflicting = questDeps(pinnedCwd, pinnedPlan(pinnedCwd, LEADER));
-    expect(await runRunCommand(questArgs(pinnedCwd, DECK.name), conflicting)).not.toBe(0);
-    expect(conflicting.query).not.toHaveBeenCalled();
-    expect(errors.join('\n')).toMatch(/is bound to|mis-bound/);
   });
 
   it('unknown deck exits non-zero before any query() call', async () => {
