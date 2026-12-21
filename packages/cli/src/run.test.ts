@@ -1,11 +1,19 @@
-import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { writeAssignment } from './assignment';
+import { readAssignment, writeAssignment } from './assignment';
+import {
+  CLI_ENTRY,
+  CLI_PACKAGE,
+  assertFreshBuild,
+  isAlive,
+  sanitizeSpawnEnv,
+  waitUntil,
+} from './cli-integration-harness';
 import { claudeQueryPromptText, createRunAdapter, type RunQueryPrompt } from '@agent-deck/backend/agent-run';
 import { runCli, suggestTopLevelCommand } from './index';
 import { resolveMcpLaunchPlan, type McpLaunchPlan } from './mcp-launcher';
@@ -246,7 +254,10 @@ describe('agent-deck run (NOT-400)', () => {
     expect(errors.join('\n')).toMatch(/No deck assigned/);
   });
 
-  it('unpinned quest launch: default and approved-worker decks start, pins win, unauthorized fails closed', async () => {
+  it(
+    'unpinned quest launch: default and approved-worker decks start, pins win, unauthorized fails closed',
+    { timeout: 30_000 },
+    async () => {
     const LEADER = { id: 'deck-leader', name: 'leader' };
     const OTHER = { id: 'deck-other', name: 'other' };
     const decks = [LEADER, DECK, OTHER];
@@ -314,11 +325,11 @@ describe('agent-deck run (NOT-400)', () => {
     // Detached-starter seam (NOT-401): the starter validates, allocates the
     // run record, and "spawns" the child through spawnFn. This fake spawn
     // runs the exact child argument list back through runRunCommand
-    // in-process with fresh fake deps — so the child re-parses its args,
-    // re-validates the deck binding (the NOT-1347 authorization included),
-    // and executes with its own query(), exactly as the detached child
-    // process would, without needing a built CLI for this unit regression.
-    // The built-CLI detached path itself is covered by run-detach.test.ts.
+    // in-process with fresh fake deps whose binding is re-derived from the
+    // cwd pin file — so the child re-parses its args and re-validates the
+    // deck binding (the NOT-1347 authorization included) before executing
+    // with its own query(). The real built-CLI starter+child segment below
+    // then drives the same quest command through actual processes.
     type ChildRun = {
       childArgs: string[];
       deps: ReturnType<typeof questDeps>;
@@ -332,6 +343,15 @@ describe('agent-deck run (NOT-400)', () => {
         void command;
         void _options;
         const childDeps = questDeps(cwd, plan);
+        // The child re-derives its binding from the cwd pin file itself —
+        // not from the starter's captured plan — exactly as a fresh process
+        // reading the folder would, then re-validates authorization.
+        childDeps.resolveLaunchPlan = vi.fn(async () => {
+          const assignment = await readAssignment(cwd);
+          return assignment
+            ? pinnedPlan(cwd, { id: assignment.deckId, name: assignment.deckName })
+            : unassignedPlan(cwd);
+        }) as unknown as RunDeps['resolveLaunchPlan'];
         const childArgs = spawnArgs.slice(2);
         const done = runRunCommand(childArgs, childDeps);
         childRuns.push({ childArgs, deps: childDeps, done });
@@ -380,7 +400,7 @@ describe('agent-deck run (NOT-400)', () => {
       logs = [];
       errors = [];
       const { code, starter, child, childCode } = await launchDetached(cwd, plan, deck.name);
-      expect(code).toBe(0);
+      expect(code, `starter errors: ${errors.join('\n')}`).toBe(0);
       // The starter only validates and spawns; the child is what executes.
       expect(starter.query).not.toHaveBeenCalled();
       expect(starter.spawnFn).toHaveBeenCalledTimes(1);
@@ -462,7 +482,131 @@ describe('agent-deck run (NOT-400)', () => {
       expect(launchDeckHeader(started.child.deps)).toBe(deck.id);
       expect(fs.existsSync(path.join(cwd, '.agent-deck', 'use.json'))).toBe(false);
     }
-  });
+
+    // Real detached processes (built CLI, AGENT_DECK_RUN_FAKE seam): the
+    // quest-admission command shape — `run <deck> --client claude --cwd …
+    // --prompt … --tools edit --detach` — drives a real starter process
+    // that spawns a real detached child, which re-validates the unpinned
+    // authorization from the home files and binds its MCP session through
+    // the launch header recorded by the fake client. No pin is written.
+    assertFreshBuild(CLI_PACKAGE);
+    const realChildPids: number[] = [];
+    async function runRealStarter(
+      deck: { id: string; name: string },
+      targetCwd: string,
+    ): Promise<{ code: number | null; stdout: string; stderr: string; recordPath: string }> {
+      const recordPath = path.join(homeDir, `recorded-${deck.name}.json`);
+      const behaviorPath = path.join(homeDir, `fake-${deck.name}.json`);
+      fs.writeFileSync(
+        behaviorPath,
+        `${JSON.stringify({
+          deckId: deck.id,
+          deckName: deck.name,
+          mode: 'success',
+          sessionId: `ses_real_${deck.name}`,
+          recordOptionsPath: recordPath,
+        })}\n`,
+        'utf8',
+      );
+      const env = sanitizeSpawnEnv({
+        ...process.env,
+        AGENT_DECK_HOME: homeDir,
+        AGENT_DECK_RUN_FAKE: behaviorPath,
+        AGENT_DECK_SECRET_STORE: 'memory',
+        AGENT_DECK_NO_UPDATE_CHECK: '1',
+      });
+      const starter = spawn(
+        process.execPath,
+        [
+          CLI_ENTRY,
+          'run',
+          deck.name,
+          '--client',
+          'claude',
+          '--cwd',
+          targetCwd,
+          '--prompt',
+          'quest brief',
+          '--tools',
+          'edit',
+          '--detach',
+        ],
+        { env, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let stdout = '';
+      let stderr = '';
+      starter.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      starter.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      const code = await new Promise<number | null>((resolve) => {
+        starter.on('close', (closeCode) => resolve(closeCode));
+      });
+      return { code, stdout, stderr, recordPath };
+    }
+    try {
+      for (const deck of [LEADER, DECK]) {
+        const { code, stdout, stderr, recordPath } = await runRealStarter(deck, cwd);
+        expect(code, `real starter stderr: ${stderr}`).toBe(0);
+        const match = /run (\S+) detached: pid (\d+) log (\S+)/.exec(stdout);
+        expect(match, `real starter stdout: ${stdout}`).toBeTruthy();
+        const [, runId, pidText, logPath] = match as unknown as [string, string, string, string];
+        realChildPids.push(Number(pidText));
+        const settled = await waitUntil(() => {
+          try {
+            const lines = fs
+              .readFileSync(logPath, 'utf8')
+              .split('\n')
+              .filter((line) => line.trim().length > 0)
+              .map((line) => JSON.parse(line) as Record<string, unknown>);
+            const meta = JSON.parse(
+              fs.readFileSync(path.join(path.dirname(logPath), 'meta.json'), 'utf8'),
+            ) as RunMeta;
+            return lines.some((line) => line.t === 'end') && meta.state === 'ended';
+          } catch {
+            return false;
+          }
+        }, 10_000);
+        expect(settled, `real detached child for ${deck.name} never ended`).toBe(true);
+        const meta = JSON.parse(
+          fs.readFileSync(path.join(path.dirname(logPath), 'meta.json'), 'utf8'),
+        ) as RunMeta;
+        expect(meta).toMatchObject({ runId, deck: deck.id, state: 'ended', tools: 'edit' });
+        const recorded = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as {
+          options: {
+            mcpServers?: Record<string, { headers?: Record<string, string> }>;
+          };
+        };
+        expect(
+          recorded.options.mcpServers?.['agent-deck']?.headers?.['x-agent-deck-deck-id'],
+        ).toBe(deck.id);
+        expect(fs.existsSync(path.join(cwd, '.agent-deck', 'use.json'))).toBe(false);
+      }
+
+      // Real starter, pinned folder: a conflicting approved-worker request
+      // refuses before any child is spawned (no run record allocated).
+      const runsDir = path.join(homeDir, 'runs');
+      const runsBefore = fs.existsSync(runsDir) ? fs.readdirSync(runsDir).length : 0;
+      const refused = await runRealStarter(DECK, pinnedCwd);
+      expect(refused.code).not.toBe(0);
+      expect(refused.stderr).toMatch(/is bound to|mis-bound/);
+      expect(fs.existsSync(runsDir) ? fs.readdirSync(runsDir).length : 0).toBe(runsBefore);
+      expect(fs.readFileSync(pinPath, 'utf8')).toBe(pinBefore);
+    } finally {
+      for (const pid of realChildPids) {
+        if (isAlive(pid)) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+    }
+    },
+  );
 
   it('unknown deck exits non-zero before any query() call', async () => {
     const cwd = makeDir('agent-deck-run-cwd-');
