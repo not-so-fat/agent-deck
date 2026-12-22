@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.0 — 2026-12-22
+
+Expose the scoped worker MCP on the VPS tailnet at port 2211
+
+- agent-deck: Expose scoped worker MCP on the VPS tailnet address at port 2211 (#332)
+
 ## 3.0.0 — 2026-12-21
 
 Retire Deck forwarding and local worker execution
