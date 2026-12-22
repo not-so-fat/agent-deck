@@ -28,8 +28,18 @@
       }
     },
     "success": "HTTP 200 with an mcp-session-id response header; send it as the `mcp-session-id` header on every follow-up request, together with the same Authorization bearer.",
+    "otherRunFreshInitialize": "A different run's valid bearer (no mcp-session-id) also answers HTTP 200 with a fresh mcp-session-id — the new session is scoped to that bearer's own grant, never to this run's session. Initialize does not reject a merely other-run token; cross-run rejection applies to follow-ups on an existing session (see errors.otherRunTokenOnExistingSession).",
     "errors": {
-      "missingExpiredRevokedForgedOrOtherRunToken": {
+      "missingExpiredRevokedOrForgedToken": {
+        "status": 401,
+        "wwwAuthenticate": "Bearer",
+        "body": {
+          "jsonrpc": "2.0",
+          "error": { "code": -32001, "message": "GRANT_REQUIRED" },
+          "id": null
+        }
+      },
+      "otherRunTokenOnExistingSession": {
         "status": 401,
         "wwwAuthenticate": "Bearer",
         "body": {

@@ -24,7 +24,7 @@ MCP server process is given an explicit tailnet bind address:
 Example (VPS tailnet address on the published port):
 
 ```bash
-AGENT_DECK_MCP_WORKER_HOST=100.64.1.2   # the VPS tailnet IPv4; 2211 is the default port
+export AGENT_DECK_MCP_WORKER_HOST=100.64.1.2   # the VPS tailnet IPv4; 2211 is the default port
 agent-deck start --daemon --force       # restart the MCP server so the listener binds
 ```
 
@@ -83,7 +83,10 @@ Rules the consumer must follow:
 - **Session binding.** `initialize` answers with an `mcp-session-id`
   response header; send it, with the same bearer, on every follow-up
   request. A follow-up bearing a *different* run's token is rejected
-  (401) — credentials are not interchangeable across sessions.
+  (401) — credentials are not interchangeable across sessions. That
+  other valid bearer may still `initialize` a fresh session of its own
+  (scoped to its own grant); it is rejected only when presented against
+  this run's existing session.
 - **Scope headers are checked, never trusted.** `x-agent-deck-deck-id`
   and `x-agent-deck-workspace`, when sent, must match the grant; a
   wrong deck answers 403 and is **never** downgraded to the grant's
@@ -98,12 +101,15 @@ Rules the consumer must follow:
 ### Error responses
 
 All credential failures share one byte-identical envelope — no oracle
-distinguishes missing, malformed, forged, expired, revoked, legacy-grant,
-or other-run presentations:
+distinguishes missing, malformed, forged, expired, revoked, or
+legacy-grant presentations, nor an other-run bearer presented on an
+existing session:
 
 | Case | Response |
 |------|----------|
-| Missing / forged / expired / revoked / other-run bearer (initialize or follow-up) | `401`, `WWW-Authenticate: Bearer`, body `{"jsonrpc":"2.0","error":{"code":-32001,"message":"GRANT_REQUIRED"},"id":null}` |
+| Missing / forged / expired / revoked bearer (initialize or follow-up) | `401`, `WWW-Authenticate: Bearer`, body `{"jsonrpc":"2.0","error":{"code":-32001,"message":"GRANT_REQUIRED"},"id":null}` |
+| Another run's valid bearer on a follow-up to an existing session (`mcp-session-id` of a different run) | `401`, same envelope as above — credentials are not interchangeable across sessions |
+| Another run's valid bearer on a fresh `initialize` (no session id) | `200` with a fresh `mcp-session-id`: the new session is scoped to *that* bearer's grant. Initialize alone does not reject a merely other-run token, and this creates no access to the other run's session or data |
 | Deck or workspace outside the grant scope | `403`, body `{"jsonrpc":"2.0","error":{"code":-32001,"message":"RESOURCE_OUT_OF_SCOPE"},"id":null}` |
 | Tool outside the grant profile/allowlist (e.g. credential or admin tools) | `403` before the call reaches any handler; error message contains `PROFILE_DENIED`. Denied tools are also absent from `tools/list`. |
 | Unknown or stale `mcp-session-id` | `404`. Stale ids are never resurrected from headers on this surface; initialize a fresh session. |
@@ -130,8 +136,10 @@ copy-ready request fixture (initialize → tools/list → get_playbook) with
 `<vps-tailnet-ip>` and `<per-run runner-grant token>` placeholders and no
 real credential material. The producer-side fixture test
 (`packages/backend/src/mcp-server.worker-tailnet.http.test.ts`) drives
-exactly those request shapes against a real socket bound to a local
-tailnet address on TCP 2211, plus the refusal cases below:
+exactly those request shapes against a real socket at TCP 2211 — bound
+to the host's local tailnet address when one exists, and otherwise to a
+loopback surrogate after asserting the server requested the explicit
+tailnet bind — plus the refusal cases below:
 
 - config: disabled by default; wildcard/public/LAN/loopback/DNS hosts and
   invalid ports resolve to *off*; explicit tailnet IP resolves to
@@ -139,6 +147,8 @@ tailnet address on TCP 2211, plus the refusal cases below:
 - bind: reachable only on the tailnet address (loopback refused);
   non-tailnet `start()` and unbindable addresses fail closed;
 - auth: valid bearer initializes and reads the assigned playbook;
-  missing/forged/revoked/expired/other-run/URL-carried/wrong-deck all
-  fail before tool access; admin tools are neither advertised nor
-  callable; the bearer never appears in responses or logs.
+  missing/forged/revoked/expired/URL-carried/wrong-deck credentials
+  fail before tool access, as does another run's bearer presented on
+  this run's existing session (that bearer may initialize a fresh
+  session scoped to its own grant only); admin tools are neither
+  advertised nor callable; the bearer never appears in responses or logs.

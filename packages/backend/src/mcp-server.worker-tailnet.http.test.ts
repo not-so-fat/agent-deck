@@ -6,8 +6,10 @@
  *   never wildcard), and a non-tailnet or unbindable address fails closed;
  * - only a valid per-run runner-grant bearer may initialize and read the
  *   assigned deck's playbooks — missing, forged, expired, revoked,
- *   other-run, wrong-deck, and URL-carried credentials fail before any
- *   tool access, and admin tools are neither advertised nor callable;
+ *   wrong-deck, and URL-carried credentials fail before any tool access,
+ *   and another run's bearer is rejected on this run's session (it may
+ *   only initialize a fresh session scoped to its own grant); admin
+ *   tools are neither advertised nor callable;
  * - the dashboard/control surface is absent on the worker port.
  *
  * Requests are built from the sanitized consumer fixture in
@@ -15,9 +17,17 @@
  * substituted by isolated fixture values. The backend API is a local
  * stub HTTP server (connect-deck, runtime-session, scope deck, playbook
  * reads); the MCP server, grant store, and auth path are the real ones.
- * The positive-bind case needs a local CGNAT address (a Tailscale
- * interface on the operator host); hosts without one skip only that
- * case — config refusal and bind-failure cases run everywhere.
+ *
+ * The positive-bind case is deterministic on every host — it never
+ * skips. On a host with a local CGNAT address (a Tailscale interface)
+ * the real socket binds that address at 2211 and loopback refusal is
+ * asserted directly. On an isolated host with no tailnet interface the
+ * test captures the exact (port, host) pair the server passes to
+ * `listen()` — asserting it is the explicit tailnet IP at 2211 — and
+ * redirects only the OS socket to loopback so the full auth/surface
+ * matrix still runs over a real TCP connection. The companion
+ * unbindable-address case proves there is no loopback/wildcard fallback
+ * when the tailnet address cannot be bound.
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -285,12 +295,18 @@ describe('worker MCP tailnet listener (2211 contract)', () => {
     await expect(fetch('http://127.0.0.1:2211/health')).rejects.toThrow();
   });
 
+  // No skipIf: this case must verify the acceptance criterion on every
+  // host. With a local tailnet address it binds for real (and asserts
+  // loopback refusal); without one it captures the listen() bind pair
+  // and surrogates the socket onto loopback (see the header comment).
   const tailnetAddr = localTailnetIpv4();
-  it.skipIf(!tailnetAddr)(
+  const surrogateBind = !tailnetAddr;
+  const requestedBindHost = tailnetAddr ?? '100.64.1.2';
+  it(
     'binds only on the tailnet address at 2211 and serves scoped per-run MCP',
     async () => {
       const { issue } = await setup();
-      const base = `http://${tailnetAddr}:${WORKER_PORT}`;
+      const base = `http://${surrogateBind ? '127.0.0.1' : tailnetAddr}:${WORKER_PORT}`;
       const fixture = loadConsumerFixture();
       const runner = issue('tailnet-worker', 'run-tailnet-1');
       const otherRun = issue('tailnet-worker-other', 'run-tailnet-2');
@@ -298,17 +314,42 @@ describe('worker MCP tailnet listener (2211 contract)', () => {
       grantStore!.revokeGrant(revoked.grant.id);
       const bearer = { Authorization: `Bearer ${runner.token}` };
 
-      const server = workerServer(tailnetAddr!);
+      const server = workerServer(requestedBindHost);
+      // Isolated-host surrogate: record the exact bind pair start()
+      // requests, then redirect only the OS socket to loopback so the
+      // matrix below still runs over real TCP. The recorded pair is
+      // asserted to be the explicit tailnet IP at 2211 — Node binds
+      // exactly the host it is handed, and the unbindable-address case
+      // above proves a failed tailnet bind never falls back.
+      const listenRequests: Array<{ port: number; host: string }> = [];
+      if (surrogateBind) {
+        const app = (
+          server as unknown as {
+            app: { listen: (...args: unknown[]) => unknown };
+          }
+        ).app;
+        const realListen = app.listen.bind(app) as (...args: unknown[]) => unknown;
+        app.listen = (port: unknown, host: unknown, cb?: unknown) => {
+          listenRequests.push({ port: port as number, host: host as string });
+          return realListen(port, '127.0.0.1', cb);
+        };
+      }
       await server.start();
       expect(server.getPort()).toBe(WORKER_PORT);
+      if (surrogateBind) {
+        expect(listenRequests).toEqual([{ port: WORKER_PORT, host: requestedBindHost }]);
+      }
 
-      // Binding only there: reachable via the tailnet address, refused on loopback.
+      // Binding only there: reachable via the (real or surrogate) base
+      // address; on a real tailnet bind, refused on loopback.
       const health = await fetch(`${base}/health`);
       expect(health.status).toBe(200);
       const healthBody = (await health.json()) as Record<string, unknown>;
       expect(healthBody.listener).toBe('worker');
       expect(JSON.stringify(healthBody)).not.toContain(backend!.url);
-      await expect(fetch('http://127.0.0.1:2211/health')).rejects.toThrow();
+      if (!surrogateBind) {
+        await expect(fetch('http://127.0.0.1:2211/health')).rejects.toThrow();
+      }
 
       // No dashboard / control API / backend-status surface on this port.
       for (const p of ['/', '/api/decks', '/backend-status']) {
@@ -404,6 +445,33 @@ describe('worker MCP tailnet listener (2211 contract)', () => {
       expect(otherRunRes.status).toBe(401);
       await otherRunRes.arrayBuffer();
 
+      // But that same valid other-run bearer CAN initialize a fresh
+      // session — scoped to its own grant, never to this run's session.
+      // (The contract documents this split; initialize does not reject a
+      // merely other-run token.) Neither bearer can drive the other's
+      // session afterwards.
+      const otherInit = await initWith({
+        ...initHeaders,
+        Authorization: `Bearer ${otherRun.token}`,
+      });
+      expect(otherInit.status).toBe(200);
+      const otherSessionId = otherInit.headers.get('mcp-session-id');
+      expect(otherSessionId).toBeTruthy();
+      expect(otherSessionId).not.toBe(sessionId);
+      await otherInit.arrayBuffer();
+      const runnerOnOther = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: MCP_ACCEPT,
+          'mcp-session-id': otherSessionId as string,
+          Authorization: `Bearer ${runner.token}`,
+        },
+        body: JSON.stringify(fixture.toolsList.body),
+      });
+      expect(runnerOnOther.status).toBe(401);
+      await runnerOnOther.arrayBuffer();
+
       // tools/list advertises assigned-skill reads, never admin tools.
       const listRes = await post(fixture.toolsList.body);
       expect(listRes.status).toBe(200);
@@ -473,5 +541,16 @@ describe('worker MCP tailnet listener (2211 contract)', () => {
     // The fixture is still valid JSON with the initialize shape intact.
     const parsed = JSON.parse(raw) as ConsumerFixture;
     expect(parsed.initialize.body).toMatchObject({ method: 'initialize' });
+    // The published initialize-error contract must not promise that a
+    // valid other-run bearer fails initialize: it fails only on a
+    // follow-up to another run's existing session.
+    const errors = (
+      parsed.initialize as unknown as {
+        errors: Record<string, { status: number }>;
+      }
+    ).errors;
+    expect(errors.missingExpiredRevokedOrForgedToken?.status).toBe(401);
+    expect(errors.otherRunTokenOnExistingSession?.status).toBe(401);
+    expect(errors.missingExpiredRevokedForgedOrOtherRunToken).toBeUndefined();
   });
 });
