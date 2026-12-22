@@ -1358,7 +1358,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     ).toBeNull();
     expect(resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: '100.64.1.2' })).toEqual({
       host: '100.64.1.2',
-      port: 3002,
+      port: 2211,
     });
     expect(
       resolveMcpWorkerListenerConfig({
@@ -1383,15 +1383,15 @@ describe('MCP worker profiles (NOT-669)', () => {
     }
     expect(resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: '100.127.255.255' })).toEqual({
       host: '100.127.255.255',
-      port: 3002,
+      port: 2211,
     });
     expect(resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: 'fd7a:115c:a1e0::1' })).toEqual({
       host: 'fd7a:115c:a1e0::1',
-      port: 3002,
+      port: 2211,
     });
     expect(
       resolveMcpWorkerListenerConfig({ [MCP_WORKER_HOST_ENV_VAR]: 'worker.tailnet.ts.net' }),
-    ).toEqual({ host: 'worker.tailnet.ts.net', port: 3002 });
+    ).toEqual({ host: 'worker.tailnet.ts.net', port: 2211 });
 
     // Owner loopback behavior is unchanged: deck-header initialize still works.
     rpcId += 1;

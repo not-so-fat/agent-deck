@@ -1,0 +1,93 @@
+{
+  "contract": "agent-deck worker MCP HTTP listener (tailnet, opt-in)",
+  "description": "Sanitized request fixture for the agent-runner consumer. Placeholders: <vps-tailnet-ip> is the operator-configured tailnet bind address (100.64.0.0/10, fd7a:115c:a1e0::/48, or a *.ts.net MagicDNS name); <per-run runner-grant token> is the scoped bearer minted for exactly one run (five-minute lifetime). The token travels only in the Authorization header — never in the URL, query string, or body — and is never logged by the listener.",
+  "endpoint": {
+    "method": "POST",
+    "url": "http://<vps-tailnet-ip>:2211/mcp",
+    "streamMethod": "GET",
+    "streamUrl": "http://<vps-tailnet-ip>:2211/mcp",
+    "closeMethod": "DELETE",
+    "closeUrl": "http://<vps-tailnet-ip>:2211/mcp"
+  },
+  "initialize": {
+    "headers": {
+      "Content-Type": "application/json",
+      "Accept": "application/json, text/event-stream",
+      "Authorization": "Bearer <per-run runner-grant token>",
+      "x-agent-deck-deck-id": "<grant deck id>",
+      "x-agent-deck-workspace": "<grant workspace root>"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": "2024-11-05",
+        "capabilities": {},
+        "clientInfo": { "name": "agent-runner", "version": "1.0.0" }
+      }
+    },
+    "success": "HTTP 200 with an mcp-session-id response header; send it as the `mcp-session-id` header on every follow-up request, together with the same Authorization bearer.",
+    "otherRunFreshInitialize": "A different run's valid bearer (no mcp-session-id) also answers HTTP 200 with a fresh mcp-session-id — the new session is scoped to that bearer's own grant, never to this run's session. Initialize does not reject a merely other-run token; cross-run rejection applies to follow-ups on an existing session (see errors.otherRunTokenOnExistingSession).",
+    "errors": {
+      "missingExpiredRevokedOrForgedToken": {
+        "status": 401,
+        "wwwAuthenticate": "Bearer",
+        "body": {
+          "jsonrpc": "2.0",
+          "error": { "code": -32001, "message": "GRANT_REQUIRED" },
+          "id": null
+        }
+      },
+      "otherRunTokenOnExistingSession": {
+        "status": 401,
+        "wwwAuthenticate": "Bearer",
+        "body": {
+          "jsonrpc": "2.0",
+          "error": { "code": -32001, "message": "GRANT_REQUIRED" },
+          "id": null
+        }
+      },
+      "deckOrWorkspaceOutsideGrantScope": {
+        "status": 403,
+        "body": {
+          "jsonrpc": "2.0",
+          "error": { "code": -32001, "message": "RESOURCE_OUT_OF_SCOPE" },
+          "id": null
+        }
+      }
+    }
+  },
+  "toolsList": {
+    "headers": {
+      "Content-Type": "application/json",
+      "Accept": "application/json, text/event-stream",
+      "Authorization": "Bearer <per-run runner-grant token>",
+      "mcp-session-id": "<session id from initialize>"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/list",
+      "params": {}
+    },
+    "note": "Only tools inside the grant profile/allowlist are advertised. Admin, credential, workspace-rebinding, and deck-switching tools are absent, and calling one answers HTTP 403 PROFILE_DENIED before any handler runs."
+  },
+  "getPlaybook": {
+    "headers": {
+      "Content-Type": "application/json",
+      "Accept": "application/json, text/event-stream",
+      "Authorization": "Bearer <per-run runner-grant token>",
+      "mcp-session-id": "<session id from initialize>"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "tools/call",
+      "params": {
+        "name": "get_playbook",
+        "arguments": { "playbook_id": "<playbook id on the grant deck>" }
+      }
+    }
+  }
+}

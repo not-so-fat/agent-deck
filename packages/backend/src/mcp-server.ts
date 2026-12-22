@@ -316,7 +316,13 @@ export type McpListenerMode = 'owner' | 'worker';
 /** NOT-1284: explicit tailnet bind for the worker listener (default off). */
 export const MCP_WORKER_HOST_ENV_VAR = 'AGENT_DECK_MCP_WORKER_HOST';
 export const MCP_WORKER_PORT_ENV_VAR = 'AGENT_DECK_MCP_WORKER_PORT';
-export const MCP_WORKER_DEFAULT_PORT = 3002;
+/**
+ * Published contract port for the tailnet worker listener consumed by
+ * agent-runner HTTP skills (docs/WORKER_MCP_HTTP_CONTRACT.md): when an
+ * operator sets only `AGENT_DECK_MCP_WORKER_HOST` to the VPS tailnet
+ * address, the surface listens on TCP 2211 at path `/mcp`.
+ */
+export const MCP_WORKER_DEFAULT_PORT = 2211;
 
 export type McpWorkerListenerConfig = { host: string; port: number };
 
@@ -2386,13 +2392,15 @@ export class AgentDeckMCPServer {
       await this.handleMcpSessionRequest(req, res);
     });
 
-    // Health check endpoint
+    // Health check endpoint. The worker surface is reachable from remote
+    // tailnet peers without authentication, so it must not disclose the
+    // loopback backend URL (dashboard/control API origin) — owner only.
     this.app.get('/health', (req: Request, res: Response) => {
       res.json({
         status: 'ok',
         service: 'agent-deck-mcp-server',
         listener: this.listenerMode,
-        backendUrl: this.backendUrl,
+        ...(this.isWorkerListener ? {} : { backendUrl: this.backendUrl }),
         toolProfile: this.toolProfile,
         instanceId: this.instanceId,
         startedAt: this.startedAt,
@@ -2401,25 +2409,29 @@ export class AgentDeckMCPServer {
       });
     });
 
-    // Backend connectivity check
-    this.app.get('/backend-status', async (req: Request, res: Response) => {
-      try {
-        const response = await fetch(`${this.backendUrl}/health`);
-        const backendStatus = await response.json();
-        res.json({
-          mcpServer: 'ok',
-          backend: backendStatus,
-          connected: response.ok
-        });
-      } catch (error) {
-        res.json({
-          mcpServer: 'ok',
-          backend: 'unreachable',
-          connected: false,
-          error: error instanceof Error ? error.message : String(error)
-        });
-      }
-    });
+    // Backend connectivity check — owner loopback only. The worker
+    // (tailnet) surface serves MCP + /health exclusively; it never acts
+    // as a proxy to, or oracle for, the dashboard/control backend.
+    if (!this.isWorkerListener) {
+      this.app.get('/backend-status', async (req: Request, res: Response) => {
+        try {
+          const response = await fetch(`${this.backendUrl}/health`);
+          const backendStatus = await response.json();
+          res.json({
+            mcpServer: 'ok',
+            backend: backendStatus,
+            connected: response.ok
+          });
+        } catch (error) {
+          res.json({
+            mcpServer: 'ok',
+            backend: 'unreachable',
+            connected: false,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+      });
+    }
   }
 
   private getSessionIdHeader(req: Request): string | undefined {
@@ -4542,6 +4554,16 @@ export class AgentDeckMCPServer {
     }
 
     try {
+      // Defense in depth behind env resolution (mcp-index): a worker-mode
+      // server refuses to listen anywhere but an explicit tailnet address,
+      // even when constructed directly. Fail closed — no wildcard or
+      // loopback fallback — before any socket is opened.
+      if (this.isWorkerListener && !isTailnetHost(this.host)) {
+        throw new Error(
+          `Worker MCP listener refuses non-tailnet bind host "${this.host}"; ` +
+            'set AGENT_DECK_MCP_WORKER_HOST to a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48, or *.ts.net)',
+        );
+      }
       console.log(
         `🚀 Starting Agent Deck MCP Server on port ${this.port === 0 ? '(OS-assigned)' : this.port}...`,
       );
