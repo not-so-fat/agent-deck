@@ -12,8 +12,7 @@ below describe Agent Deck 2.6 unless a section names another version.
 | Follow the end-to-end workflows | [User flows](./USER_FLOWS.md) |
 | Connect a service or configure OAuth | [OAuth and hosting](./OAUTH_AND_HOSTING.md), [Slack app setup](./SLACK_OAUTH_APP.md), [Deployment](./DEPLOYMENT.md) |
 | Inspect or sync portable deck files | [Store format](./STORE_FORMAT.md) |
-| Delegate as an agent | [Run skill](../skills/agent-deck-run/SKILL.md), [MCP run tools](./MCP_RUN_TOOLS.md) |
-| Operate runs from the host | [Per-client delegation reference](./DELEGATION.md), [Agent run HTTP API](./AGENT_RUN_API.md), [Card usage correlation](./CARD_USAGE_CORRELATION.md) |
+| Understand worker access | [Deck responsibility now](./RESPONSIBILITY.md), [Worker MCP](./WORKER_MCP_HTTP_CONTRACT.md) |
 | Build an evaluation from feedback | [Evaluation API](./EVALUATION_SCENARIOS_API.md), [Experiment examples](./examples/experiments/) |
 | Develop or test Agent Deck | [Development](./DEVELOPMENT.md), [Testing](./TESTING.md) |
 | Host or release Agent Deck | [Deployment](./DEPLOYMENT.md), [Publishing](./PUBLISHING.md), [Security](../SECURITY.md) |

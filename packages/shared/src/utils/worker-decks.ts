@@ -3,12 +3,8 @@ import path from 'node:path';
 import { z } from 'zod';
 
 /**
- * NOT-879: owner-approved worker decks per calling deck. A session on a
- * calling deck (for example `leader`) may pass `start_run({ deck })` naming
- * one of these decks (for example `planner`) and the worker runs there,
- * while the calling session stays on its own deck. Lives at
- * `$AGENT_DECK_HOME/worker-decks.json`; deck ids are authoritative, so a
- * rename keeps the approval and `start_run` matches the live deck name.
+ * The launcher checks worker-decks.json at submission time. Approvals
+ * belong to the calling deck and survive renames because they use deck IDs.
  *
  * Owner-only: written by `agent-deck worker-decks`, never by an MCP tool.
  * An approval belongs to exactly one calling deck; another deck's list

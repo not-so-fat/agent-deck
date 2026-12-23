@@ -483,7 +483,7 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
       /**
        * NOT-703: the box's admin secret, forwarded by the MCP server only
        * when the launch request carried `x-agent-deck-standing-admin` with
-       * no run token and no grant principal. Verified against the admin
+       * no grant principal. Verified against the admin
        * secret; never logged, never echoed in any response or error.
        */
       standingAdminSecret?: string;

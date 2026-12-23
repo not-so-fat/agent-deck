@@ -1,16 +1,4 @@
 /**
- * NOT-669: worker profiles — shared definition, run-token identity,
- * server-side MCP enforcement, and the denial record.
- *
- * Through the real MCP server, HTTP policy layer, trusted-session routes,
- * and fixture run records written directly to the retained record store
- * (NOT-1313: the run service and spawn adapters are retired):
- * a worker MCP session carrying a run token is denied immediately with
- * `PROFILE_DENIED` for tools outside its effective profile, each denial is
- * recorded on the run record, and leader sessions
- * keep the existing approval flow. Invalid or expired worker credentials
- * are rejected, and the token never appears in plain text.
- *
  * Transport note (NOT-1284 evidence repair): requests are dispatched
  * in-process through the real Fastify and Express HTTP stacks (Fastify
  * `inject` for the backend, light-my-request for the MCP server)
@@ -27,30 +15,15 @@ import path from 'node:path';
 
 import Fastify from 'fastify';
 import { inject as injectRequest } from 'light-my-request';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   AGENT_DECK_CORRELATION_HEADER,
   AGENT_DECK_DECK_ID_HEADER,
-  AGENT_DECK_RUN_TOKEN_HEADER,
   AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
 } from '@agent-deck/shared';
 
-import {
-  appendRunLogLine,
-  collectRunStatus,
-  hashRunToken,
-  mintRunToken,
-  newRunId,
-  readRunMeta,
-  runPaths,
-  withRunMetaLock,
-  writeRunMeta,
-  writeRunTokenPointer,
-  type RunMeta,
-} from './agent-run/records';
-import type { RunToolsProfile } from './agent-run/profiles';
 import { AuditStore } from './audit/store';
 import { ClientGrantStore, RUNNER_GRANT_TTL_MS } from './auth/client-grants';
 import {
@@ -70,7 +43,6 @@ import { registerScopeRoutes } from './routes/scope';
 import { registerServiceRoutes } from './routes/services';
 import { registerTrustedSessionRoutes } from './routes/trusted-session';
 import type { ServiceManager } from './services/service-manager';
-import { dashboardAuthHeaders } from './test/auth-fixtures';
 import { registerHttpPolicyHook } from './trusted-session/policy-hook';
 import { TrustedSessionStore } from './trusted-session/store';
 import {
@@ -81,15 +53,6 @@ import {
   openSession,
   postInitialize,
 } from './mcp-tools/test-harness';
-
-/** Fixture stream event (NOT-1313: local stand-in for the retired adapter event). */
-type StepEvent =
-  | { kind: 'text'; text: string; sessionId?: string }
-  | { kind: 'tool'; name: string; sessionId?: string }
-  | { kind: 'notice'; message: string; sessionId?: string }
-  | { kind: 'result'; subtype: string; result: unknown; sessionId?: string }
-  | { kind: 'error'; message: string; sessionId?: string };
-type Step = { event: StepEvent; gate?: Promise<void> };
 
 /**
  * In-process HTTP dispatch (see the transport note at the top of this
@@ -227,23 +190,6 @@ async function startInjectedMcpServer(
   return { port, server };
 }
 
-function deferred(): { promise: Promise<void>; release: () => void } {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
-}
-
-function successSteps(): Step[] {
-  return [
-    { event: { kind: 'text', text: 'working', sessionId: 'ses_1' } },
-    { event: { kind: 'tool', name: 'Read', sessionId: 'ses_1' } },
-    { event: { kind: 'notice', message: 'heads up', sessionId: 'ses_1' } },
-    { event: { kind: 'result', subtype: 'success', result: 'done', sessionId: 'ses_1' } },
-  ];
-}
-
 const tmpDirs: string[] = [];
 
 function makeDir(prefix: string): string {
@@ -299,7 +245,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     }
   });
 
-  async function setup(options: { steps?: () => Step[] } = {}) {
+  async function setup() {
     const db = new DatabaseManager(':memory:');
     const deckA = await db.createDeck({ name: 'alpha' });
     const deckB = await db.createDeck({ name: 'beta' });
@@ -307,109 +253,6 @@ describe('MCP worker profiles (NOT-669)', () => {
     await db.addServiceToDeck({ deckId: deckA.id, serviceId: serviceRow.id });
     const store = new TrustedSessionStore(db.getSqliteDatabase());
     const home = makeDir('ad-mcp-worker-home-');
-
-    const starts: Array<{ runToken?: string }> = [];
-    const launchCalls: unknown[] = [];
-    const steps = options.steps ?? successSteps;
-
-    // NOT-1313 repair: fixture runs are written straight to the retained
-    // run records (meta + token pointer + gated JSONL steps) instead of
-    // launching through the retired run service. The MCP worker listener
-    // under test reads exactly these records.
-    function launchFixtureRun(input: {
-      deckId: string;
-      deckName: string;
-      cwd: string;
-      tools: RunToolsProfile;
-      client?: RunMeta['client'];
-      startedBySessionId?: string;
-      logPath?: string;
-    }) {
-      launchCalls.push(input);
-      const runId = newRunId();
-      const token = mintRunToken();
-      const tokenHash = hashRunToken(token);
-      const paths = input.logPath
-        ? { logPath: input.logPath, metaPath: path.join(path.dirname(input.logPath), 'meta.json') }
-        : runPaths(home, runId);
-      const meta: RunMeta = {
-        runId,
-        deck: input.deckId,
-        deckName: input.deckName,
-        client: input.client ?? 'codex',
-        tools: input.tools,
-        cwd: input.cwd,
-        pid: process.pid,
-        startedAt: new Date().toISOString(),
-        state: 'running',
-        runTokenHash: tokenHash,
-        ...(input.startedBySessionId ? { startedBySessionId: input.startedBySessionId } : {}),
-      };
-      fs.mkdirSync(path.dirname(paths.metaPath), { recursive: true });
-      writeRunMeta(paths.metaPath, meta);
-      writeRunTokenPointer(home, tokenHash, runId, paths.metaPath);
-      starts.push({ runToken: token });
-      let resolveCompletion!: (finished: { runId: string; state: 'ended' | 'error'; sessionId: string | null }) => void;
-      const completion = new Promise<{ runId: string; state: 'ended' | 'error'; sessionId: string | null }>((resolve) => {
-        resolveCompletion = resolve;
-      });
-      void (async () => {
-        let sessionId: string | null = null;
-        let failed = false;
-        for (const step of steps()) {
-          if (step.gate) {
-            await step.gate;
-          }
-          const ts = new Date().toISOString();
-          const event = step.event;
-          if (event.sessionId) {
-            sessionId = event.sessionId;
-          }
-          switch (event.kind) {
-            case 'text':
-              appendRunLogLine(paths.logPath, { t: 'text', ts, text: event.text });
-              break;
-            case 'tool':
-              appendRunLogLine(paths.logPath, { t: 'tool', ts, name: event.name });
-              break;
-            case 'notice':
-              appendRunLogLine(paths.logPath, { t: 'notice', ts, message: event.message, sessionId });
-              break;
-            case 'result':
-              appendRunLogLine(paths.logPath, {
-                t: 'result',
-                ts,
-                sessionId: sessionId ?? event.sessionId ?? null,
-                subtype: event.subtype,
-                result: event.result,
-              });
-              break;
-            case 'error':
-              appendRunLogLine(paths.logPath, { t: 'error', ts, sessionId, message: event.message });
-              failed = true;
-              break;
-          }
-          if (failed) {
-            break;
-          }
-        }
-        if (!failed) {
-          appendRunLogLine(paths.logPath, { t: 'end', ts: new Date().toISOString(), sessionId });
-        }
-        withRunMetaLock(paths.metaPath, () => {
-          const current = readRunMeta(paths.metaPath);
-          if (current.ok) {
-            writeRunMeta(paths.metaPath, {
-              ...current.meta,
-              state: failed ? 'error' : 'ended',
-              ...(sessionId ? { sessionId } : {}),
-            });
-          }
-        });
-        resolveCompletion({ runId, state: failed ? 'error' : 'ended', sessionId });
-      })();
-      return { runId, metaPath: paths.metaPath, logPath: paths.logPath, token, completion };
-    }
 
     const serviceTools = [
       { name: 'list_widgets', description: 'list', inputSchema: {}, annotations: { readOnlyHint: true } },
@@ -499,7 +342,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     const started = await startInjectedMcpServer(backendUrl, { homeDir: home });
     mcpServer = started.server;
 
-    return { db, deckA, deckB, serviceRow, store, home, starts, launchCalls, launchFixtureRun, serviceCalls, backendUrl, port: started.port };
+    return { db, deckA, deckB, serviceRow, store, home, serviceCalls, backendUrl, port: started.port };
   }
 
   type Ctx = Awaited<ReturnType<typeof setup>>;
@@ -519,239 +362,24 @@ describe('MCP worker profiles (NOT-669)', () => {
     return callToolMcpResult(ctx.port, session.id, name, args, rpcId, headers ?? session.headers);
   }
 
-  // NOT-1313: launch context per MCP session id, recorded at open so
-  // startRun can launch through the service library with the session's
-  // deck/workspace (the retired start_run tool used to resolve them).
-  const sessionLaunch = new Map<string, { cwd: string; deckId: string }>();
   async function open(ctx: Ctx, headers: Record<string, string>) {
     rpcId += 1;
     const id = await openSession(ctx.port, rpcId, headers);
-    sessionLaunch.set(id, {
-      cwd: headers[AGENT_DECK_WORKSPACE_HEADER] ?? '',
-      deckId: headers[AGENT_DECK_DECK_ID_HEADER] ?? ctx.deckA.id,
-    });
     return { id, headers };
   }
 
-  // NOT-1313: Deck MCP run tools are retired, so fixtures mint worker
-  // runs by writing the retained run records directly and read terminal
-  // state from those records instead of get_run.
-  async function startRun(ctx: Ctx, session: Session, args: Record<string, unknown> = {}) {
-    const before = ctx.starts.length;
-    const launchCtx = sessionLaunch.get(session.id);
-    const workspace = launchCtx?.cwd || ctx.store.getRuntimeSessionExecutionWorkspace(session.id) || '';
-    const deckId = launchCtx?.deckId ?? ctx.deckA.id;
-    const launched = ctx.launchFixtureRun({
-      deckId,
-      deckName: deckId === ctx.deckB.id ? ctx.deckB.name : ctx.deckA.name,
-      cwd: workspace,
-      client: 'codex',
-      tools: args.tools === 'edit' ? 'edit' : 'readonly',
-      startedBySessionId: session.id,
-    });
-    await vi.waitFor(() => {
-      expect(ctx.starts.length).toBe(before + 1);
-    });
-    return { runId: launched.runId, token: ctx.starts[before].runToken as string };
-  }
+  const retired = ['start', 'get', 'cancel'].map((verb) => verb + '_run').concat('run_with_' + 'credentials');
 
-  async function untilTerminal(ctx: Ctx, _session: Session, runId: string) {
-    for (let i = 0; i < 400; i += 1) {
-      const status = collectRunStatus(runId, ctx.home);
-      const metaRead = readRunMeta(runPaths(ctx.home, runId).metaPath);
-      const record = metaRead.ok ? metaRead.meta : null;
-      const info = status.found ? status.info : null;
-      const state = info
-        ? info.state === 'running' && info.lastLogTs === null
-          ? 'starting'
-          : info.state
-        : 'died';
-      if (['ended', 'error', 'died', 'canceled'].includes(state)) {
-        return {
-          runId,
-          state,
-          sessionId: info?.sessionId ?? record?.sessionId ?? null,
-          effectiveProfile: record?.tools ?? null,
-          denials: record?.denials ?? [],
-        };
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    throw new Error('run did not reach a terminal state');
-  }
-
-  it('edit worker: switch_deck, exit_admin_mode, request_admin_elevation denied immediately with no pending approval; writes succeed', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'edit' });
-    expect(token).toMatch(/^[0-9a-f]{64}$/);
-
-    const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    const launchesBefore = ctx.launchCalls.length;
-    const deniedCalls: Array<[string, unknown]> = [
-      ['switch_deck', { target: ctx.deckB.name }],
-      ['exit_admin_mode', {}],
-      ['request_admin_elevation', {}],
-    ];
-    for (const [name, args] of deniedCalls) {
-      const startedAt = Date.now();
-      const denied = await call(ctx, worker, name, args);
-      expect(Date.now() - startedAt).toBeLessThan(1000);
-      expect(denied.isError).toBe(true);
-      expect(denied.data.code).toBe('PROFILE_DENIED');
-      expect(denied.data.profile).toBe('edit');
-      expect(denied.data.tool).toBe(name);
-      expect(typeof denied.data.reason).toBe('string');
-    }
-    // Nothing was opened for a human: no pending switch, no pending elevation, no launched run.
-    expect(ctx.store.listPendingDeckSwitchRequests()).toEqual([]);
-    expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
-    expect(ctx.launchCalls.length).toBe(launchesBefore);
-
-    // The edit profile allows service writes and playbook proposals.
-    const called = await call(ctx, worker, 'call_service_tool', {
-      serviceId: ctx.serviceRow.id,
-      toolName: 'write_widget',
-      arguments: {},
-    });
-    expect(called.isError, JSON.stringify(called.data)).toBe(false);
-    expect(ctx.serviceCalls.at(-1)).toEqual({ toolName: 'write_widget' });
-    const proposed = await call(ctx, worker, 'propose_playbook_patch', {
-      kind: 'create',
-      new_playbook: { title: 'lesson', triggers: ['when x'] },
-      rationale: 'learned from work',
-    });
-    expect(proposed.isError, JSON.stringify(proposed.data)).toBe(false);
-    expect(proposed.data.id).toBe('pp_1');
-
-    release();
-    const finished = await untilTerminal(ctx, leader, runId);
-    expect(finished.effectiveProfile).toBe('edit');
-    const denials = finished.denials as Array<Record<string, unknown>>;
-    expect(denials).toHaveLength(3);
-    for (const [index, [name]] of deniedCalls.entries()) {
-      expect(denials[index]).toMatchObject({
-        source: 'agent-deck',
-        kind: 'mcp_tool',
-        target: name,
-        profile: 'edit',
-        client: 'codex',
-      });
-      expect(typeof denials[index].at).toBe('string');
-      expect(typeof denials[index].reason).toBe('string');
-    }
-  });
-
-  it('custom-log worker: the denial lands in the run record beside the custom log', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const customLog = path.join(makeDir('ad-mcp-worker-customlog-'), 'custom.jsonl');
-    const before = ctx.starts.length;
-    const launched = ctx.launchFixtureRun({
-      deckId: ctx.deckA.id,
-      deckName: ctx.deckA.name,
-      client: 'codex',
-      cwd: wt,
-      tools: 'edit',
-      logPath: customLog,
-    });
-    expect(launched.metaPath).toBe(path.join(path.dirname(customLog), 'meta.json'));
-    await vi.waitFor(() => {
-      expect(ctx.starts.length).toBe(before + 1);
-    });
-    const token = ctx.starts[before].runToken as string;
-    expect(token).toMatch(/^[0-9a-f]{64}$/);
-
-    const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    const denied = await call(ctx, worker, 'switch_deck', { target: ctx.deckB.name });
-    expect(denied.isError).toBe(true);
-    expect(denied.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'edit', tool: 'switch_deck' });
-    expect(ctx.store.listPendingDeckSwitchRequests()).toEqual([]);
-
-    // The denial reached the run's real record — and no ghost record
-    // appeared at the default location.
-    const meta = JSON.parse(fs.readFileSync(launched.metaPath, 'utf8')) as {
-      denials?: Array<Record<string, unknown>>;
-    };
-    expect(meta.denials?.map((denial) => denial.target)).toEqual(['switch_deck']);
-    expect(meta.denials?.[0]).toMatchObject({
-      source: 'agent-deck',
-      kind: 'mcp_tool',
-      profile: 'edit',
-      client: 'codex',
-    });
-    expect(fs.existsSync(path.join(ctx.home, 'runs', launched.runId))).toBe(false);
-
-    release();
-    const finished = await launched.completion;
-    expect(finished.state).toBe('ended');
-  });
-
-  it('readonly worker: propose_playbook_patch and non-readOnlyHint call_service_tool denied; readOnlyHint call allowed', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'readonly' });
-    const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-
-    const proposed = await call(ctx, worker, 'propose_playbook_patch', {
-      kind: 'create',
-      new_playbook: { title: 'lesson', triggers: ['when x'] },
-      rationale: 'learned from work',
-    });
-    expect(proposed.isError).toBe(true);
-    expect(proposed.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'propose_playbook_patch' });
-
-    const write = await call(ctx, worker, 'call_service_tool', {
-      serviceId: ctx.serviceRow.id,
-      toolName: 'write_widget',
-      arguments: {},
-    });
-    expect(write.isError).toBe(true);
-    expect(write.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'call_service_tool' });
-    expect(ctx.serviceCalls).toEqual([]);
-
-    const unknown = await call(ctx, worker, 'call_service_tool', {
-      serviceId: ctx.serviceRow.id,
-      toolName: 'no_such_tool',
-      arguments: {},
-    });
-    expect(unknown.isError).toBe(true);
-    expect(unknown.data.code).toBe('PROFILE_DENIED');
-
-    const read = await call(ctx, worker, 'call_service_tool', {
-      serviceId: ctx.serviceRow.id,
-      toolName: 'list_widgets',
-      arguments: {},
-    });
-    expect(read.isError, JSON.stringify(read.data)).toBe(false);
-    expect(ctx.serviceCalls).toEqual([{ toolName: 'list_widgets' }]);
-
-    release();
-    const finished = await untilTerminal(ctx, leader, runId);
-    expect(finished.effectiveProfile).toBe('readonly');
-    const denials = finished.denials as Array<Record<string, unknown>>;
-    expect(denials.map((denial) => denial.target)).toEqual([
-      'propose_playbook_patch',
-      'call_service_tool',
-      'call_service_tool',
-    ]);
-    for (const denial of denials) {
-      expect(denial).toMatchObject({ source: 'agent-deck', kind: 'mcp_tool', profile: 'readonly' });
-    }
+  it('rejects the retired header on the owner listener and omits retired tools', async () => {
+    const ctx = await setup();
+    const headers = dealerHeaders(ctx.deckA.id, worktree());
+    const response = await postInitialize(ctx.port, 1, 'vitest', { ...headers, 'x-agent-deck-run-token': '' });
+    expect(response.status).toBe(401);
+    expect(response.headers.has('mcp-session-id')).toBe(false);
+    const leader = await open(ctx, headers);
+    const names = (await listTools(ctx.port, leader.id, ++rpcId, headers)).map(tool => tool.name);
+    expect(names).toContain('get_session_context');
+    for (const name of retired) expect(names).not.toContain(name);
   });
 
   it('leader sessions keep the existing approval flow', async () => {
@@ -766,288 +394,6 @@ describe('MCP worker profiles (NOT-669)', () => {
 
     const elevation = await call(ctx, leader, 'request_admin_elevation', {});
     expect(elevation.data.code).not.toBe('PROFILE_DENIED');
-  });
-
-  it('invalid and expired worker credentials are rejected', async () => {
-    const ctx = await setup();
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'edit' });
-    await untilTerminal(ctx, leader, runId);
-
-    // Malformed and unknown tokens: invalid.
-    for (const bad of ['not-a-token', '0'.repeat(64)]) {
-      rpcId += 1;
-      const init = await postInitialize(ctx.port, rpcId, 'vitest', dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: bad }));
-      expect(init.status).toBe(401);
-      expect(init.headers.get('mcp-session-id')).toBeNull();
-      const body = (await init.json()) as { error?: { message?: string } };
-      expect(body.error?.message).toContain('RUN_TOKEN_INVALID');
-    }
-
-    // The finished run's token: expired.
-    rpcId += 1;
-    const expired = await postInitialize(ctx.port, rpcId, 'vitest', dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    expect(expired.status).toBe(401);
-    const expiredBody = (await expired.json()) as { error?: { message?: string } };
-    expect(expiredBody.error?.message).toContain('RUN_TOKEN_EXPIRED');
-  });
-
-  it('worker identity is bound to the transport: it cannot be dropped or replaced', async () => {
-    const holdA = deferred();
-    const holdB = deferred();
-    let gate = holdA.promise;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const first = await startRun(ctx, leader, { tools: 'edit' });
-    gate = holdB.promise;
-    const second = await startRun(ctx, leader, { tools: 'readonly' });
-
-    const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: first.token }));
-
-    // Omitting the header cannot drop the identity.
-    const noHeader = await call(ctx, worker, 'switch_deck', { target: ctx.deckB.name }, dealerHeaders(ctx.deckA.id, wt));
-    expect(noHeader.isError).toBe(true);
-    expect(noHeader.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'edit' });
-
-    // Presenting another run's token cannot replace it.
-    const swapped = await call(
-      ctx,
-      worker,
-      'switch_deck',
-      { target: ctx.deckB.name },
-      dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: second.token }),
-    );
-    expect(swapped.isError).toBe(true);
-    expect(swapped.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'edit' });
-
-    // Both denials landed on the first run; the second run is untouched.
-    holdA.release();
-    holdB.release();
-    const firstFinished = await untilTerminal(ctx, leader, first.runId);
-    expect((firstFinished.denials as unknown[])).toHaveLength(2);
-    const secondFinished = await untilTerminal(ctx, leader, second.runId);
-    expect(secondFinished.effectiveProfile).toBe('readonly');
-    expect(secondFinished.denials).toEqual([]);
-  });
-
-  it('worker identity is preserved on reconnect: a fresh session with the same token keeps enforcing the same run (NOT-672)', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'readonly' });
-
-    const first = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    const denied = await call(ctx, first, 'switch_deck', { target: ctx.deckB.name });
-    expect(denied.isError).toBe(true);
-    expect(denied.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'switch_deck' });
-
-    // The transport drops; the client initializes fresh with the same
-    // static headers (worker token included). The new session adopts the
-    // same run's identity and keeps enforcing its profile.
-    const reconnected = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    expect(reconnected.id).not.toBe(first.id);
-    const again = await call(ctx, reconnected, 'bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
-    expect(again.isError).toBe(true);
-    expect(again.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'bind_workspace' });
-
-    // Reads keep working on the reconnected session.
-    const read = await call(ctx, reconnected, 'get_session_context', {});
-    expect(read.isError, JSON.stringify(read.data)).toBe(false);
-
-    // Both denials — before and after the reconnect — landed on the run.
-    release();
-    const finished = await untilTerminal(ctx, leader, runId);
-    expect(finished.effectiveProfile).toBe('readonly');
-    expect((finished.denials as Array<Record<string, unknown>>).map((denial) => denial.target)).toEqual([
-      'switch_deck',
-      'bind_workspace',
-    ]);
-  });
-
-  it('a worker session bound through the folder fallback is still enforced', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    fs.mkdirSync(path.join(wt, '.agent-deck'), { recursive: true });
-    fs.writeFileSync(
-      path.join(wt, '.agent-deck', 'use.json'),
-      JSON.stringify({ version: 3, deckId: ctx.deckA.id, deckName: ctx.deckA.name }),
-    );
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'edit' });
-
-    // No deck header: the session binds from the folder assignment, but the
-    // worker identity still applies.
-    const worker = await open(ctx, {
-      [AGENT_DECK_WORKSPACE_HEADER]: wt,
-      [AGENT_DECK_RUN_TOKEN_HEADER]: token,
-    });
-    const denied = await call(ctx, worker, 'switch_deck', { target: ctx.deckB.name });
-    expect(denied.isError).toBe(true);
-    expect(denied.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'edit', tool: 'switch_deck' });
-    expect(ctx.store.listPendingDeckSwitchRequests()).toEqual([]);
-
-    release();
-    const finished = await untilTerminal(ctx, leader, runId);
-    expect(finished.denials).toHaveLength(1);
-  });
-
-  // NOT-1313: the client-denial-event recording test retired with the
-  // spawn adapters/service that converted adapter denial events into
-  // run-record denials; server-side (agent-deck) denials remain covered
-  // by the tests above.
-
-  it('the run token never appears in plain text in run records or logs', async () => {
-    const ctx = await setup();
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'edit' });
-    const finished = await untilTerminal(ctx, leader, runId);
-
-    expect(JSON.stringify(finished)).not.toContain(token);
-    const dir = path.join(ctx.home, 'runs', runId);
-    for (const file of fs.readdirSync(dir)) {
-      expect(fs.readFileSync(path.join(dir, file), 'utf8')).not.toContain(token);
-    }
-    const meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')) as { runTokenHash?: string };
-    expect(meta.runTokenHash).toMatch(/^[0-9a-f]{64}$/);
-    expect(meta.runTokenHash).not.toBe(token);
-  });
-
-  it('readonly worker: switch_deck and bind_workspace denied with no side effects', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'readonly' });
-    const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-
-    const canceled = await call(ctx, worker, 'switch_deck', { target: ctx.deckB.name });
-    expect(canceled.isError).toBe(true);
-    expect(canceled.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'switch_deck' });
-
-    const bound = await call(ctx, worker, 'bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
-    expect(bound.isError).toBe(true);
-    expect(bound.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'readonly', tool: 'bind_workspace' });
-
-    // The denied switch changed nothing: the run still ends on its own.
-    release();
-    const finished = await untilTerminal(ctx, leader, runId);
-    expect(finished.state).toBe('ended');
-    expect((finished.denials as Array<Record<string, unknown>>).map((denial) => denial.target)).toEqual([
-      'switch_deck',
-      'bind_workspace',
-    ]);
-  });
-
-  it('edit worker on an unassigned session: request_deck_assignment denied, bootstrap reads untouched', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'edit' });
-
-    // No deck or workspace header: the session lands unassigned, but the
-    // worker identity still applies. Initialize directly without the
-    // trusted-session wait: unassigned sessions register no get_bound_deck
-    // (only the bootstrap reads), so the wait's poll would fail — the same
-    // reason the core suite opens unassigned sessions via postInitialize.
-    // Worker identity adopts synchronously at initialize, so no wait is
-    // needed before the first tool call.
-    rpcId += 1;
-    const workerInit = await postInitialize(ctx.port, rpcId, 'vitest', { [AGENT_DECK_RUN_TOKEN_HEADER]: token });
-    expect(workerInit.status).toBe(200);
-    const workerId = workerInit.headers.get('mcp-session-id');
-    expect(workerId).toBeTruthy();
-    await workerInit.arrayBuffer();
-    const worker = { id: workerId as string, headers: { [AGENT_DECK_RUN_TOKEN_HEADER]: token } };
-    const requested = await call(ctx, worker, 'request_deck_assignment', { workspace: wt });
-    expect(requested.isError).toBe(true);
-    expect(requested.data).toMatchObject({ code: 'PROFILE_DENIED', profile: 'edit', tool: 'request_deck_assignment' });
-
-    const context = await call(ctx, worker, 'get_session_context', {});
-    expect(context.data.code).not.toBe('PROFILE_DENIED');
-
-    release();
-    const finished = await untilTerminal(ctx, leader, runId);
-    expect((finished.denials as Array<Record<string, unknown>>).map((denial) => denial.target)).toEqual([
-      'request_deck_assignment',
-    ]);
-  });
-
-  it('leaders still bind into a live-run workspace (no hold); workers learn no runtime session id', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { runId, token } = await startRun(ctx, leader, { tools: 'edit' });
-
-    // Leader/owner sessions are unchanged: a tokenless session may bind into a live-run workspace.
-    const outsider = await open(ctx, dealerHeaders(ctx.deckA.id, worktree()));
-    const moved = await call(ctx, outsider, 'bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
-    expect(moved.isError, JSON.stringify(moved.data)).toBe(false);
-    expect(typeof moved.data.runtime_session_id).toBe('string');
-    const fresh = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const freshBinding = await call(ctx, fresh, 'get_session_binding', {});
-    expect(freshBinding.isError, JSON.stringify(freshBinding.data)).toBe(false);
-
-    // The leader session bound before the run re-binds the same workspace and deck.
-    const rebind = await call(ctx, leader, 'bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
-    expect(rebind.isError, JSON.stringify(rebind.data)).toBe(false);
-    expect(typeof rebind.data.runtime_session_id).toBe('string');
-
-    // The edit worker may bind, but learns no backend session credential.
-    const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    const workerBind = await call(ctx, worker, 'bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
-    expect(workerBind.isError, JSON.stringify(workerBind.data)).toBe(false);
-    expect(workerBind.data).not.toHaveProperty('runtime_session_id');
-
-    release();
-    await untilTerminal(ctx, leader, runId);
-  });
-
-  it('switch_deck from a worker creates no approval the dashboard could act on', async () => {
-    const hold = deferred();
-    const release = hold.release;
-    const ctx = await setup({
-      steps: () => [{ event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise }, ...successSteps().slice(1)],
-    });
-    const wt = worktree();
-    const leader = await open(ctx, dealerHeaders(ctx.deckA.id, wt));
-    const { token } = await startRun(ctx, leader, { tools: 'edit' });
-    const worker = await open(ctx, dealerHeaders(ctx.deckA.id, wt, { [AGENT_DECK_RUN_TOKEN_HEADER]: token }));
-    await call(ctx, worker, 'switch_deck', { target: ctx.deckB.name });
-
-    // The dashboard resolve endpoint has nothing to resolve for this session.
-    const runtimeSessionId = ctx.store.findActiveRuntimeSessionByMcpSessionId(worker.id)?.sessionId;
-    const resolve = await fetch(`${ctx.backendUrl}/api/trusted-session/deck-switch/no-such-request/resolve`, {
-      method: 'POST',
-      headers: { ...dashboardAuthHeaders(ctx.store), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ runtimeSessionId, decision: 'session' }),
-    });
-    expect(resolve.status).toBe(404);
-    expect(ctx.store.listPendingDeckSwitchRequests()).toEqual([]);
-    release();
   });
 
   it('worker listener (NOT-1284): runner-grant-only surface denies bearerless/admin/deck-only/stale and serves a scoped worker', async () => {
@@ -1145,7 +491,7 @@ describe('MCP worker profiles (NOT-669)', () => {
     await expectInitDenied(authHeader(legacy.token), 401, 'GRANT_REQUIRED'); // wrong-scope kind
     await expectInitDenied(authHeader(revoked.token), 401, 'GRANT_REQUIRED'); // revoked
     await expectInitDenied(authHeader(forgedToken), 401, 'GRANT_REQUIRED'); // forged
-    await expectInitDenied({ [AGENT_DECK_RUN_TOKEN_HEADER]: '0'.repeat(64) }, 401); // run-token-only, no bearer
+    await expectInitDenied({ 'x-agent-deck-run-token': '0'.repeat(64) }, 401);
     await expectInitDenied(
       { ...bearer, [AGENT_DECK_DECK_ID_HEADER]: ctx.deckB.id },
       403,
@@ -1298,7 +644,6 @@ describe('MCP worker profiles (NOT-669)', () => {
       const body = (await res.json()) as { error?: { message?: string } };
       expect(body.error?.message).toContain('PROFILE_DENIED');
     }
-    await expectWorkerToolDenied('run_with_credentials', {});
     await expectWorkerToolDenied('request_admin_elevation', {});
     await expectWorkerToolDenied('switch_deck', { target: ctx.deckB.name });
     await expectWorkerToolDenied('bind_workspace', { workspaceRoot: wt, deckId: ctx.deckA.id });
@@ -1321,9 +666,8 @@ describe('MCP worker profiles (NOT-669)', () => {
       'create_deck',
       'switch_deck',
       'switch_bound_deck',
-      'start_run',
+      ...retired,
       'request_deck_assignment',
-      'run_with_credentials',
       'create_dashboard_access_url',
       'bind_workspace',
       'add_credential_to_bound_deck',

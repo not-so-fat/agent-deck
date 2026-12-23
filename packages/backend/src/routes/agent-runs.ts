@@ -9,14 +9,14 @@ import { agentRunError } from '@agent-deck/shared';
  * longer forwards runs to a Runner or spawns local workers. It serves
  * scoped grants, skills (playbooks), and feedback only — the retained
  * worker-grant boundary (grant issuance, skill reads, feedback capture,
- * and the run-token worker listener) is unchanged.
+ * and the grant-only worker listener) is unchanged.
  *
  * Every legacy execution endpoint answers a stable retired 404 here.
  * Registration performs no process launches, memory/isolation checks,
  * restart reconciliation, drain admission, or wake dispatch: the daemon
  * never constructs a run service at startup. Pre-existing run records
  * and logs under `$AGENT_DECK_HOME/runs/<runId>/` are left untouched on
- * disk (see docs/DELEGATION.md "Legacy run records"); no endpoint reads
+ * disk (see docs/DELEGATION.md); no execution endpoint reads
  * them anymore. Rollback is reverting this retirement (restoring the
  * routes, service wiring, the exported agent-run execution library, and
  * MCP run tools together).
@@ -46,10 +46,6 @@ const RETIRED_ROUTES: Array<{ method: string; url: string }> = [
   { method: 'GET', url: '/agent-runs/:runId/events' },
   { method: 'GET', url: '/agent-runs/:runId/changes' },
   { method: 'POST', url: '/agent-runs/:runId/finalize' },
-  { method: 'GET', url: '/agent-run-drain' },
-  { method: 'POST', url: '/agent-run-drain' },
-  { method: 'POST', url: '/agent-run-drain/release' },
-  { method: 'POST', url: '/agent-run-wake-cleanup-eligibility' },
   { method: 'POST', url: '/trusted-session/agent-runs' },
   { method: 'GET', url: '/trusted-session/agent-runs/:runId' },
   { method: 'POST', url: '/trusted-session/agent-runs/:runId/cancel' },

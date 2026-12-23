@@ -37,7 +37,7 @@ async function startMCPServer() {
 
     console.log('✅ Agent Deck MCP Server is ready to accept connections');
 
-    // NOT-1284: separate run-token-only worker listener, default off.
+    // NOT-1284: separate grant-only worker listener, default off.
     // Only an explicit tailnet `AGENT_DECK_MCP_WORKER_HOST` (100.64.0.0/10,
     // fd7a:115c:a1e0::/48, or *.ts.net) enables it; it accepts scoped runner-grant
     // bearers only and never shares the owner loopback trust. A bind

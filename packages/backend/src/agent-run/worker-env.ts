@@ -1,6 +1,6 @@
 /**
  * Daemon-only secrets that must never reach a process the daemon launches on
- * an agent's behalf (start_run workers, client preflight probes, `exec`
+ * an agent's behalf (client preflight probes, `exec`
  * children, local MCP servers). A short explicit denylist, not an allowlist:
  * every other inherited variable (PATH, HOME, client auth such as
  * ANTHROPIC_API_KEY / META_API_KEY, ...) still passes through unchanged.
@@ -48,24 +48,4 @@ export function workerEnv(
     delete env[name];
   }
   return env;
-}
-
-/**
- * NOT-727: the `TMPDIR`/`TMP`/`TEMP` overrides pointing a worker child at
- * its per-run scratch dir.
- */
-export function runScratchEnv(scratchDir: string): Record<string, string> {
-  return { TMPDIR: scratchDir, TMP: scratchDir, TEMP: scratchDir };
-}
-
-/**
- * NOT-727: a worker child's env — `workerEnv` plus the per-run scratch dir
- * as `TMPDIR`/`TMP`/`TEMP`. An undefined scratch dir (direct adapter use
- * outside the run service) is plain `workerEnv`.
- */
-export function runWorkerEnv(
-  scratchDir: string | undefined,
-  base: NodeJS.ProcessEnv = process.env,
-): Record<string, string> {
-  return scratchDir ? workerEnv(base, runScratchEnv(scratchDir)) : workerEnv(base);
 }

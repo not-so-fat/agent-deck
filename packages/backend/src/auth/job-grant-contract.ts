@@ -64,12 +64,11 @@ export const RUNNER_GRANT_PROFILES: readonly RunnerGrantProfile[] = JOB_GRANT_PR
 
 /**
  * Credential tools a runner grant can never use, whatever its profile or
- * explicit allowlist says: owner-approved credential execution and the
+ * explicit allowlist says: the
  * deprecated credential deck-card mutators (which link/unlink deck
  * credentials). Metadata-only credential listing stays profile-gated.
  */
 export const RUNNER_GRANT_CREDENTIAL_TOOLS: readonly string[] = [
-  'run_with_credentials',
   'add_credential_to_bound_deck',
   'remove_credential_from_bound_deck',
 ];

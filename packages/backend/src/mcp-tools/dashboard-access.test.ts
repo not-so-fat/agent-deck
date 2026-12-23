@@ -231,7 +231,7 @@ describe('buildDashboardAccessUrl', () => {
 });
 
 describe('checkDashboardAccessEligibility', () => {
-  const ELIGIBLE = { hasRuntimeSession: true, isUnassigned: false, isGrant: false, isWorker: false };
+  const ELIGIBLE = { hasRuntimeSession: true, isUnassigned: false, isGrant: false };
   const OPTED_IN = { AGENT_DECK_MCP_DASHBOARD_ACCESS: '1' };
 
   it('allows an opted-in bound local leader session', () => {
@@ -257,7 +257,7 @@ describe('checkDashboardAccessEligibility', () => {
     }
   });
 
-  it('denies unassigned, unbound, grant, and worker sessions', () => {
+  it('denies unassigned, unbound, and grant sessions', () => {
     expect(
       checkDashboardAccessEligibility({ ...ELIGIBLE, isUnassigned: true }, OPTED_IN),
     ).toMatchObject({ ok: false });
@@ -267,9 +267,6 @@ describe('checkDashboardAccessEligibility', () => {
     const grant = checkDashboardAccessEligibility({ ...ELIGIBLE, isGrant: true }, OPTED_IN);
     expect(grant.ok).toBe(false);
     expect(grant.ok === false && grant.reason).toMatch(/grant/i);
-    const worker = checkDashboardAccessEligibility({ ...ELIGIBLE, isWorker: true }, OPTED_IN);
-    expect(worker.ok).toBe(false);
-    expect(worker.ok === false && worker.reason).toMatch(/worker/i);
   });
 });
 
@@ -303,7 +300,6 @@ describe('create_dashboard_access_url tool wiring', () => {
     runtimeSessionId?: string | null;
     isUnassigned?: boolean | null;
     isGrant?: boolean | null;
-    worker?: object | null;
     omitSessionPredicates?: boolean;
     minted?: unknown;
     mintError?: unknown;
@@ -342,7 +338,6 @@ describe('create_dashboard_access_url tool wiring', () => {
     if (!overrides?.omitSessionPredicates) {
       sessionBinding.isUnassigned = () => overrides?.isUnassigned ?? false;
       sessionBinding.isGrantSession = () => overrides?.isGrant ?? false;
-      sessionBinding.getWorkerSession = () => overrides?.worker ?? undefined;
     }
     const host = {
       registerTool: (name: string, config: CapturedTool['config'], handler: CapturedTool['handler']) => {
@@ -465,7 +460,6 @@ describe('create_dashboard_access_url tool wiring', () => {
     ['unassigned session', { isUnassigned: true }, /No deck selected/],
     ['unbound session', { runtimeSessionId: null }, /No deck selected/],
     ['grant session', { isGrant: true }, /grant/i],
-    ['worker session', { worker: { runId: 'run_1' } }, /worker/i],
   ])('denies without minting: %s', async (_label, session, pattern) => {
     process.env.AGENT_DECK_ADMIN_SECRET = TEST_ADMIN_SECRET;
     if (!('hosted' in session) && !('bearerRequired' in session) && _label !== 'opt-in off') {

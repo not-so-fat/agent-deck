@@ -93,10 +93,7 @@ Rules the consumer must follow:
   default deck, the folder pin, or the user's default deck. With no
   deck header the session binds to the grant's own deck — that is the
   grant scope, not a fallback.
-- The local run-token header (`x-agent-deck-run-token`) and the
-  standing-admin header are owner-loopback credentials; on this surface
-  they grant nothing (a standing-admin header alongside a valid bearer
-  is rejected uniformly).
+- A standing-admin header is rejected even alongside a valid bearer. Only a scoped Runner grant authorizes worker access.
 
 ### Error responses
 

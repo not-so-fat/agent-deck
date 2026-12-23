@@ -25,7 +25,7 @@ This file answers one question: *what do people actually do with this product, s
 | [F4](#f4-correct-the-agent-review-the-lesson) | Correct the agent, review the lesson | Shipped |
 | [F5](#f5-switch-deck-mid-session) | Switch deck mid-session | Shipped |
 | [F6](#f6-connect-a-service-or-key-and-attach-it-to-a-deck) | Connect a service or key and attach it to a deck | Shipped |
-| [F7](#f7-delegate-a-task-to-another-agent) | Delegate a task to another agent | Shipped |
+| [F7](#f7-delegate-a-task-to-another-agent) | Delegate a task to another agent | Launcher |
 | [F8](#f8-carry-decks-to-another-machine) | Carry decks to another machine | Shipped |
 | [F9](#f9-create-an-evaluation-scenario-from-feedback) | Create an evaluation scenario from feedback | Shipped (manual) |
 | [F10](#f10-check-that-a-playbook-change-helps) | Check that a playbook change helps | Partial |
@@ -112,7 +112,7 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 | 3 | Agent calls `get_session_context` once and prints the new receipt line | New deck's services, playbooks, and instructions apply; the old deck's instructions stop |
 
 - **Success:** exactly one new receipt line; no MCP reconnect.
-- **Common failures:** `DECK_FIXED` or `ADMIN_REQUIRED`: the agent tells the user instead of retrying (handling in the [agent-deck-run skill](../skills/agent-deck-run/SKILL.md)).
+- **Common failures:** `DECK_FIXED` or `ADMIN_REQUIRED`: the agent tells the user instead of retrying.
 - **Owner docs:** [session binding](./MONOREPO_SCOPE.md), [Architecture](./ARCHITECTURE.md).
 
 ## F6. Connect a service or key and attach it to a deck
@@ -133,19 +133,7 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 
 ## F7. Delegate a task to another agent
 
-- **Actor / goal:** Orchestrator hands a bounded task to a signed-in agent in the same workspace, on the same deck or on an owner-approved worker deck passed as `deck` to `start_run` (the orchestrator does not switch), then reviews the result.
-- **Trigger:** The user asks one session to hand work to another.
-
-| # | Orchestrator does | Observable result |
-|---|-------------------|-------------------|
-| 1 | Writes a brief; the user names the deck (the orchestrator never picks it) | Brief with scope and a tool profile per the run skill |
-| 2 | `start_run` | `runId` and initial state returned |
-| 3 | `get_run` until terminal | Ordered events, a client `sessionId` when available, and eventually a terminal state |
-| 4 | Reviews, then `start_run` with `resumeSessionId` to continue, or `cancel_run` | Same session continues under a new run, or the run stops |
-
-- **Success:** result reported with `runId`, `sessionId`, tool profile, and terminal state.
-- **Common failures:** `WORKSPACE_REQUIRED`, `CLIENT_UNAVAILABLE` → report and stop (rules in [DELEGATION.md](./DELEGATION.md)).
-- **Owner docs:** [agent-deck-run skill](../skills/agent-deck-run/SKILL.md), [MCP_RUN_TOOLS.md](./MCP_RUN_TOOLS.md), [DELEGATION.md](./DELEGATION.md), [AGENT_RUN_API.md](./AGENT_RUN_API.md).
+Use the launcher to submit work and follow its status. Deck maintains approved worker decks and provides scoped access through the [worker listener](./WORKER_MCP_HTTP_CONTRACT.md). See [Deck responsibility now](./RESPONSIBILITY.md).
 
 ## F8. Carry decks to another machine
 
@@ -190,7 +178,6 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 | 1 | Put the copied case JSON into an experiment definition | Experiment under `docs/examples/experiments/` shape |
 | 2 | Produce candidate outputs outside the evaluator | Output files |
 | 3 | `agent-deck experiment evaluate` on the experiment | Pass/fail per deterministic expectation |
-| 4 | Optionally run an agent against a pinned playbook version ([DELEGATION.md](./DELEGATION.md)) | Run uses exactly that version |
 | 5 | Accept or reject the patch in F4 | Human decision; nothing is promoted automatically |
 
 - **Owner docs:** [EVALUATION_SCENARIOS_API.md](./EVALUATION_SCENARIOS_API.md), [examples/experiments/](./examples/experiments/), [no-backend-llm-boundary.md](./decisions/no-backend-llm-boundary.md).

@@ -9,11 +9,9 @@ import {
   AGENT_DECK_BRIDGE_LIVENESS_V1,
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_PLAYBOOK_PIN_HEADER,
-  AGENT_DECK_RUN_TOKEN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   generateId,
 } from '@agent-deck/shared';
-import { hashRunToken, mintRunToken, runPaths, writeRunTokenPointer } from './agent-run/records';
 import {
   AgentDeckMCPServer,
   DEFAULT_LIVE_TOUCH_KEEPALIVE_MS,
@@ -2989,88 +2987,64 @@ describe('short idle TTL for unpulsed sessions (NOT-959)', () => {
     vi.stubGlobal('fetch', okBackend(calls));
     const start = clock.now;
     const binding = internals.sessionBinding;
-    const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'not959-runs-'));
-    try {
-      // Session-only switch already applied by a runtime refresh.
-      addHeaderLaunchSession(internals, 'switched', start);
-      binding.setTrustedSession('switched', { runtimeSessionId: 'runtime-switched', deckId: 'deck-other' });
-      binding.setApprovedSessionOverride('switched', true);
-      // switch_deck called, approval not yet observed by this process.
-      addHeaderLaunchSession(internals, 'switch-pending', start);
-      // Admin lease (standing or requested): mode agent-admin.
-      addHeaderLaunchSession(internals, 'admin', start);
-      binding.setSessionMode('admin', 'agent-admin');
-      // Elevation requested; approval may land after the call returned.
-      addHeaderLaunchSession(internals, 'elevation-requested', start);
-      // A leader following its runs.
-      addHeaderLaunchSession(internals, 'run-leader', start);
-      // bind_workspace moved the session to another folder.
-      addHeaderLaunchSession(internals, 'rebound-folder', start);
-      binding.setWorkspace('rebound-folder', '/tmp/not959-elsewhere');
-      // Folder pin and user-default sessions would rebind from a mutable file.
-      addHeaderLaunchSession(internals, 'pinned', start);
-      binding.markUseManifestSession('pinned');
-      addHeaderLaunchSession(internals, 'default', start);
-      binding.markDefaultDeckSession('default');
-      // Worker whose run is still running vs. one whose run ended.
-      const runningMeta = path.join(runsDir, 'running.json');
-      const endedMeta = path.join(runsDir, 'ended.json');
-      const meta = { runId: 'run-x', deck: 'deck-launch', client: 'claude', startedAt: new Date(start).toISOString() };
-      fs.writeFileSync(runningMeta, JSON.stringify({ ...meta, state: 'running' }));
-      fs.writeFileSync(endedMeta, JSON.stringify({ ...meta, state: 'ended' }));
-      addHeaderLaunchSession(internals, 'worker-running', start);
-      binding.setWorkerSession('worker-running', { runId: 'run-a', profile: 'readonly', client: 'claude', metaPath: runningMeta });
-      addHeaderLaunchSession(internals, 'worker-ended', start);
-      binding.setWorkerSession('worker-ended', { runId: 'run-b', profile: 'readonly', client: 'claude', metaPath: endedMeta });
+    // Session-only switch already applied by a runtime refresh.
+    addHeaderLaunchSession(internals, 'switched', start);
+    binding.setTrustedSession('switched', { runtimeSessionId: 'runtime-switched', deckId: 'deck-other' });
+    binding.setApprovedSessionOverride('switched', true);
+    // switch_deck called, approval not yet observed by this process.
+    addHeaderLaunchSession(internals, 'switch-pending', start);
+    // Admin lease (standing or requested): mode agent-admin.
+    addHeaderLaunchSession(internals, 'admin', start);
+    binding.setSessionMode('admin', 'agent-admin');
+    // Elevation requested; approval may land after the call returned.
+    addHeaderLaunchSession(internals, 'elevation-requested', start);
+    // A leader following its runs.
+    // bind_workspace moved the session to another folder.
+    addHeaderLaunchSession(internals, 'rebound-folder', start);
+    binding.setWorkspace('rebound-folder', '/tmp/not959-elsewhere');
+    // Folder pin and user-default sessions would rebind from a mutable file.
+    addHeaderLaunchSession(internals, 'pinned', start);
+    binding.markUseManifestSession('pinned');
+    addHeaderLaunchSession(internals, 'default', start);
+    binding.markDefaultDeckSession('default');
+    const noop = async () => ({});
+    await internals.invokeToolWithWorkerEnforcement('switch-pending', 'switch_deck', noop, [{}]);
+    await internals.invokeToolWithWorkerEnforcement('elevation-requested', 'request_admin_elevation', noop, [{}]);
+    expect([...internals.shortTtlProtectedSessions].sort()).toEqual([
+      'elevation-requested',
+      'switch-pending',
+    ]);
 
-      const noop = async () => ({});
-      await internals.invokeToolWithWorkerEnforcement('switch-pending', 'switch_deck', noop, [{}]);
-      await internals.invokeToolWithWorkerEnforcement('elevation-requested', 'request_admin_elevation', noop, [{}]);
-      await internals.invokeToolWithWorkerEnforcement('run-leader', 'start_run', noop, [{}]);
-      expect([...internals.shortTtlProtectedSessions].sort()).toEqual([
-        'elevation-requested',
-        'run-leader',
-        'switch-pending',
-      ]);
-
-      // Repeated sweeps well past the short TTL.
-      for (const offset of [2 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS]) {
-        clock.now = start + offset;
-        await internals.sweepIdleTransports();
-      }
-      expect([...internals.sessions.keys()].sort()).toEqual([
-        'admin',
-        'default',
-        'elevation-requested',
-        'pinned',
-        'rebound-folder',
-        'run-leader',
-        'switch-pending',
-        'switched',
-        'worker-running',
-      ]);
-      // The ended worker's token is dead; it was safe to reclaim.
-      expect(internals.sessions.has('worker-ended')).toBe(false);
-      // Protected bindings are untouched: deck, override, and admin mode stay.
-      expect(binding.getBinding('switched').deckId).toBe('deck-other');
-      expect(binding.hasApprovedSessionOverride('switched')).toBe(true);
-      expect(binding.getMode('admin')).toBe('agent-admin');
-      // The sweep never refreshed a runtime session, so no lease was extended.
-      const leaseTouching = calls.filter(
-        (call) => call.url.includes('/runtime-session') || call.url.includes('/touch'),
-      );
-      expect(leaseTouching).toEqual([]);
-      // The only backend calls belong to the one expired worker's cleanup.
-      expect(calls.every((call) => call.url.includes('worker-ended') || call.body?.includes('worker-ended'))).toBe(true);
-
-      // They still keep the 24h retention.
-      clock.now = start + DEFAULT_TRANSPORT_IDLE_TTL_MS;
+    // Repeated sweeps well past the short TTL.
+    for (const offset of [2 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS]) {
+      clock.now = start + offset;
       await internals.sweepIdleTransports();
-      expect(internals.sessions.size).toBe(0);
-      expect(internals.shortTtlProtectedSessions.size).toBe(0);
-    } finally {
-      fs.rmSync(runsDir, { recursive: true, force: true });
     }
+    expect([...internals.sessions.keys()].sort()).toEqual([
+      'admin',
+      'default',
+      'elevation-requested',
+      'pinned',
+      'rebound-folder',
+      'switch-pending',
+      'switched',
+    ]);
+    // Protected bindings are untouched: deck, override, and admin mode stay.
+    expect(binding.getBinding('switched').deckId).toBe('deck-other');
+    expect(binding.hasApprovedSessionOverride('switched')).toBe(true);
+    expect(binding.getMode('admin')).toBe('agent-admin');
+    // The sweep never refreshed a runtime session, so no lease was extended.
+    const leaseTouching = calls.filter(
+      (call) => call.url.includes('/runtime-session') || call.url.includes('/touch'),
+    );
+    expect(leaseTouching).toEqual([]);
+    expect(calls).toEqual([]);
+
+    // They still keep the 24h retention.
+    clock.now = start + DEFAULT_TRANSPORT_IDLE_TTL_MS;
+    await internals.sweepIdleTransports();
+    expect(internals.sessions.size).toBe(0);
+    expect(internals.shortTtlProtectedSessions.size).toBe(0);
   });
 
   it('never sweeps in-flight calls; cleanup waits for idle expiry after the last one lands', async () => {
@@ -3232,32 +3206,6 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     mcpServer = started.server;
     const internals = started.server as unknown as UnpulsedInternals;
     return { backendUrl, db, deckA, deckB, store, clock, port: started.port, internals, authGate, homeDir };
-  }
-
-  /** A worker run record whose token the MCP server verifies (NOT-669). */
-  function writeWorkerRun(homeDir: string, runId: string, deckId: string, cwd: string) {
-    const token = mintRunToken();
-    const { dir, metaPath } = runPaths(homeDir, runId);
-    fs.mkdirSync(dir, { recursive: true });
-    const write = (state: 'running' | 'ended') =>
-      fs.writeFileSync(
-        metaPath,
-        `${JSON.stringify({
-          runId,
-          deck: deckId,
-          client: 'claude',
-          tools: 'readonly',
-          cwd,
-          pid: process.pid,
-          startedAt: new Date().toISOString(),
-          state,
-          runTokenHash: hashRunToken(token),
-        })}\n`,
-        'utf8',
-      );
-    write('running');
-    writeRunTokenPointer(homeDir, hashRunToken(token), runId, metaPath);
-    return { token, end: () => write('ended') };
   }
 
   async function waitUntil(condition: () => boolean, label: string): Promise<void> {
@@ -3719,84 +3667,4 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(internals.sessions.has(sessionId)).toBe(false);
   });
 
-  it('an idle-expired worker id never recovers — not with the token omitted, nor with its expired token', async () => {
-    const ctx = await setup();
-    const { deckB, port, internals, homeDir } = ctx;
-    const workspace = makeWorkspace();
-    const launch = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
-    const run = writeWorkerRun(homeDir, 'run-not959-worker', deckB.id, workspace);
-    const workerHeaders = { ...launch, [AGENT_DECK_RUN_TOKEN_HEADER]: run.token };
-    const workerId = await openSession(port, 1, workerHeaders);
-    expect(internals.sessionBinding.getWorkerSession(workerId)).toBeTruthy();
-    const served = await postMcp(port, getBindingCall(2), { 'mcp-session-id': workerId, ...workerHeaders });
-    expect(served.status).toBe(200);
-
-    // The run ends; the worker session takes the short TTL, but closed.
-    run.end();
-    await expireAfter(ctx, 2 * HOUR_MS);
-    expect(internals.sessions.has(workerId)).toBe(false);
-    expect(internals.idleExpiredRebinds.has(workerId)).toBe(false);
-
-    const sessionsBefore = internals.sessions.size;
-    const retired = Array.from({ length: 10_001 }, (_, i) => `worker-${i}`);
-    expect(internals.blockGenericRecovery(...retired)).toBe(true);
-    for (const id of retired) internals.rememberClosedSession(id);
-    expect(internals.closedSessionIds.has(workerId)).toBe(false);
-    const omitted = await postMcp(port, getBindingCall(3), { 'mcp-session-id': workerId, ...launch });
-    expect(omitted.status).toBe(404);
-    const expiredToken = await postMcp(port, getBindingCall(4), { 'mcp-session-id': workerId, ...workerHeaders });
-    expect(expiredToken.status).not.toBe(200);
-    expect([401, 404]).toContain(expiredToken.status);
-    // Nothing was minted for the stale worker id.
-    expect(internals.sessions.size).toBe(sessionsBefore);
-    expect(internals.recoveredSessionAlias.has(workerId)).toBe(false);
-  });
-
-  it('a recovered id that adopted a worker identity never recovers again as a leader', async () => {
-    const ctx = await setup();
-    const { deckB, port, internals, homeDir } = ctx;
-    const workspace = makeWorkspace();
-    const launch = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
-    // A leader session idle-expires with a recovery record...
-    const staleId = await openSession(port, 1, launch);
-    await expireAfter(ctx, 2 * HOUR_MS);
-    expect(internals.idleExpiredRebinds.has(staleId)).toBe(true);
-
-    // ...then returns carrying a worker token: the recovered session adopts it.
-    const run = writeWorkerRun(homeDir, 'run-not959-lineage', deckB.id, workspace);
-    const workerHeaders = { ...launch, [AGENT_DECK_RUN_TOKEN_HEADER]: run.token };
-    const resumed = await postMcp(port, getBindingCall(2), { 'mcp-session-id': staleId, ...workerHeaders });
-    expect(resumed.status).toBe(200);
-    const liveId = [...(internals.recoveredSessionAlias.get(staleId)?.values() ?? [])][0]!;
-    expect(internals.sessionBinding.getWorkerSession(liveId)).toBeTruthy();
-    // While live, omitting the token keeps the worker identity (adopt-once).
-    const stillWorker = await postMcp(port, getBindingCall(3), { 'mcp-session-id': staleId, ...launch });
-    expect(stillWorker.status).toBe(200);
-    expect(internals.sessionBinding.getWorkerSession(liveId)).toBeTruthy();
-
-    // The run ends and the recovered worker session idle-expires.
-    run.end();
-    await expireAfter(ctx, 2 * HOUR_MS);
-    expect(internals.sessions.has(liveId)).toBe(false);
-    expect(internals.idleExpiredRebinds.has(staleId)).toBe(false);
-
-    const sessionsBefore = internals.sessions.size;
-    for (const [label, headers] of [
-      ['token omitted', launch],
-      ['expired token', workerHeaders],
-    ] as const) {
-      const retry = await postMcp(port, getBindingCall(4), { 'mcp-session-id': staleId, ...headers });
-      expect(retry.status, label).not.toBe(200);
-      expect([401, 404], label).toContain(retry.status);
-      expect(internals.sessions.size, label).toBe(sessionsBefore);
-    }
-    for (const id of [staleId, liveId]) {
-      const retry = await postMcp(port, getBindingCall(5), { 'mcp-session-id': id, ...launch });
-      expect(retry.status).toBe(404);
-    }
-  });
 });
-
-// NOT-1313: the wake-delivery describe that followed (daemon wake
-// dispatcher + start_run/get_run ownership through idle sweeps) is
-// removed with the retired execution surface.

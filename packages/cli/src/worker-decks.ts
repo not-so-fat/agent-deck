@@ -2,10 +2,7 @@ import { approvedWorkerDeckIds, resolveAgentDeckHome, writeWorkerDeckApprovals }
 import { createCollectionAdmin, type CliCollectionAdmin } from './backend-runtime';
 
 /**
- * NOT-879: owner approval of worker decks per calling deck. With `planner`
- * approved for `leader`, a session on `leader` can `start_run({ deck:
- * "planner" })` without switching decks or a per-run prompt. Writes
- * `$AGENT_DECK_HOME/worker-decks.json`; there is no MCP tool for this.
+ * Manage the worker decks that the launcher may request for each calling deck.
  */
 export interface WorkerDecksOptions {
   /** Calling deck (name or id). */
@@ -111,9 +108,8 @@ export async function runWorkerDecksCommand(args: string[]): Promise<number> {
   agent-deck worker-decks <deck> <worker-deck>...     Approve exactly these worker decks for <deck>
   agent-deck worker-decks <deck> --clear              Remove every worker deck approval for <deck>
 
-A session on <deck> may then start_run({ deck: "<worker-deck>" }) to launch a
-worker on that deck without switching its own deck. Approvals belong to the
-calling deck only.`);
+The launcher checks these approvals when submitting work. Each list applies
+only to the calling deck.`);
       return 0;
     }
     console.error(parsed.error);

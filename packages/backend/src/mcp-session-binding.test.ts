@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   AGENT_DECK_SESSION_HEADER,
-  AGENT_DECK_WORKER_PROFILE_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
 } from '@agent-deck/shared';
 import {
@@ -510,98 +509,5 @@ describe('launch-bound execution workspace (NOT-539)', () => {
     store.freezeExecutionWorkspace('cleared', '/work/a');
     store.clearSession('cleared');
     expect(store.getExecutionWorkspace('cleared')).toBeUndefined();
-  });
-});
-
-describe('McpSessionBindingStore worker identity (NOT-669, NOT-672)', () => {
-  const FIRST = { runId: 'run-1', profile: 'edit' as const, client: 'codex' as const, metaPath: '/home/runs/run-1/meta.json' };
-  const SECOND = { runId: 'run-2', profile: 'readonly' as const, client: 'claude' as const, metaPath: '/home/runs/run-2/meta.json' };
-
-  it('adopts the first verified identity and preserves it across reconnects', () => {
-    const store = new McpSessionBindingStore();
-    expect(store.getWorkerSession('mcp-1')).toBeUndefined();
-
-    // First presentation binds the session to run-1/edit.
-    expect(store.setWorkerSession('mcp-1', FIRST)).toEqual(FIRST);
-    expect(store.getWorkerSession('mcp-1')).toEqual(FIRST);
-
-    // A reconnect re-presenting the same token resolves to the same
-    // identity: re-adopting is a no-op returning the stored one.
-    expect(store.setWorkerSession('mcp-1', { ...FIRST })).toEqual(FIRST);
-    expect(store.getWorkerSession('mcp-1')).toEqual(FIRST);
-
-    // Another run's token can never replace it on this transport.
-    expect(store.setWorkerSession('mcp-1', SECOND)).toEqual(FIRST);
-    expect(store.getWorkerSession('mcp-1')).toEqual(FIRST);
-
-    // A fresh transport presenting the same token adopts the same
-    // identity independently (the reconnect path after a 404).
-    expect(store.setWorkerSession('mcp-2', { ...FIRST })).toEqual(FIRST);
-    expect(store.getWorkerSession('mcp-2')).toEqual(FIRST);
-  });
-
-  it('hands out copies so callers cannot mutate the stored identity', () => {
-    const store = new McpSessionBindingStore();
-    const presented = { ...FIRST };
-    store.setWorkerSession('mcp-1', presented);
-    presented.profile = 'readonly';
-
-    const read = store.getWorkerSession('mcp-1');
-    expect(read?.profile).toBe('edit');
-    if (read) {
-      read.profile = 'readonly';
-    }
-    expect(store.getWorkerSession('mcp-1')?.profile).toBe('edit');
-  });
-
-  it('drops the identity only when the session is cleared or unassigned', () => {
-    const store = new McpSessionBindingStore();
-    store.setWorkerSession('mcp-1', FIRST);
-    store.setWorkerSession('mcp-2', FIRST);
-    store.clearSession('mcp-1');
-    expect(store.getWorkerSession('mcp-1')).toBeUndefined();
-    expect(store.getWorkerSession('mcp-2')).toEqual(FIRST);
-
-    store.markUnassigned('mcp-2');
-    expect(store.getWorkerSession('mcp-2')).toBeUndefined();
-  });
-
-  it('marks worker sessions in agent headers and omits the marker for leaders', () => {
-    const store = new McpSessionBindingStore();
-    store.setTrustedSession('leader', {
-      runtimeSessionId: 'ses_leader',
-      deckId: 'deck-a',
-      workspaceRoot: '/tmp/work',
-    });
-    store.setTrustedSession('worker-ro', {
-      runtimeSessionId: 'ses_ro',
-      deckId: 'deck-a',
-      workspaceRoot: '/tmp/work',
-    });
-    store.setTrustedSession('worker-edit', {
-      runtimeSessionId: 'ses_edit',
-      deckId: 'deck-a',
-      workspaceRoot: '/tmp/work',
-    });
-    store.setWorkerSession('worker-ro', {
-      runId: 'run-ro',
-      profile: 'readonly',
-      client: 'claude',
-      metaPath: '/tmp/meta-ro.json',
-    });
-    store.setWorkerSession('worker-edit', {
-      runId: 'run-edit',
-      profile: 'edit',
-      client: 'codex',
-      metaPath: '/tmp/meta-edit.json',
-    });
-
-    expect(store.getAgentHeaders('leader')[AGENT_DECK_WORKER_PROFILE_HEADER]).toBeUndefined();
-    expect(store.getAgentHeaders('worker-ro')[AGENT_DECK_WORKER_PROFILE_HEADER]).toBe('readonly');
-    expect(store.getAgentHeaders('worker-edit')[AGENT_DECK_WORKER_PROFILE_HEADER]).toBe('edit');
-
-    // Clearing the session drops the marker with the identity.
-    store.clearSession('worker-ro');
-    expect(store.getAgentHeaders('worker-ro')[AGENT_DECK_WORKER_PROFILE_HEADER]).toBeUndefined();
   });
 });

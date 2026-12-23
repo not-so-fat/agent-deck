@@ -72,26 +72,7 @@ Verify: Dealer agent health is ready before moving on.
 In Dealer: **New issue**, pick the repository, and write one small task.
 Verify: the issue appears in the Dealer queue — open it to see it in the timeline.
 
-## First delegated run (retired records, NOT-1313)
-
-Deck no longer delegates work to local sessions: `start_run`/`get_run`/`cancel_run`
-and the `agent-deck run` launch command were retired, and Deck executes no
-commands. Fleet workers run on Runner nodes through your launcher's placement
-flow; Deck serves scoped grants, skills (playbooks), and feedback only. See
-[DELEGATION.md](./DELEGATION.md#legacy-run-records-and-rollback-not-1313).
-
-Runs started before retirement left records under `~/.agent-deck/runs/<runId>/`.
-They are not deleted or rewritten, and the read-only poll commands below still
-inspect them:
-
-```bash
-agent-deck run list
-agent-deck run status <runId>
-agent-deck run log <runId> --tail 20
-```
-
-Starting a new run with `agent-deck run <deck> --client …` now prints a retired
-message and exits non-zero without launching anything.
+See [Deck responsibility now](./RESPONSIBILITY.md) for the division of work between Deck and Runner.
 
 ## If you get stuck (two notes, nothing more)
 

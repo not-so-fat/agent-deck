@@ -482,7 +482,7 @@ describe('worker MCP tailnet listener (2211 contract)', () => {
       expect(toolNames).toContain('get_playbook');
       for (const forbidden of [
         'request_admin_elevation',
-        'run_with_credentials',
+        'add_credential_to_bound_deck',
         'bind_workspace',
         'switch_deck',
         'create_dashboard_access_url',

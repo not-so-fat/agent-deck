@@ -10,9 +10,9 @@ connection, scoped to the deck bound to their session.
 | Component | Role |
 |---|---|
 | [Dashboard](../apps/agent-deck/) | React UI for the collection, deck editing, OAuth, and human review of requests and playbook changes |
-| [Backend](../packages/backend/) | Fastify HTTP API, WebSocket updates, store, vault, service clients, and host-local run execution |
-| [MCP server](../packages/backend/src/mcp-server.ts) | Streamable HTTP transport, session binding, scoped tools, downstream tool calls, and delegation |
-| [CLI](../packages/cli/) | Managed install and upgrade, daemon and dashboard commands, host configuration, credential execution, and operator run commands |
+| [Backend](../packages/backend/) | Fastify HTTP API, WebSocket updates, store, vault, service clients, and scoped worker grants |
+| [MCP server](../packages/backend/src/mcp-server.ts) | Streamable HTTP transport, session binding, scoped tools, and downstream tool calls |
+| [CLI](../packages/cli/) | Managed install and upgrade, daemon and dashboard commands, host configuration, and local credential execution |
 | [Shared](../packages/shared/) | TypeScript schemas and utilities used across the packages |
 
 Local managed installs serve the dashboard and API on loopback port 1111 and MCP
@@ -77,16 +77,9 @@ agent surface. Routine work stays within the bound deck. Deck administration
 can require a separate, human-approved, time-limited elevation. The
 [backend delegates reasoning to external agents](./decisions/no-backend-llm-boundary.md).
 
-## Runs and delegation
+## Worker access
 
-A controller uses [`start_run`, `get_run`, and `cancel_run`](./MCP_RUN_TOOLS.md)
-to delegate to a signed-in coding client on the Agent Deck host. The run
-captures the live deck and uses the trusted workspace designated at launch.
-`get_run` returns status and pages ordered events. To continue an eligible
-session, supply its `sessionId` as `resumeSessionId` on a new start. The
-[run skill](../skills/agent-deck-run/SKILL.md) defines the agent workflow.
-Operators have a [host CLI reference](./DELEGATION.md) and an
-[authenticated same-host HTTP API](./AGENT_RUN_API.md).
+The launcher submits work to Runner. Deck serves [scoped worker grants](./WORKER_MCP_HTTP_CONTRACT.md). See [Deck responsibility now](./RESPONSIBILITY.md).
 
 ## Distribution
 
