@@ -10,9 +10,9 @@ connection, scoped to the deck bound to their session.
 | Component | Role |
 |---|---|
 | [Dashboard](../apps/agent-deck/) | React UI for the collection, deck editing, OAuth, and human review of requests and playbook changes |
-| [Backend](../packages/backend/) | Fastify HTTP API, WebSocket updates, store, vault, service clients, and host-local run execution |
-| [MCP server](../packages/backend/src/mcp-server.ts) | Streamable HTTP transport, session binding, scoped tools, downstream tool calls, and delegation |
-| [CLI](../packages/cli/) | Managed install and upgrade, daemon and dashboard commands, host configuration, credential execution, and operator run commands |
+| [Backend](../packages/backend/) | Fastify HTTP API, WebSocket updates, store, vault, service clients, and scoped worker grants |
+| [MCP server](../packages/backend/src/mcp-server.ts) | Streamable HTTP transport, session binding, scoped tools, and downstream tool calls |
+| [CLI](../packages/cli/) | Managed install and upgrade, daemon and dashboard commands, host configuration, and local credential execution |
 | [Shared](../packages/shared/) | TypeScript schemas and utilities used across the packages |
 
 Local managed installs serve the dashboard and API on loopback port 1111 and MCP

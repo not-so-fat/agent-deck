@@ -16,7 +16,7 @@ import { agentRunError } from '@agent-deck/shared';
  * restart reconciliation, drain admission, or wake dispatch: the daemon
  * never constructs a run service at startup. Pre-existing run records
  * and logs under `$AGENT_DECK_HOME/runs/<runId>/` are left untouched on
- * disk (see docs/DELEGATION.md "Legacy run records"); no endpoint reads
+ * disk (see docs/DELEGATION.md); no execution endpoint reads
  * them anymore. Rollback is reverting this retirement (restoring the
  * routes, service wiring, the exported agent-run execution library, and
  * MCP run tools together).

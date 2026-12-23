@@ -2,7 +2,7 @@
   "name": "agent-deck",
   "displayName": "Agent Deck",
   "version": "3.1.0",
-  "description": "Decks of MCP tools, keys, and self-improving playbooks that bind per workspace, plus skills to set up Agent Deck and delegate tasks to local Claude Code, Codex, Cursor, or muse sessions.",
+  "description": "Decks of MCP tools, keys, and self-improving playbooks that bind per workspace, plus skills to set up Agent Deck and use scoped tools and playbooks.",
   "author": {
     "name": "not-so-fat",
     "url": "https://github.com/not-so-fat"
@@ -15,9 +15,7 @@
     "agent-context",
     "claude-code",
     "codex",
-    "delegation",
     "mcp",
-    "orchestration",
     "playbooks",
     "skills"
   ],
@@ -26,6 +24,6 @@
   "tags": [
     "mcp",
     "playbooks",
-    "delegation"
+    "skills"
   ]
 }

@@ -187,7 +187,7 @@ Sensitive values use the same **OS secret store** as API keys (macOS Keychain by
 
 **Performance:** Keychain reads are typically **sub‑millisecond to a few ms** on macOS — negligible next to MCP network calls (tens–hundreds of ms). Tokens are resolved when opening an MCP connection (cached for that session); refresh hits Keychain only when a token expires. You should not notice this in normal use. See [ARCHITECTURE.md — Secret storage](./ARCHITECTURE.md#secret-storage) for implementation detail.
 
-### Ports and daemon commands
+### Ports
 
 | Port | Service |
 |------|---------|
@@ -223,6 +223,7 @@ agent-deck start --daemon --force  # restart
 | `AGENT_DECK_MCP_DASHBOARD_ACCESS` | **Default: unset (denies every call).** Exactly `1` or `true` lets the no-argument `create_dashboard_access_url` MCP tool mint a one-time dashboard sign-in link (single use, 2-minute expiry) for a bound local session, so an agent can hand the owner a ready-to-open URL without the CLI. Single-owner local deployments only — never on shared, multi-user, or hosted deployments. Hosted, remote-grant, worker, and unassigned sessions stay denied even with the opt-in. See [MCP_DASHBOARD_ACCESS.md](./MCP_DASHBOARD_ACCESS.md) for trust prerequisites, origin resolution, and safe handling. Restart the MCP server after changing it. |
 | `AGENT_DECK_MCP_WORKER_HOST` | **Default: unset (no worker listener).** Explicit tailnet bind address only (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or a `*.ts.net` MagicDNS name) for the separate scoped worker MCP listener (NOT-1284) on the published contract port used by agent-runner HTTP skills — see [WORKER_MCP_HTTP_CONTRACT.md](./WORKER_MCP_HTTP_CONTRACT.md). When set, the MCP server also listens there (`POST /mcp`, plus unauthenticated `/health`) and accepts only scoped per-run runner-grant bearers (`Authorization: Bearer`, five-minute lifetime) — bearerless, deck-ID-only, standing-admin, legacy-grant, expired/revoked/forged, and wrong-scope presentations are denied before any session is created, and stale session ids are never resurrected from headers. The dashboard, control API, and `/backend-status` are never served on the worker port. Loopback, wildcard, LAN, public, other DNS hosts, and invalid ports leave the listener off; a non-tailnet or unbindable address fails closed with no fallback bind. The owner loopback (`AGENT_DECK_MCP_HOST`, default `127.0.0.1`) is unchanged. Restart the MCP server after changing it. |
 | `AGENT_DECK_MCP_WORKER_PORT` | Worker-listener port when `AGENT_DECK_MCP_WORKER_HOST` is set (default `2211`). Invalid values leave the worker listener off. |
+
 ### OAuth redirect (see [OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md))
 
 | Variable | Purpose |

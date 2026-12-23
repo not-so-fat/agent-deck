@@ -6,7 +6,7 @@ baseline/candidate observations.
 
 It proves the data path, not that the candidate skill is scientifically better.
 The included observations are sanitized historical examples. Replace them with
-outputs from matched Agent Deck runs before treating the result as evidence.
+outputs from matched launcher runs before treating the result as evidence.
 
 Run:
 

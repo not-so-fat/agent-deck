@@ -372,7 +372,7 @@ function readBearerToken(req: Request): string | null {
  * them), then workspace-rebinding tools — `bind_workspace` accepts an
  * arbitrary `workspaceRoot` and rewrites the live session binding (with
  * stub synchronization), so it is denied for every runner grant even
- * though the `edit` worker profile allows it for local worker sessions;
+ * though the base `edit` profile permits it;
  * the grant's workspace is bound immutably at issuance. Then the grant's
  * own allowlist when present, then the bound worker profile. Legacy
  * agent grants carry no profile and are untouched.
@@ -1812,7 +1812,7 @@ export class AgentDeckMCPServer {
       if (runnerScope?.profile && runnerGrantToolDenial(runnerScope, name)) {
         return;
       }
-      // NOT-669: every tool — runtime, editing, legacy, run, unassigned —
+      // NOT-669: every tool — runtime, editing, legacy, unassigned —
       // flows through the worker enforcement choke point, so a tool added
       // on any registration path is still gated on worker sessions.
       const enforced = (...args: any[]): Promise<any> =>

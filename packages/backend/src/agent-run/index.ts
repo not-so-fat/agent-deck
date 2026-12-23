@@ -6,7 +6,7 @@
  * run service factory, no client spawn adapter, no worker-memory
  * wrapper, no wake dispatcher, and no Runner forwarding transport here.
  * What remains serves the retained boundaries only — legacy run-record
- * reads (`records`), worker tool profiles (`profiles`), client/pin
+ * reads (`records`), worker tool profiles (`profiles`), playbook pin
  * vocabulary (`adapter`), and the daemon-secret env scrubber
  * (`worker-env`). Node built-ins only: importing it never loads the
  * store, HTTP server, or vault.
