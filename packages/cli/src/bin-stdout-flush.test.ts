@@ -3,10 +3,10 @@
  *
  * `bin.ts` used to call `process.exit(code)` as soon as `runCli()` resolved.
  * POSIX pipe writes are async, so anything queued past the 64 KiB pipe buffer
- * was dropped on exit: `agent-deck run list --json | jq` lost its tail while
+ * was dropped on exit: `large JSON piped to jq` lost its tail while
  * the same command redirected to a file (synchronous writes) was complete.
  *
- * These tests spawn the built CLI entry with stdout as a pipe whose reader
+ * These tests spawn a fixture using the built CLI exit helper with stdout as a pipe whose reader
  * pauses, so the child fills the pipe buffer and tries to exit with data
  * still queued — the exact shape that used to truncate. The reader then
  * resumes and we require every byte, a 0 exit, and (for the JSON case) a
@@ -18,12 +18,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
-import { CLI_ENTRY, CLI_PACKAGE, assertFreshBuild, sanitizeSpawnEnv } from './cli-integration-harness';
+import { CLI_PACKAGE, assertFreshBuild, sanitizeSpawnEnv } from './cli-integration-harness';
 
 const FLUSH_EXIT_ENTRY = path.join(CLI_PACKAGE, 'dist', 'flush-exit.js');
-const RUN_COUNT = 260;
 const LIMIT = 200;
-const SESSION_PAD = 'x'.repeat(1100);
 const PAUSE_MS = 750;
 const IO_TIMEOUT_MS = 15_000;
 
@@ -58,35 +56,6 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
-}
-
-/**
- * A home directory whose `run list --json --limit 200` output is well over
- * 200 KiB: every run carries a long sessionId, which flows verbatim into
- * the listed info. Metas are `ended`, so listing never probes owner pids.
- */
-function makeBigHome(): string {
-  const home = makeTmpDir('agent-deck-bin-flush-home-');
-  const base = Date.parse('2026-12-16T00:00:00.000Z');
-  for (let i = 0; i < RUN_COUNT; i += 1) {
-    const runId = `run-big-${String(i).padStart(4, '0')}`;
-    const dir = path.join(home, 'runs', runId);
-    fs.mkdirSync(dir, { recursive: true });
-    const meta = {
-      runId,
-      deck: 'deck-planner',
-      client: 'claude',
-      tools: 'readonly',
-      cwd: '/tmp/work',
-      pid: 2147483647,
-      startedAt: new Date(base - i * 60_000).toISOString(),
-      state: 'ended',
-      sessionId: `ses_${i}_${SESSION_PAD}`,
-    };
-    fs.writeFileSync(path.join(dir, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
-    fs.writeFileSync(path.join(dir, 'run.jsonl'), '', 'utf8');
-  }
-  return home;
 }
 
 function childEnv(home: string): NodeJS.ProcessEnv {
@@ -174,7 +143,7 @@ async function runToFile(
   const fd = fs.openSync(outFile, 'w');
   try {
     const child = track(
-      spawn(process.execPath, [CLI_ENTRY, ...args], { env, stdio: ['ignore', fd, 'pipe'] }),
+      spawn(process.execPath, args, { env, stdio: ['ignore', fd, 'pipe'] }),
     );
     const stderrChunks: Buffer[] = [];
     child.stderr?.on('data', (chunk: Buffer) => {
@@ -203,9 +172,14 @@ function writeFlushFixture(): string {
       `const { exitAfterFlush, guardBrokenPipes } = require(${JSON.stringify(FLUSH_EXIT_ENTRY)});`,
       'guardBrokenPipes();',
       "const mode = process.argv[2];",
+      "if (mode === 'success') {",
+      "  process.stdout.write(JSON.stringify(Array(200).fill('x'.repeat(1100))));",
+      "} else {",
       "process.stdout.write(`${'o'.repeat(150000)}\\n`);",
       "process.stderr.write(`${'e'.repeat(150000)}\\n`);",
+      '}',
       'async function main() {',
+      "  if (mode === 'success') return 0;",
       "  if (mode === 'reject') {",
       "    throw new Error('fixture failure');",
       '  }',
@@ -226,11 +200,11 @@ function writeFlushFixture(): string {
 
 describe('agent-deck bin stdout flush (NOT-1111)', () => {
   it('delivers >200 KiB of piped JSON in full to a slow reader, exit 0', async () => {
-    const home = makeBigHome();
+    const home = makeTmpDir('ad-flush-');
     const env = childEnv(home);
-    const args = ['run', 'list', '--json', '--limit', String(LIMIT)];
+    const args = [writeFlushFixture(), 'success'];
 
-    const piped = await runWithPausedPipes(process.execPath, [CLI_ENTRY, ...args], env);
+    const piped = await runWithPausedPipes(process.execPath, args, env);
 
     expect(piped.code).toBe(0);
     expect(piped.stderr.toString('utf8')).toBe('');
@@ -270,10 +244,10 @@ describe('agent-deck bin stdout flush (NOT-1111)', () => {
   }, 30_000);
 
   it('exits within 5 s with no EPIPE stack when the reader closes early', async () => {
-    const home = makeBigHome();
+    const home = makeTmpDir('ad-flush-');
     const env = childEnv(home);
     const child = track(
-      spawn(process.execPath, [CLI_ENTRY, 'run', 'list', '--json', '--limit', String(LIMIT)], {
+      spawn(process.execPath, [writeFlushFixture(), 'success'], {
         env,
         stdio: ['ignore', 'pipe', 'pipe'],
       }),

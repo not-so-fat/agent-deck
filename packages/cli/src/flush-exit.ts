@@ -18,7 +18,7 @@ let guardsInstalled = false;
 
 /**
  * Swallow `EPIPE` on stdout/stderr: the reader closed early
- * (`agent-deck run list --json | head -c 10`), which is a normal Unix exit
+ * (`agent-deck --help | head -c 10`), which is a normal Unix exit
  * shape, not an error worth a stack trace. Any other stream error keeps the
  * default unhandled-`error` crash so real failures stay visible.
  */

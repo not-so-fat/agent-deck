@@ -28,7 +28,6 @@ import { runInstall } from './install';
 import { runUseCommand } from './use';
 import { runDefaultCommand } from './default-deck';
 import { runWorkerDecksCommand } from './worker-decks';
-import { runRunCommand } from './run';
 import { runMcpLaunch } from './mcp-launcher';
 import { runExperimentCommand } from './experiment';
 import { getAgentDeckVersion } from './version';
@@ -60,9 +59,6 @@ function printUsage() {
   agent-deck use <deck> [--client cursor|claude|codex|muse|both] [--refresh] [--mcp-port PORT]
   agent-deck default [<deck>] [--clear]
   agent-deck worker-decks <deck> [<worker-deck>...|--clear]
-  agent-deck run status <runId> [--json]
-  agent-deck run log <runId> [--tail <n>] [--follow] [--json]
-  agent-deck run list [--json] [--limit <n>]
   agent-deck install [--to VERSION] [--migrate-cli] [--purge-global]
   agent-deck upgrade [--check] [--to VERSION] [--scan DIR]...
   agent-deck doctor
@@ -443,8 +439,6 @@ export async function runCli(argv: string[]): Promise<number> {
       return runDefaultCommand(rest);
     case 'worker-decks':
       return runWorkerDecksCommand(rest);
-    case 'run':
-      return runRunCommand(rest);
     // NOT-566/567/572: retained stdio launcher for Claude Desktop
     // (plus legacy entries until `agent-deck upgrade` or `setup`/`use`
     // rewrites them). Hidden from usage — hosts invoke it, humans need not.
