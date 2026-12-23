@@ -66,8 +66,22 @@ function initializePayload(id = 1) {
   };
 }
 
-async function waitForMcpHealth(port: number): Promise<void> {
-  for (let attempt = 0; attempt < 40; attempt += 1) {
+async function waitForMcpHealth(
+  port: number,
+  options?: {
+    maxAttempts?: number;
+    intervalMs?: number;
+    // Return a reason to abort (and fail fast) instead of polling on.
+    abortReason?: () => string | null;
+  },
+): Promise<void> {
+  const maxAttempts = options?.maxAttempts ?? 40;
+  const intervalMs = options?.intervalMs ?? 50;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const abortReason = options?.abortReason?.();
+    if (abortReason) {
+      throw new Error(`MCP server on :${port} ${abortReason}`);
+    }
     try {
       const response = await fetch(`http://127.0.0.1:${port}/health`);
       if (response.ok) {
@@ -76,7 +90,7 @@ async function waitForMcpHealth(port: number): Promise<void> {
     } catch {
       // retry
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error(`MCP server on :${port} did not become healthy`);
 }
@@ -3718,7 +3732,24 @@ describe('NOT-1393: MCP process startup exposes no worker listener', () => {
       output += String(chunk);
     });
     try {
-      await waitForMcpHealth(ownerPort);
+      // The spawned child pays a cold tsx + import startup that the
+      // in-process servers above do not, and the full CI suite runs it
+      // under heavy parallel contention on 2 cores — 2s (the default
+      // budget) is not enough there and flaked PR #337. Poll for up to
+      // ~15s, fail fast with the child's output if it exits early, and
+      // include that output in the timeout error so a real startup
+      // crash is diagnosable from the CI log instead of a bare timeout.
+      await waitForMcpHealth(ownerPort, {
+        maxAttempts: 300,
+        abortReason: () =>
+          child.exitCode !== null || child.signalCode !== null
+            ? `child exited early (code=${child.exitCode} signal=${child.signalCode}); output: ${output}`
+            : null,
+      }).catch((error: unknown) => {
+        throw new Error(
+          `${error instanceof Error ? error.message : String(error)}; child output: ${output}`,
+        );
+      });
       expect(output).not.toContain('Worker MCP listener');
       await expect(fetch(`http://127.0.0.1:${workerPort}/health`)).rejects.toThrow();
     } finally {
@@ -3728,5 +3759,6 @@ describe('NOT-1393: MCP process startup exposes no worker listener', () => {
         new Promise((resolve) => setTimeout(resolve, 5_000)).then(() => child.kill('SIGKILL')),
       ]);
     }
-  });
+    // One cold process spawn: allow more than the suite's 20s default.
+  }, 30_000);
 });
