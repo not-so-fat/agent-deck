@@ -271,7 +271,7 @@ export class MCPClientManager {
         title: typeof tool.title === 'string' && tool.title.trim() ? tool.title.trim() : undefined,
         description: tool.description || '',
         inputSchema: tool.inputSchema || {},
-        // NOT-669: keep the MCP annotations (readOnlyHint gates readonly workers).
+        // NOT-669: keep the MCP annotations as advertised by the service.
         ...(tool.annotations && typeof tool.annotations === 'object' ? { annotations: tool.annotations } : {}),
       }));
 

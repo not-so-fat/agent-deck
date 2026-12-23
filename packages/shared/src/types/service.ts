@@ -96,7 +96,7 @@ export interface ServiceTool {
   description: string;
   inputSchema: Record<string, any>;
   enabled?: boolean;
-  /** NOT-669: MCP tool annotations as advertised by the service (readOnlyHint gates readonly workers). */
+  /** NOT-669: MCP tool annotations as advertised by the service. */
   annotations?: Record<string, any>;
 }
 

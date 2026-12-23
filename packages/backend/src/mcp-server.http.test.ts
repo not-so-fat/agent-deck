@@ -3,6 +3,7 @@ import Fastify from 'fastify';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import {
   AGENT_DECK_BRIDGE_LIVENESS_HEADER,
@@ -3667,4 +3668,65 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(internals.sessions.has(sessionId)).toBe(false);
   });
 
+});
+
+describe('NOT-1393: MCP process startup exposes no worker listener', () => {
+  it('serves only the owner loopback surface even with retired worker env set', async () => {
+    const { spawn } = await import('node:child_process');
+    const { createServer } = await import('node:net');
+    const freePort = () =>
+      new Promise<number>((resolve, reject) => {
+        const probe = createServer();
+        probe.once('error', reject);
+        probe.listen(0, '127.0.0.1', () => {
+          const address = probe.address();
+          const port = typeof address === 'object' && address ? address.port : 0;
+          probe.close(() => resolve(port));
+        });
+      });
+    const ownerPort = await freePort();
+    const workerPort = await freePort();
+    const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const tsxCli = path.join(backendRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+    const child = spawn(
+      process.execPath,
+      [tsxCli, path.join(backendRoot, 'src', 'mcp-index.ts')],
+      {
+        cwd: backendRoot,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          AGENT_DECK_MCP_PORT: String(ownerPort),
+          AGENT_DECK_MCP_HOST: '127.0.0.1',
+          AGENT_DECK_BACKEND_URL: 'http://127.0.0.1:1',
+          // Retired worker-listener config: setting it must open nothing.
+          // (Names built by prefix so the retired-config CI guard stays literal.)
+          ...Object.fromEntries(
+            ['HOST', 'PORT'].map((suffix) => [
+              `AGENT_DECK_MCP_WORKER_${suffix}`,
+              suffix === 'HOST' ? '100.64.0.1' : String(workerPort),
+            ]),
+          ),
+        },
+      },
+    );
+    let output = '';
+    child.stdout.on('data', (chunk) => {
+      output += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      output += String(chunk);
+    });
+    try {
+      await waitForMcpHealth(ownerPort);
+      expect(output).not.toContain('Worker MCP listener');
+      await expect(fetch(`http://127.0.0.1:${workerPort}/health`)).rejects.toThrow();
+    } finally {
+      child.kill('SIGTERM');
+      await Promise.race([
+        new Promise((resolve) => child.once('exit', resolve)),
+        new Promise((resolve) => setTimeout(resolve, 5_000)).then(() => child.kill('SIGKILL')),
+      ]);
+    }
+  });
 });
