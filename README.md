@@ -66,7 +66,7 @@ Agents discover the bound deck’s triggers at runtime and fetch matching playbo
 
 ## Delegate to another agent
 
-Use your launcher to delegate work. Runner manages execution and status. See [Deck responsibility now](docs/RESPONSIBILITY.md) for session binding, scoped grants, and worker deck approvals.
+Use your launcher to delegate work. Runner manages execution and status; Deck provides playbooks, services, credentials, and feedback. See [Deck responsibility now](docs/RESPONSIBILITY.md) for session binding, standing grants, and worker deck approvals.
 
 
 ## Install as an agent plugin

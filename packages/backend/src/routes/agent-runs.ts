@@ -7,9 +7,10 @@ import { agentRunError } from '@agent-deck/shared';
  *
  * Fleet execution lives on Runner nodes (NOT-1312 enrollment); Deck no
  * longer forwards runs to a Runner or spawns local workers. It serves
- * scoped grants, skills (playbooks), and feedback only — the retained
- * worker-grant boundary (grant issuance, skill reads, feedback capture,
- * and the grant-only worker listener) is unchanged.
+ * standing agent grants, skills (playbooks), and feedback only — the
+ * retained grant boundary (standing-grant issuance, skill reads, and
+ * feedback capture) is unchanged. Per-run runner grants, their renewal
+ * lifecycle, and the separate worker listener were retired in NOT-1393.
  *
  * Every legacy execution endpoint answers a stable retired 404 here.
  * Registration performs no process launches, memory/isolation checks,
