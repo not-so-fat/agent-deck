@@ -11,7 +11,6 @@ import {
   type BindingActiveSource,
   type PlaybookPin,
 } from '@agent-deck/shared';
-import type { RunToolsProfile } from './agent-run';
 import type { ClientPrincipal } from './auth/client-grants';
 import type { UnassignedDefaultDeckIssue } from './mcp-unassigned';
 
@@ -44,15 +43,8 @@ export type SessionBindingSnapshot = {
 export type GrantSessionScope = {
   grantId: string;
   label: string;
-  /** NOT-1268/1284: 'runner' for scoped run grants, 'agent' for legacy grants. */
-  grantKind?: string;
   defaultDeck: string;
   allowedDecks: string[];
-  /** NOT-1268 runner binding; absent on legacy agent-grant sessions. */
-  runId?: string;
-  workspaceRoot?: string;
-  profile?: RunToolsProfile;
-  allowedTools?: string[] | null;
 };
 
 /** NOT-959: deck + normalized workspace an explicit launch deck header bound. */
@@ -288,17 +280,12 @@ export class McpSessionBindingStore {
     input: {
       grantId: string;
       label: string;
-      grantKind?: string | null;
       defaultDeck: string;
       allowedDecks: string[];
       runtimeSessionId: string;
       deckId: string;
       workspaceRoot?: string;
       mode?: 'normal' | 'agent-admin';
-      /** NOT-1268 runner binding (runner grants only). */
-      runId?: string | null;
-      profile?: RunToolsProfile | null;
-      allowedTools?: string[] | null;
     },
   ): void {
     this.unassignedByMcp.delete(mcpSessionId);
@@ -308,13 +295,8 @@ export class McpSessionBindingStore {
     this.grantByMcp.set(mcpSessionId, {
       grantId: input.grantId,
       label: input.label,
-      ...(input.grantKind ? { grantKind: input.grantKind } : {}),
       defaultDeck: input.defaultDeck,
       allowedDecks: [...input.allowedDecks],
-      ...(input.runId ? { runId: input.runId } : {}),
-      ...(input.runId && input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
-      ...(input.profile ? { profile: input.profile } : {}),
-      ...(input.allowedTools ? { allowedTools: [...input.allowedTools] } : {}),
     });
   }
 
@@ -328,7 +310,6 @@ export class McpSessionBindingStore {
       ? {
           ...scope,
           allowedDecks: [...scope.allowedDecks],
-          ...(scope.allowedTools ? { allowedTools: [...scope.allowedTools] } : {}),
         }
       : undefined;
   }
@@ -345,14 +326,10 @@ export class McpSessionBindingStore {
       return {
         kind: 'grant',
         grantId: scope.grantId,
-        grantKind: scope.grantKind ?? 'agent',
+        grantKind: 'agent',
         label: scope.label,
         defaultDeck: scope.defaultDeck,
         allowedDecks: [...scope.allowedDecks],
-        runId: scope.runId ?? null,
-        workspaceRoot: scope.workspaceRoot ?? null,
-        profile: scope.profile ?? null,
-        allowedTools: scope.allowedTools ? [...scope.allowedTools] : null,
       };
     }
     return { kind: 'local' };

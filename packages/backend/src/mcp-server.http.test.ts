@@ -2832,7 +2832,7 @@ type UnpulsedInternals = LifecycleInternals & {
   shortTtlProtectedSessions: Set<string>;
   idleExpiredRebinds: Map<string, { deckId: string; workspaceRoot: string | undefined }>;
   recoveredSessionAlias: Map<string, Map<string, string>>;
-  invokeToolWithWorkerEnforcement: (
+  invokeTool: (
     id: string,
     name: string,
     handler: (...args: unknown[]) => Promise<unknown>,
@@ -3008,8 +3008,8 @@ describe('short idle TTL for unpulsed sessions (NOT-959)', () => {
     addHeaderLaunchSession(internals, 'default', start);
     binding.markDefaultDeckSession('default');
     const noop = async () => ({});
-    await internals.invokeToolWithWorkerEnforcement('switch-pending', 'switch_deck', noop, [{}]);
-    await internals.invokeToolWithWorkerEnforcement('elevation-requested', 'request_admin_elevation', noop, [{}]);
+    await internals.invokeTool('switch-pending', 'switch_deck', noop, [{}]);
+    await internals.invokeTool('elevation-requested', 'request_admin_elevation', noop, [{}]);
     expect([...internals.shortTtlProtectedSessions].sort()).toEqual([
       'elevation-requested',
       'switch-pending',
