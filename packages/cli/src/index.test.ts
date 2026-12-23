@@ -40,6 +40,12 @@ describe('top-level command errors', () => {
     );
   });
 
+  it('rejects the retired run command without suggesting it', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(runCli(['node', 'agent-deck', 'run', 'status', 'example'])).resolves.toBe(1);
+    expect(error.mock.calls.flat().join(' ')).not.toContain('Did you mean');
+  });
+
   it('does not suggest a distant command for a short unknown input', async () => {
     const errors: string[] = [];
     vi.spyOn(console, 'error').mockImplementation((message?: unknown) => {

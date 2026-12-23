@@ -94,7 +94,6 @@ const TOP_LEVEL_COMMANDS = [
   'use',
   'default',
   'worker-decks',
-  'run',
   'install',
   'upgrade',
   'doctor',
