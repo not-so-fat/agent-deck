@@ -2,7 +2,7 @@
 
 Canonical install and environment reference. For OAuth / hosting / Slack confusion, start with **[OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md)**.
 
-**Delegating a task to another session:** Deck execution delegation is retired (NOT-1313): `start_run`, `get_run`, and `cancel_run` are removed, so agents hand work to the fleet placement flow their launcher provides. Deck serves scoped grants, skills (playbooks), and feedback only; moving your own session stays a human-approved `switch_deck`. The caller's shell is not the Agent Deck host, so an agent or coding sandbox never runs the Agent Deck CLI, calls host loopback ports, or installs a second copy to delegate. The host CLI launch command is retired too: it prints a retired message and launches nothing. Only the read-only `run status|log|list` polls remain, for inspecting pre-retirement run records. See [DELEGATION.md](./DELEGATION.md) for legacy records, rollback, and per-client resume and trust behavior.
+For worker access, see [Deck responsibility now](./RESPONSIBILITY.md).
 
 ## Prerequisites
 
@@ -187,11 +187,7 @@ Sensitive values use the same **OS secret store** as API keys (macOS Keychain by
 
 **Performance:** Keychain reads are typically **sub‑millisecond to a few ms** on macOS — negligible next to MCP network calls (tens–hundreds of ms). Tokens are resolved when opening an MCP connection (cached for that session); refresh hits Keychain only when a token expires. You should not notice this in normal use. See [ARCHITECTURE.md — Secret storage](./ARCHITECTURE.md#secret-storage) for implementation detail.
 
-### Running commands with deck credentials (`run_with_credentials`) — retired
-
-**Retired (NOT-1313):** the `run_with_credentials` MCP tool and its backend endpoint are removed; Deck executes no host commands and resolves no secrets for child processes. `POST /api/trusted-session/credential-run` answers a retired 404. Credential approval requests created before retirement stay readable and can be drained (approved/declined) from the dashboard or menubar inbox, but resolving one executes nothing. Deck serves scoped grants, skills, and feedback only; commands that need deck credentials run on the fleet node that needs them, under that node's own secret handling.
-
-Legacy reference:
+### Ports and daemon commands
 
 | Port | Service |
 |------|---------|
@@ -227,44 +223,6 @@ agent-deck start --daemon --force  # restart
 | `AGENT_DECK_MCP_DASHBOARD_ACCESS` | **Default: unset (denies every call).** Exactly `1` or `true` lets the no-argument `create_dashboard_access_url` MCP tool mint a one-time dashboard sign-in link (single use, 2-minute expiry) for a bound local session, so an agent can hand the owner a ready-to-open URL without the CLI. Single-owner local deployments only — never on shared, multi-user, or hosted deployments. Hosted, remote-grant, worker, and unassigned sessions stay denied even with the opt-in. See [MCP_DASHBOARD_ACCESS.md](./MCP_DASHBOARD_ACCESS.md) for trust prerequisites, origin resolution, and safe handling. Restart the MCP server after changing it. |
 | `AGENT_DECK_MCP_WORKER_HOST` | **Default: unset (no worker listener).** Explicit tailnet bind address only (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, or a `*.ts.net` MagicDNS name) for the separate scoped worker MCP listener (NOT-1284) on the published contract port used by agent-runner HTTP skills — see [WORKER_MCP_HTTP_CONTRACT.md](./WORKER_MCP_HTTP_CONTRACT.md). When set, the MCP server also listens there (`POST /mcp`, plus unauthenticated `/health`) and accepts only scoped per-run runner-grant bearers (`Authorization: Bearer`, five-minute lifetime) — bearerless, deck-ID-only, standing-admin, legacy-grant, expired/revoked/forged, and wrong-scope presentations are denied before any session is created, and stale session ids are never resurrected from headers. The dashboard, control API, and `/backend-status` are never served on the worker port. Loopback, wildcard, LAN, public, other DNS hosts, and invalid ports leave the listener off; a non-tailnet or unbindable address fails closed with no fallback bind. The owner loopback (`AGENT_DECK_MCP_HOST`, default `127.0.0.1`) is unchanged. Restart the MCP server after changing it. |
 | `AGENT_DECK_MCP_WORKER_PORT` | Worker-listener port when `AGENT_DECK_MCP_WORKER_HOST` is set (default `2211`). Invalid values leave the worker listener off. |
-| `AGENT_DECK_WORKER_MCP_SERVERS_FILE` | **Default: unset (worker runs connect to `agent-deck` only).** Path to a host-local JSON file listing extra stdio MCP servers that Claude, Cursor, and Muse worker runs (`start_run`) attach beside `agent-deck` — see [Extra MCP servers on worker runs](#extra-mcp-servers-on-worker-runs-not-1192) below for the schema. Typically set in the daemon environment (for example `~/.config/agent-cloud/deck.env` on the agent box) and read at worker spawn time. Unset, blank, missing, or unreadable file: behavior is identical to no extras (no warning). Invalid (readable but malformed/schema-violating) file: the run logs a warning and continues with `agent-deck` only. Codex workers never load extras in v1. |
-
-### Extra MCP servers on worker runs (NOT-1192)
-
-By default every headless worker run (`start_run`) connects to exactly one MCP server: the per-run `agent-deck` entry. The host owner can widen that isolation with an **owner-configured allowlist**: set `AGENT_DECK_WORKER_MCP_SERVERS_FILE` in the daemon environment (on the agent box, in `~/.config/agent-cloud/deck.env`) to a host-local JSON file, and each Claude, Cursor, and Muse worker run merges the listed stdio servers into its per-run MCP config beside `agent-deck`. The file is read at worker spawn time. Project/workspace MCP configs never feed workers through this knob — the owner file is the only source — and Codex workers do not load extras in v1.
-
-The motivating example is EchoMem memory search for delegated workers (readonly runs may search; only edit runs may save):
-
-```json
-{
-  "servers": {
-    "echomem": {
-      "command": "echomem-mcp",
-      "args": ["serve"],
-      "env": { "ECHOMEM_HOME": "/srv/echomem" },
-      "tools": {
-        "readonly": ["search_memories"],
-        "edit": ["search_memories", "save_conversation"]
-      }
-    }
-  }
-}
-```
-
-Schema (v1, stdio only):
-
-| Key | Required | Meaning |
-|-----|----------|---------|
-| `servers` | yes | Object mapping server name → stdio entry. Names are `[A-Za-z0-9][A-Za-z0-9_-]*` (no `__`); `agent-deck` is reserved. |
-| `command` | yes | Server executable. |
-| `args` | no | Argument array (default `[]`). |
-| `env` | no | Object of string env values for the server process. |
-| `tools.readonly` / `tools.edit` | yes | Allowed tool names for `start_run` runs with that profile. Both lists are required (either may be empty). Tool names may contain dots (for example `memory.search`); wildcards and `__` are rejected. |
-
-Fail-closed rules: unset/blank env var, a missing file, or an unreadable file means agent-deck-only behavior, unchanged (no warning, identical to no extras). A readable but invalid file — malformed JSON, a non-stdio entry (`url`, HTTP/SSE `type`, …), bad `tools` lists (wildcards, non-strings, unknown profiles), or the reserved `agent-deck` name — is rejected as a whole: the run logs a warning notice (server names only, never env values) and continues with `agent-deck` only. There is no partial widening from a partly-valid file. Each run that attaches extras logs `Worker extra MCP servers attached: <names>` in its run log.
-
-Enforcement differs by client. **Claude** gates every call: only `mcp__<listedServer>__<tool>` with `<tool>` in the run profile's list is allowed; unlisted servers and tools stay denied exactly as before, and `strictMcpConfig` plus isolated settings (no user/project settings) still apply. **Cursor** and **Muse** merge the listed servers into the per-run worker config (`--approve-mcps` for Cursor; user-layer settings for Muse, never `--trust-workspace`); those clients have no per-tool worker gate, so the `tools` lists are enforced by Claude only — list tools in the owner file knowing Cursor/Muse workers can call any tool the attached server exposes. Cursor's project-MCP rejection is unchanged: a project `.cursor/mcp.json` defining foreign servers (or its own `agent-deck`) still fails the run closed before spawn.
-
 ### OAuth redirect (see [OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md))
 
 | Variable | Purpose |
@@ -342,24 +300,21 @@ The daemon must be running (`agent-deck start --daemon`); a refused connection a
 
 The table records installed CLI versions reported by `--version` on the
 agent box, with Agent Deck 2.6.0 as the documentation baseline.
-MCP connection and delegation were not live-tested for these exact builds,
+MCP connection were not live-tested for these exact builds,
 and the Cursor desktop version is unknown.
 The [setup code](../packages/cli/src/setup.ts) and
 [config resolver](../packages/shared/src/utils/mcp-config.ts) define the
-connection paths. See [Delegation](./DELEGATION.md#clients-at-a-glance) for
-sign-in and run details and [Folder pins](./MONOREPO_SCOPE.md#folder-pins)
-for project binding.
+connection paths. See [Folder pins](./MONOREPO_SCOPE.md#folder-pins) for project binding.
 
 | Client | Global setup and config | Minimum client version | Installed on agent box (2026-11-21) | Known limitations |
 |---|---|---|---|---|
-| Claude Code | `agent-deck setup --client claude` · streamable HTTP · `~/.claude.json` | None enforced or documented | `2.1.327` | A pinned project uses `.mcp.json` and may need approval. Runs use the Agent SDK and resume with its `session_id`. The adapter passes no workspace trust override. |
-| Codex | `agent-deck setup --client codex` · streamable HTTP · `~/.codex/config.toml` | None enforced or documented | `codex-cli 0.169.0` | Trust the project to load `.codex/config.toml`. Run resume uses a thread UUID from an Agent Deck run with the same deck, canonical workspace, and tool profile. The adapter skips the Git repo check only outside a Git worktree. |
-| Cursor | `agent-deck setup --client cursor` · streamable HTTP · `~/.cursor/mcp.json` | None enforced or documented | `cursor-agent 2026.11.17-f532c45` | Enable a pinned project server in Tools & MCP. Runs pass `--trust`, resume with a chat ID, and deliver JSON output at process exit. |
-| Muse | `agent-deck setup --client muse` · streamable HTTP · `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` | No numeric minimum. Readonly runs require `--disable-write` and `--disable-shell` support. | `Muse Code 1.4.24 (1.4.24-R9131.1)` | Setup installs four managed bootstrap skills. Trust the project to load its `.mcp.json`, then restart Muse and check `/mcp`. Runs pass no trust override and resume with a session UUID. |
+| Claude Code | `agent-deck setup --client claude` · streamable HTTP · `~/.claude.json` | None enforced or documented | `2.1.327` | A pinned project uses `.mcp.json` and may need approval. |
+| Codex | `agent-deck setup --client codex` · streamable HTTP · `~/.codex/config.toml` | None enforced or documented | `codex-cli 0.169.0` | Trust the project to load `.codex/config.toml`. |
+| Cursor | `agent-deck setup --client cursor` · streamable HTTP · `~/.cursor/mcp.json` | None enforced or documented | `cursor-agent 2026.11.17-f532c45` | Enable a pinned project server in Tools & MCP. |
+| Muse | `agent-deck setup --client muse` · streamable HTTP · `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` | No numeric minimum. | `Muse Code 1.4.24 (1.4.24-R9131.1)` | Setup installs four managed bootstrap skills. Trust the project to load its `.mcp.json`, then restart Muse and check `/mcp`. |
 
 When a client changes, capture its exact `--version` output, the date, and
-the Agent Deck version. Review the setup writer and run adapter. Record MCP
-bootstrap and delegation smoke results separately after testing on an
+the Agent Deck version. Review the setup writer and record MCP bootstrap results after testing on an
 isolated install, and mark any path you could not exercise as **not verified**.
 
 ## Dashboard

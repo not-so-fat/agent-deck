@@ -156,7 +156,7 @@ Deck scoping, `propose_playbook_patch`, and elevation work unchanged. `bind_work
 
 A loopback launch MCP session that proves it holds the box's Agent Deck admin secret gets standing deck-admin (`agent-admin`) for its whole lifetime. The leader's MCP entry sends the secret in the `x-agent-deck-standing-admin` header; the MCP server forwards it to connect-deck as `standingAdminSecret`, and the backend verifies it against the admin secret (env `AGENT_DECK_ADMIN_SECRET` or `$AGENT_DECK_HOME/admin-secret`, the same secret that authenticates the trusted writer). No `request_admin_elevation` and no dashboard approval are needed.
 
-Eligibility: launch sessions only — the header is forwarded only when the request carries **no** run-token header and is **not** a grant principal, and connect-deck ignores the field on grant sessions. Delegated workers and remote grant sessions keep today's behaviour. A wrong, empty, or missing secret is not an error: the session simply stays `normal`. The value is never logged and never echoed in any response or error.
+Only bearer-free loopback launch sessions are eligible. Grant sessions ignore standing admin. A wrong, empty, or missing secret leaves the session in normal mode. The secret is never logged or echoed.
 
 The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). `exit_admin_mode` drops standing admin voluntarily — it clears the flag and the mode, so the rest of that session runs as `normal`.
 

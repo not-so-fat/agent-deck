@@ -35,9 +35,7 @@ current session. Where workspace-default approval is offered, the folder's
 assignment is saved for later sessions. A native tool approval can commit a
 session-only switch. Read `get_session_context` again after the switch.
 
-The display workspace groups session indicators. Delegation uses the
-trusted launch workspace captured at initialization. A display bind via
-`bind_workspace` cannot supply or change that execution workspace.
+The display workspace groups session indicators. The launcher manages worker execution.
 
-[Agent harness](./AGENT_HARNESS.md) · [MCP run tools](./MCP_RUN_TOOLS.md) ·
+[Agent harness](./AGENT_HARNESS.md) · [Deck responsibility now](./RESPONSIBILITY.md) ·
 [MCP implementation](../packages/backend/src/mcp-server.ts)

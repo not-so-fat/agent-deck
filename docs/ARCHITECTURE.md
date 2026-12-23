@@ -77,16 +77,9 @@ agent surface. Routine work stays within the bound deck. Deck administration
 can require a separate, human-approved, time-limited elevation. The
 [backend delegates reasoning to external agents](./decisions/no-backend-llm-boundary.md).
 
-## Runs and delegation
+## Worker access
 
-A controller uses [`start_run`, `get_run`, and `cancel_run`](./MCP_RUN_TOOLS.md)
-to delegate to a signed-in coding client on the Agent Deck host. The run
-captures the live deck and uses the trusted workspace designated at launch.
-`get_run` returns status and pages ordered events. To continue an eligible
-session, supply its `sessionId` as `resumeSessionId` on a new start. The
-[run skill](../skills/agent-deck-run/SKILL.md) defines the agent workflow.
-Operators have a [host CLI reference](./DELEGATION.md) and an
-[authenticated same-host HTTP API](./AGENT_RUN_API.md).
+The launcher submits work to Runner. Deck serves [scoped worker grants](./WORKER_MCP_HTTP_CONTRACT.md). See [Deck responsibility now](./RESPONSIBILITY.md).
 
 ## Distribution
 

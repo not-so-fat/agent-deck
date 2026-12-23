@@ -1,7 +1,6 @@
 /**
- * NOT-232: get_decks/bind_workspace tool text must not promise "all decks".
- * Enumeration stays scoped to the session's active deck (NOT-203); only the
- * descriptions change. Socket-free: tool wiring via a stub host and the real
+ * Normal sessions see the active deck. Admin sessions see all decks.
+ * Exercise tool wiring via a stub host and the real
  * scope endpoint via fastify.inject (full MCP-over-HTTP acceptance runs in
  * CI/review where loopback sockets are available).
  */
@@ -91,7 +90,7 @@ async function buildScopeBackend() {
 }
 
 describe('MCP get_decks scope wording (NOT-232)', () => {
-  it('get_decks description never promises "all decks" and states the active-deck limit', async () => {
+  it('get_decks description describes both normal and admin scope', async () => {
     const { fastify, deckA } = await buildScopeBackend();
     try {
       const tools = buildStubHost({
@@ -100,7 +99,8 @@ describe('MCP get_decks scope wording (NOT-232)', () => {
       });
       const description = tools.get('get_decks')?.config.description;
       expect(description).toBeTruthy();
-      expect(description!.toLowerCase()).not.toContain('all decks');
+      expect(description!).toContain("all decks in admin mode");
+      expect(description!).toContain("active deck in normal mode");
       expect(description!.toLowerCase()).toContain('active deck');
       expect(description!).toContain('switch_deck');
     } finally {

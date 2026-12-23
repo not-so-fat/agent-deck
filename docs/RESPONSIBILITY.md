@@ -1,0 +1,18 @@
+# Deck responsibility now
+
+## Session binding
+
+Deck uses a launch selection, an existing folder pin, or the user's default deck, in that order. A folder pin is optional. Call `get_session_context` for the receipt, service metadata, credential labels, playbook triggers, and operating instructions.
+
+Read `active_source` to tell how the active deck was selected. The compatibility field `effective_deck_source` describes the session binding. Its value `launch` can accompany `active_source: "default-deck"` because the authenticated session used the default. It does not prove the launcher named a deck.
+
+## Access and administration
+
+- Discover and call scoped services with `list_service_tools` and `call_service_tool`. Fetch playbooks with `get_playbook` and submit feedback or signals with `propose_playbook_patch`.
+- The owner approves `switch_deck` requests and manages worker deck approvals with `agent-deck worker-decks`. The launcher checks those approvals at submission.
+- Deck issues, verifies, and revokes scoped grants. The [worker listener on port 2211](./WORKER_MCP_HTTP_CONTRACT.md) requires a valid Runner grant on every request.
+- Deck provides the owner dashboard and supports approved elevation and standing admin. In normal mode `get_decks` returns metadata for the active deck. In admin mode it lists all decks.
+
+## Execution
+
+Runner owns execution, forwarding, status, cancellation, and completion notifications. Use the launcher for [delegation](./DELEGATION.md). Deck owns no runs and requires no Runner drain for a Deck restart. Deck MCP neither executes commands with secrets nor stores repository credentials. Checkout uses the execution node's GitHub sign-in.
