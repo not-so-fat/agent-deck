@@ -60,7 +60,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
   });
 
   it('connect-deck returns 404 for unknown deck', async () => {
-    const { fastify, db } = await buildApp();
+    const { fastify } = await buildApp();
     const response = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
@@ -68,6 +68,13 @@ describe('trusted-session launch routes (NOT-105)', () => {
     });
     expect(response.statusCode).toBe(404);
     expect(response.json()).toMatchObject({ success: false, error: 'Deck not found' });
+  });
+
+  // Standalone (NOT-1378 repair): reachable without a successful name
+  // resolution. Pre-fix these already failed closed (id-only lookup →
+  // 404), so this guards against a default-fallback or first-match fix.
+  it('connect-deck returns 404 for unknown or ambiguous deck name', async () => {
+    const { fastify, db } = await buildApp();
 
     // An unknown deck *name* fails the same way (no default-deck fallback).
     const unknownName = await fastify.inject({
