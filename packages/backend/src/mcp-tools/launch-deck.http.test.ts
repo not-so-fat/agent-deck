@@ -536,6 +536,23 @@ describe('MCP launch-selected deck (NOT-105)', () => {
     );
     expect(boundByUuid.isError).toBe(false);
     expect(boundByUuid.data.id).toBe(deckAlpha.id);
+
+    // Name resolution is case-insensitive (resolveDeckRef): a case-variant
+    // of the deck name binds the same canonical deck on a fresh session.
+    const upperHeaders = {
+      [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.name.toUpperCase(),
+    };
+    const upperSessionId = await openSession(started.port, 4, upperHeaders);
+    const boundByUpperName = await callToolMcpResult(
+      started.port,
+      upperSessionId,
+      'get_bound_deck',
+      {},
+      5,
+      upperHeaders,
+    );
+    expect(boundByUpperName.isError).toBe(false);
+    expect(boundByUpperName.data.id).toBe(deckAlpha.id);
   });
 
   // Standalone from the valid-name test above (NOT-1378 repair): every
