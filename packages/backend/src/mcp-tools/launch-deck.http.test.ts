@@ -499,6 +499,52 @@ describe('MCP launch-selected deck (NOT-105)', () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
+  it('deck name header binds the same canonical deck as its UUID on initialize and follow-up; unknown name fails closed', async () => {
+    const { backendUrl, deckAlpha, deckBeta } = await buildListeningBackend();
+    const started = await startMcpServer(backendUrl, 'standard');
+    mcpServer = started.server;
+
+    // A user default exists, so an unknown explicit name must fail rather
+    // than silently bind the default.
+    useIsolatedHome();
+    writeDefaultDeck({ deckId: deckBeta.id, deckName: deckBeta.name });
+
+    const nameHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.name };
+    const sessionId = await openSession(started.port, 1, nameHeaders);
+
+    const boundByName = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_bound_deck',
+      {},
+      2,
+      nameHeaders,
+    );
+    expect(boundByName.isError).toBe(false);
+    expect(boundByName.data.id).toBe(deckAlpha.id);
+    expect(boundByName.data.name).toBe('alpha');
+
+    // Follow-up presenting the equivalent UUID binds the same canonical deck.
+    const uuidHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.id };
+    const boundByUuid = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_bound_deck',
+      {},
+      3,
+      uuidHeaders,
+    );
+    expect(boundByUuid.isError).toBe(false);
+    expect(boundByUuid.data.id).toBe(deckAlpha.id);
+
+    const unknown = await postInitialize(started.port, 4, 'vitest', {
+      [AGENT_DECK_DECK_ID_HEADER]: 'no-such-deck',
+    });
+    expect(unknown.status).toBe(401);
+    expect(unknown.headers.get('mcp-session-id')).toBeNull();
+    await unknown.arrayBuffer();
+  });
+
   it('NOT-600: launch deck header wins over the user default deck', async () => {
     const { backendUrl, deckAlpha, deckBeta } = await buildListeningBackend();
     const started = await startMcpServer(backendUrl, 'standard');

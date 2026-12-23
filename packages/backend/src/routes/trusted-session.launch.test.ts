@@ -37,7 +37,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
     await fastify.ready();
     servers.push(fastify);
 
-    return { fastify, store, audit, boundDeck, otherDeck };
+    return { fastify, store, audit, boundDeck, otherDeck, db };
   }
 
   it('connect-deck creates a launch session', async () => {
@@ -60,7 +60,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
   });
 
   it('connect-deck returns 404 for unknown deck', async () => {
-    const { fastify } = await buildApp();
+    const { fastify, db } = await buildApp();
     const response = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
@@ -68,6 +68,25 @@ describe('trusted-session launch routes (NOT-105)', () => {
     });
     expect(response.statusCode).toBe(404);
     expect(response.json()).toMatchObject({ success: false, error: 'Deck not found' });
+
+    // An unknown deck *name* fails the same way (no default-deck fallback).
+    const unknownName = await fastify.inject({
+      method: 'POST',
+      url: '/api/trusted-session/mcp/connect-deck',
+      payload: { deckId: 'no-such-deck' },
+    });
+    expect(unknownName.statusCode).toBe(404);
+    expect(unknownName.json()).toMatchObject({ success: false, error: 'Deck not found' });
+
+    // A name matching two decks case-insensitively is ambiguous → 404.
+    await db.createDeck({ name: 'BOUND' });
+    const ambiguous = await fastify.inject({
+      method: 'POST',
+      url: '/api/trusted-session/mcp/connect-deck',
+      payload: { deckId: 'bound' },
+    });
+    expect(ambiguous.statusCode).toBe(404);
+    expect(ambiguous.json()).toMatchObject({ success: false, error: 'Deck not found' });
   });
 
   it('connect-deck reuses active launch session for same mcpSessionId', async () => {
@@ -85,6 +104,18 @@ describe('trusted-session launch routes (NOT-105)', () => {
     expect(first.statusCode).toBe(200);
     expect(second.statusCode).toBe(200);
     expect(second.json().data.sessionId).toBe(first.json().data.sessionId);
+
+    // The deck *name* is the same canonical deck: a follow-up connect for
+    // the same MCP session presenting the name reuses the UUID-bound
+    // session instead of being treated as a different deck.
+    const byName = await fastify.inject({
+      method: 'POST',
+      url: '/api/trusted-session/mcp/connect-deck',
+      payload: { deckId: 'bound', mcpSessionId: 'mcp-reuse' },
+    });
+    expect(byName.statusCode).toBe(200);
+    expect(byName.json().data).toMatchObject({ deckId: boundDeck.id, deckName: 'bound' });
+    expect(byName.json().data.sessionId).toBe(first.json().data.sessionId);
   });
 
   it('connect-deck rejects same mcpSessionId with a different deck', async () => {
