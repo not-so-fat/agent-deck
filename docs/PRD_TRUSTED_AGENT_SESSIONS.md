@@ -82,7 +82,7 @@ An authenticated connection creates this runtime principal:
 }
 ```
 
-Every MCP session is a launch session: `deckId` is fixed at connect from `x-agent-deck-deck-id`.
+Every MCP session is a launch session: `deckId` is fixed at connect from `x-agent-deck-deck-id`. On the local (bearer-free) launch path the header may carry either a deck UUID or a deck name: `/api/trusted-session/mcp/connect-deck` resolves a unique deck name (case-insensitive) to its canonical UUID before creating the trusted session, so a name and the equivalent UUID bind the same deck on `initialize` and on follow-up requests. An unknown or ambiguous (case-insensitively duplicated) name fails closed (`Deck not found` / `LAUNCH_DECK_INVALID`) and never falls back to the folder pin or default deck; a missing header keeps the existing headerless precedence (folder pin → user default deck → unassigned).
 
 Every session starts in `normal`. Authenticated MCP activity renews a 24-hour inactivity lease. MCP transport close, explicit runtime-session close, session revocation, server restart, or 24 hours without activity removes the session. A later connection for the same folder reads the current assignment file (if any) and starts in `normal` on that deck.
 

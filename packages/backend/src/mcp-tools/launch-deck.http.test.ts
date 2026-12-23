@@ -7,7 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { AGENT_DECK_DECK_ID_HEADER, writeDefaultDeck } from '@agent-deck/shared';
+import {
+  AGENT_DECK_DECK_ID_HEADER,
+  AGENT_DECK_WORKSPACE_HEADER,
+  writeDefaultDeck,
+} from '@agent-deck/shared';
 
 import { DatabaseManager } from '../models/database';
 import type { AgentDeckMCPServer } from '../mcp-server';
@@ -154,6 +158,7 @@ describe('MCP launch-selected deck (NOT-105)', () => {
 
     return {
       backendUrl: `http://127.0.0.1:${backendPort}`,
+      db,
       deckAlpha,
       deckBeta,
       playbook,
@@ -497,6 +502,109 @@ describe('MCP launch-selected deck (NOT-105)', () => {
     });
     expect(porcelain.trim()).toBe('');
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('deck name header binds the same canonical deck as its UUID on initialize and follow-up', async () => {
+    const { backendUrl, deckAlpha } = await buildListeningBackend();
+    const started = await startMcpServer(backendUrl, 'standard');
+    mcpServer = started.server;
+
+    const nameHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.name };
+    const sessionId = await openSession(started.port, 1, nameHeaders);
+
+    const boundByName = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_bound_deck',
+      {},
+      2,
+      nameHeaders,
+    );
+    expect(boundByName.isError).toBe(false);
+    expect(boundByName.data.id).toBe(deckAlpha.id);
+    expect(boundByName.data.name).toBe('alpha');
+
+    // Follow-up presenting the equivalent UUID binds the same canonical deck.
+    const uuidHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.id };
+    const boundByUuid = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_bound_deck',
+      {},
+      3,
+      uuidHeaders,
+    );
+    expect(boundByUuid.isError).toBe(false);
+    expect(boundByUuid.data.id).toBe(deckAlpha.id);
+
+    // Name resolution is case-insensitive (resolveDeckRef): a case-variant
+    // of the deck name binds the same canonical deck on a fresh session.
+    const upperHeaders = {
+      [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.name.toUpperCase(),
+    };
+    const upperSessionId = await openSession(started.port, 4, upperHeaders);
+    const boundByUpperName = await callToolMcpResult(
+      started.port,
+      upperSessionId,
+      'get_bound_deck',
+      {},
+      5,
+      upperHeaders,
+    );
+    expect(boundByUpperName.isError).toBe(false);
+    expect(boundByUpperName.data.id).toBe(deckAlpha.id);
+  });
+
+  // Standalone from the valid-name test above (NOT-1378 repair): every
+  // assertion here is reachable without a successful name resolution, so
+  // this test reaches the unknown/ambiguous/headerless behaviour on its
+  // own. Pre-fix these already failed closed (id-only lookup → 404/401)
+  // and headerless was untouched, so this is a regression guard against
+  // a default-fallback or first-match implementation, not red-first proof.
+  it('unknown or ambiguous deck name fails closed without default fallback; headerless binds the default deck', async () => {
+    const { backendUrl, db, deckAlpha, deckBeta } = await buildListeningBackend();
+    const started = await startMcpServer(backendUrl, 'standard');
+    mcpServer = started.server;
+
+    // A user default exists, so an unknown explicit name must fail rather
+    // than silently bind the default.
+    useIsolatedHome();
+    writeDefaultDeck({ deckId: deckBeta.id, deckName: deckBeta.name });
+
+    const unknown = await postInitialize(started.port, 1, 'vitest', {
+      [AGENT_DECK_DECK_ID_HEADER]: 'no-such-deck',
+    });
+    expect(unknown.status).toBe(401);
+    expect(unknown.headers.get('mcp-session-id')).toBeNull();
+    await unknown.arrayBuffer();
+
+    // A name matching two decks case-insensitively is ambiguous → fails
+    // closed the same way, never a first-match bind.
+    await db.createDeck({ name: 'ALPHA' });
+    const ambiguous = await postInitialize(started.port, 2, 'vitest', {
+      [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.name,
+    });
+    expect(ambiguous.status).toBe(401);
+    expect(ambiguous.headers.get('mcp-session-id')).toBeNull();
+    await ambiguous.arrayBuffer();
+
+    // Headerless behaviour is unchanged: no deck header (workspace only)
+    // still binds the user default deck.
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-not1378-ws-'));
+    tmpDirs.push(workspace);
+    const headerlessHeaders = { [AGENT_DECK_WORKSPACE_HEADER]: workspace };
+    const sessionId = await openSession(started.port, 3, headerlessHeaders);
+    const context = await callToolMcpResult(
+      started.port,
+      sessionId,
+      'get_session_context',
+      {},
+      4,
+      headerlessHeaders,
+    );
+    expect(context.isError).toBe(false);
+    expect(context.data.effective_deck_id).toBe(deckBeta.id);
+    expect(context.data.active_source).toBe('default-deck');
   });
 
   it('NOT-600: launch deck header wins over the user default deck', async () => {

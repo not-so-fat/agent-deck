@@ -553,8 +553,8 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
           }
         }
 
-        const deckId = applicableOverride?.deckId ?? request.body.deckId?.trim();
-        if (!deckId) {
+        const presentedDeckId = applicableOverride?.deckId ?? request.body.deckId?.trim();
+        if (!presentedDeckId) {
           if (recoverFrom) {
             return reply.status(404).send({
               success: false,
@@ -565,10 +565,23 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
           return reply.status(400).send({ success: false, error: 'deckId required' });
         }
 
-        const deck = await fastify.db.getDeck(deckId);
+        // NOT-1378: the launch header (`x-agent-deck-deck-id`, forwarded
+        // here as `deckId`) may carry a deck UUID or a deck name. Resolve
+        // a unique (case-insensitive) name to its canonical deck before
+        // creating — or reusing — the trusted session, so name and UUID
+        // bind the same deck on initialize and on follow-up connects for
+        // the same MCP session. `resolveDeckRef` returns null for an
+        // unknown or ambiguous name, which fails closed with the same
+        // 404 as an unknown UUID: never a silent default-deck fallback.
+        // An approved session override deck id is already canonical and
+        // keeps its SESSION_DECK_MISSING handling above.
+        const deck = applicableOverride
+          ? await fastify.db.getDeck(presentedDeckId)
+          : await resolveDeckRef(fastify.db, presentedDeckId);
         if (!deck) {
           return reply.status(404).send({ success: false, error: 'Deck not found' });
         }
+        const deckId = deck.id;
         // NOT-539: the launcher's host workspace becomes the session's
         // immutable execution workspace. Only a fresh launch row captures it;
         // grant sessions never carry one, and a reused row keeps its own.

@@ -421,7 +421,13 @@ Two ways to close the gap:
   "shared via .mcp.json"), undoing the launcher design's "no deck id in
   tracked config" property (`buildAgentDeckEntry` comment,
   mcp-config.ts:66-69). Deck names instead of UUIDs are portable but go
-  stale on rename and can collide.
+  stale on rename and can collide. (Update, NOT-1378: the local launch
+  header now accepts a deck name in place of a UUID —
+  `/api/trusted-session/mcp/connect-deck` resolves a unique,
+  case-insensitive name to its canonical UUID before creating the
+  trusted session. An unknown or ambiguous name fails closed with no
+  fallback to the folder pin or default deck, so the rename/collision
+  risks above fail loudly instead of binding the wrong deck.)
 - (b) The server resolves workspace → deck from the folder assignment at
   `initialize` when the deck header is absent but the workspace header is
   present (same file the launcher reads today, same loopback trust), then
