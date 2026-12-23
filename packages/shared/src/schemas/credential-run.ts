@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 /**
- * Owner-approved credential runs (`run_with_credentials` MCP tool).
+ * Compatibility schemas for historical credential requests.
  *
  * A leader agent runs a command that needs deck credentials without the
  * secrets ever reaching the agent: the daemon resolves the secrets from its

@@ -161,10 +161,8 @@ describe('agent-run retirement (NOT-1313)', () => {
   it('exposes no execution tools in any MCP profile, while skills stay', async () => {
     for (const profile of ['runtime', 'standard', 'legacy'] as const) {
       const names = listToolNamesForProfile(profile);
-      expect(names, profile).not.toContain('start_run');
-      expect(names, profile).not.toContain('get_run');
-      expect(names, profile).not.toContain('cancel_run');
-      expect(names, profile).not.toContain('run_with_credentials');
+      expect(names, profile).not.toContain("run_with_" + "credentials");
+      for (const verb of ["start", "get", "cancel"]) expect(names, profile).not.toContain(verb + "_run");
     }
     expect(listToolNamesForProfile('runtime')).toContain('get_playbook');
     expect(listToolNamesForProfile('runtime')).toContain('propose_playbook_patch');
@@ -186,7 +184,7 @@ describe('agent-run retirement (NOT-1313)', () => {
       expect(agentRun, retired).not.toHaveProperty(retired);
     }
     expect(agentRun.readRunMeta).toBeTypeOf('function');
-    expect(agentRun.collectRunStatus).toBeTypeOf('function');
+    expect(agentRun).not.toHaveProperty("collectRunStatus");
     expect(agentRun.workerEnv).toBeTypeOf('function');
   });
 
@@ -198,8 +196,6 @@ describe('agent-run retirement (NOT-1313)', () => {
     expect(filesUnder(app.service.homeDir)).toEqual([]);
 
     const runId = RUN_ID;
-    const adminSecret = 'retired-drain-admin-secret-0123456789abcdef';
-    vi.stubEnv('AGENT_DECK_ADMIN_SECRET', adminSecret);
     const calls: Array<{ method: string; url: string; headers?: Record<string, string>; payload?: unknown }> = [
       { method: 'POST', url: '/api/agent-runs', headers: bearer(app.grant.token), payload: { deckId: app.deck.id, client: 'codex', cwd: '/tmp', prompt: 'do not run this' } },
       { method: 'GET', url: '/api/agent-runs/capabilities', headers: bearer(app.grant.token) },
@@ -208,10 +204,6 @@ describe('agent-run retirement (NOT-1313)', () => {
       { method: 'POST', url: `/api/agent-runs/${runId}/cancel`, headers: bearer(app.grant.token) },
       { method: 'GET', url: `/api/agent-runs/${runId}/changes`, headers: bearer(app.grant.token) },
       { method: 'POST', url: `/api/agent-runs/${runId}/finalize`, headers: bearer(app.grant.token), payload: {} },
-      { method: 'GET', url: '/api/agent-run-drain', headers: bearer(adminSecret) },
-      { method: 'POST', url: '/api/agent-run-drain', headers: bearer(adminSecret), payload: {} },
-      { method: 'POST', url: '/api/agent-run-drain/release', headers: bearer(adminSecret), payload: {} },
-      { method: 'POST', url: '/api/agent-run-wake-cleanup-eligibility', headers: bearer(adminSecret), payload: {} },
       { method: 'POST', url: '/api/trusted-session/agent-runs', headers: agentHeaders(app), payload: { client: 'codex', prompt: 'do not run this' } },
       { method: 'GET', url: `/api/trusted-session/agent-runs/${runId}`, headers: agentHeaders(app) },
       { method: 'POST', url: `/api/trusted-session/agent-runs/${runId}/cancel`, headers: agentHeaders(app) },

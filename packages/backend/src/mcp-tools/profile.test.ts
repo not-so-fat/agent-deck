@@ -27,17 +27,10 @@ describe('tool tiers by profile', () => {
     // minimal tier (creates a pending request, commits nothing).
     // NOT-304: get_card_usage_events is the 14th runtime tool — a read-only,
     // bound-deck-scoped usage read for the coordinator, no dashboard auth.
-    // NOT-1313: start_run / get_run / cancel_run and run_with_credentials
-    // are retired (fleet execution lives on Runner nodes; Deck executes
-    // no commands); runtime now holds 15 tools.
     // create_dashboard_access_url rides the runtime tier: a no-argument
     // read-shaped mint that stays denied unless the single-owner opt-in and
     // an eligible local session both hold at call time.
     expect(names.length).toBeLessThanOrEqual(16);
-    expect(names).not.toContain('start_run');
-    expect(names).not.toContain('get_run');
-    expect(names).not.toContain('cancel_run');
-    expect(names).not.toContain('run_with_credentials');
     expect(names).toContain('create_dashboard_access_url');
     expect(names).toContain('get_card_usage_events');
     expect(names).toContain('bind_workspace');
@@ -60,11 +53,8 @@ describe('tool tiers by profile', () => {
     expect(names).not.toContain('list_playbooks');
     // NOT-304: get_card_usage_events rides the runtime tier;
     // create_dashboard_access_url follows.
-    // NOT-1313 retired the run tools and run_with_credentials, so
-    // standard holds 22.
     expect(names).toContain('get_card_usage_events');
     expect(names).toContain('create_dashboard_access_url');
-    expect(names).not.toContain('run_with_credentials');
     expect(names.length).toBeLessThanOrEqual(23);
   });
 

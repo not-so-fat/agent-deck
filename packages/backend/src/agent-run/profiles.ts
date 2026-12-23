@@ -1,29 +1,13 @@
 /**
- * Worker profiles for headless Agent Deck runs (NOT-669).
- *
- * The single source of truth for the two worker profiles, `readonly` and
- * `edit`, expressed as client-neutral capabilities. Every client adapter
- * maps these onto its own flags (sibling tickets); the MCP server enforces
- * the Agent Deck tool sets server-side for worker sessions.
- *
- * Contents are the Yusuke decision of 2026-11-25: one profile pair mapped
- * consistently onto claude, codex, cursor and muse, and not tightened beyond
- * this — workers on the box do what Yusuke does.
- *
+ * Worker profiles for scoped Runner grants.
  * Enforcement is fail-closed: a tool is denied when it is in the profile's
  * explicit deny set OR when it is not in the profile's explicit allow set,
  * so a newly registered tool is denied until it is classified here. The
  * backend partition test fails when a registered tool is in neither set.
- *
- * Node built-ins and sibling modules only (see the module-boundary test):
- * the header literal below must match `AGENT_DECK_RUN_TOKEN_HEADER`.
  */
 
 export const RUN_TOOL_PROFILES = ['readonly', 'edit'] as const;
 export type RunToolsProfile = (typeof RUN_TOOL_PROFILES)[number];
-
-/** Must match `AGENT_DECK_RUN_TOKEN_HEADER`. */
-export const RUN_TOKEN_HEADER = 'x-agent-deck-run-token';
 
 /**
  * Agent Deck MCP tools only an agent-admin session may use: the elevation
@@ -85,11 +69,10 @@ export const WORKER_LEGACY_READ_MCP_TOOLS: readonly string[] = [
 /**
  * Tools both profiles deny: the admin-only surface, deck switching
  * (including the retired direct-switch alias, which must never move a
- * worker), `start_run` (workers must not re-delegate),
+ * worker),
  * `request_deck_assignment` (the unassigned-session counterpart of
  * `switch_deck` — it opens a pending human approval, and a headless worker
- * must never wait on one), `run_with_credentials` (owner-approved
- * credential use is interactive-leader only), `create_dashboard_access_url`
+ * must never wait on one), `create_dashboard_access_url`
  * (minting an owner dashboard session is interactive-leader only), and the
  * legacy deck-card mutators.
  */
@@ -97,11 +80,7 @@ export const WORKER_SHARED_DENY_MCP_TOOLS: readonly string[] = [
   ...WORKER_ADMIN_ONLY_MCP_TOOLS,
   'switch_deck',
   'switch_bound_deck',
-  'start_run',
   'request_deck_assignment',
-  // Owner-approved credential runs are interactive-leader only: a headless
-  // worker must never open a human approval or execute with deck secrets.
-  'run_with_credentials',
   // Dashboard access links mint an owner session: interactive leaders only.
   'create_dashboard_access_url',
   ...WORKER_LEGACY_DECK_CARD_MUTATING_MCP_TOOLS,
@@ -111,7 +90,7 @@ export const WORKER_SHARED_DENY_MCP_TOOLS: readonly string[] = [
  * Extra tools `readonly` denies on top of the shared set: every mutating
  * Agent Deck tool — `propose_playbook_patch`, the deck/card/service writes
  * (denied here instead of at the dashboard gate so the denial is recorded
- * against the profile), `cancel_run` (a POST that cancels another run), and
+ * against the profile), and
  * `bind_workspace` (a same-deck re-bind synchronizes stub files into the
  * workspace). No writes, no outbound mutations.
  */
@@ -119,7 +98,6 @@ export const WORKER_READONLY_DENY_MCP_TOOLS: readonly string[] = [
   ...WORKER_SHARED_DENY_MCP_TOOLS,
   'propose_playbook_patch',
   ...WORKER_DASHBOARD_ONLY_MUTATING_MCP_TOOLS,
-  'cancel_run',
   'bind_workspace',
 ];
 
@@ -140,14 +118,13 @@ export const WORKER_READONLY_ALLOW_MCP_TOOLS: readonly string[] = [
   'get_card_usage_events',
   'list_service_tools',
   'call_service_tool',
-  'get_run',
   ...WORKER_LEGACY_READ_MCP_TOOLS,
 ];
 
 /**
  * `edit` allows every Agent Deck MCP tool outside the shared deny set: the
  * readonly reads plus `bind_workspace`, `propose_playbook_patch`,
- * `cancel_run`, and the dashboard-only writes (which still answer
+ * and the dashboard-only writes (which still answer
  * `DASHBOARD_REQUIRED` downstream — the profile does not grant them).
  */
 export const WORKER_EDIT_ALLOW_MCP_TOOLS: readonly string[] = [
@@ -159,7 +136,6 @@ export const WORKER_EDIT_ALLOW_MCP_TOOLS: readonly string[] = [
   'register_service',
   'update_service',
   'update_service_tool_settings',
-  'cancel_run',
 ];
 
 /** Shell capability: read-only commands, or any command. */

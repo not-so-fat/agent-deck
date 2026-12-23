@@ -47,8 +47,8 @@ describe('worker profiles (NOT-669)', () => {
     });
   });
 
-  it('denies switch_deck, request_admin_elevation, start_run, and every admin-only tool in both profiles', () => {
-    for (const tool of ['switch_deck', 'request_admin_elevation', 'start_run', ...WORKER_ADMIN_ONLY_MCP_TOOLS]) {
+  it('denies switch_deck, request_admin_elevation, and every admin-only tool in both profiles', () => {
+    for (const tool of ['switch_deck', 'request_admin_elevation', ...WORKER_ADMIN_ONLY_MCP_TOOLS]) {
       expect(isMcpToolDeniedByProfile('edit', tool), `edit ${tool}`).toBe(true);
       expect(isMcpToolDeniedByProfile('readonly', tool), `readonly ${tool}`).toBe(true);
     }
@@ -80,8 +80,6 @@ describe('worker profiles (NOT-669)', () => {
       'get_playbook',
       'get_card_usage_events',
       'list_service_tools',
-      'get_run',
-      'cancel_run',
       ...WORKER_LEGACY_READ_MCP_TOOLS,
     ]) {
       expect(isMcpToolDeniedByProfile('edit', tool), `edit ${tool}`).toBe(false);
@@ -95,8 +93,7 @@ describe('worker profiles (NOT-669)', () => {
       // edit leaves the dashboard-only writes to the existing dashboard gate.
       expect(isMcpToolDeniedByProfile('edit', tool), `edit ${tool}`).toBe(false);
     }
-    // cancel_run POSTs a cancel, bind_workspace synchronizes files.
-    for (const tool of ['cancel_run', 'bind_workspace']) {
+    for (const tool of ['bind_workspace']) {
       expect(isMcpToolDeniedByProfile('readonly', tool), `readonly ${tool}`).toBe(true);
       expect(isMcpToolDeniedByProfile('edit', tool), `edit ${tool}`).toBe(false);
     }
@@ -105,7 +102,6 @@ describe('worker profiles (NOT-669)', () => {
         ...WORKER_SHARED_DENY_MCP_TOOLS,
         'propose_playbook_patch',
         ...WORKER_DASHBOARD_ONLY_MUTATING_MCP_TOOLS,
-        'cancel_run',
         'bind_workspace',
       ].sort(),
     );
@@ -118,7 +114,6 @@ describe('worker profiles (NOT-669)', () => {
       'get_playbook',
       'get_card_usage_events',
       'list_service_tools',
-      'get_run',
       ...WORKER_LEGACY_READ_MCP_TOOLS,
     ]) {
       expect(isMcpToolDeniedByProfile('readonly', tool), `readonly ${tool}`).toBe(false);
@@ -126,7 +121,7 @@ describe('worker profiles (NOT-669)', () => {
   });
 
   it('fail-closed: unknown tools are denied in both profiles', () => {
-    for (const tool of ['no_such_tool', '', 'Start_Run']) {
+    for (const tool of ['no_such_tool', '', 'Unknown_Tool']) {
       expect(isMcpToolDeniedByProfile('edit', tool), `edit ${tool}`).toBe(true);
       expect(isMcpToolDeniedByProfile('readonly', tool), `readonly ${tool}`).toBe(true);
     }

@@ -635,9 +635,7 @@ export class TrustedSessionStore {
 
   /**
    * NOT-539: nullable launch-bound execution workspace on runtime sessions.
-   * Written once at creation from the launcher's metadata and never updated,
-   * so `start_run` / `get_run` / `cancel_run` derive their cwd and scope from
-   * trusted state rather than anything the caller sends later.
+   * Written once at creation from the launcher metadata.
    */
   private ensureExecutionWorkspaceColumn(): void {
     const cols = this.db.pragma('table_info(runtime_sessions)') as Array<{ name: string }>;

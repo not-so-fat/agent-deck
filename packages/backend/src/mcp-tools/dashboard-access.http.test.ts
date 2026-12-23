@@ -4,7 +4,7 @@
  * An eligible local session mints a complete URL whose opaque nonce
  * establishes exactly one dashboard session through the existing
  * redemption route. Origin precedence, forwarded-header immunity, and
- * the disabled/hosted/grant/worker/unassigned denials run over real
+ * the disabled/hosted/grant/unassigned denials run over real
  * sessions. The listen-free `dashboard-access.client.test.ts` twin proves
  * the same tool through a real SDK client pair, plus expiry and
  * trusted-writer endpoint protection.
@@ -17,12 +17,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   AGENT_DECK_DECK_ID_HEADER,
-  AGENT_DECK_RUN_TOKEN_HEADER,
-  AGENT_DECK_WORKSPACE_HEADER,
   generateId,
 } from '@agent-deck/shared';
 
-import { hashRunToken, mintRunToken, runPaths, writeRunTokenPointer } from '../agent-run/records';
 import { ClientGrantStore } from '../auth/client-grants';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
 import type { AgentDeckMCPServer } from '../mcp-server';
@@ -380,53 +377,6 @@ describe('dashboard access links over MCP', () => {
     );
     expect(denied.isError).toBe(true);
     expect(JSON.stringify(denied.data)).toMatch(/hosted mode/i);
-  });
-
-  it('denies worker sessions through the profile gate', async () => {
-    optIn();
-    const { backendUrl, deck } = await buildListeningBackend();
-    const home = makeTmpDir('agent-deck-dashboard-worker-home-');
-    const workspace = makeTmpDir('agent-deck-dashboard-worker-wt-');
-    const token = mintRunToken();
-    const runId = 'run-dashboard-access-denial';
-    const { dir, metaPath } = runPaths(home, runId);
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(
-      metaPath,
-      `${JSON.stringify({
-        runId,
-        deck: deck.id,
-        client: 'claude',
-        tools: 'readonly',
-        cwd: workspace,
-        pid: process.pid,
-        startedAt: new Date().toISOString(),
-        state: 'running',
-        runTokenHash: hashRunToken(token),
-      })}\n`,
-      'utf8',
-    );
-    writeRunTokenPointer(home, hashRunToken(token), runId, metaPath);
-
-    const started = await startMcpServer(backendUrl, 'standard', { homeDir: home });
-    mcpServer = started.server;
-
-    const headers = {
-      [AGENT_DECK_DECK_ID_HEADER]: deck.id,
-      [AGENT_DECK_WORKSPACE_HEADER]: workspace,
-      [AGENT_DECK_RUN_TOKEN_HEADER]: token,
-    };
-    const sessionId = await openSession(started.port, 1, headers);
-    const denied = await callToolMcpResult(
-      started.port,
-      sessionId,
-      CREATE_DASHBOARD_ACCESS_URL_TOOL,
-      {},
-      2,
-      headers,
-    );
-    expect(denied.isError).toBe(true);
-    expect(denied.data).toMatchObject({ code: 'PROFILE_DENIED', tool: CREATE_DASHBOARD_ACCESS_URL_TOOL });
   });
 
   it('denies a revoked assignment-bound session whose binding still names the lease', async () => {

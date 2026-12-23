@@ -17,7 +17,6 @@ export * from './worker-env';
 // Named (not `export *`): `RUN_TOOL_PROFILES`/`RunToolsProfile` already come
 // through `./adapter`'s re-export, and a second star-export would shadow them.
 export {
-  RUN_TOKEN_HEADER,
   WORKER_ADMIN_ONLY_MCP_TOOLS,
   WORKER_DASHBOARD_ONLY_MUTATING_MCP_TOOLS,
   WORKER_EDIT_ALLOW_MCP_TOOLS,

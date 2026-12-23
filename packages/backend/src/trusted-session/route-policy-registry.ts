@@ -35,13 +35,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
 
   // Trusted writer (admin secret bearer only — enforced in policy hook)
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/bootstrap\/nonce$/, policy: 'requireTrustedWriter' },
-  // NOT-750: operator run drain before a planned restart (host-only: the
-  // route also refuses non-loopback peers).
-  { methods: ['GET'], pattern: /^\/api\/agent-run-drain$/, policy: 'requireTrustedWriter' },
-  { methods: ['POST'], pattern: /^\/api\/agent-run-drain$/, policy: 'requireTrustedWriter' },
-  { methods: ['POST'], pattern: /^\/api\/agent-run-drain\/release$/, policy: 'requireTrustedWriter' },
-  // NOT-768: wake-claim cleanup eligibility (host-only: the route also refuses non-loopback peers).
-  { methods: ['POST'], pattern: /^\/api\/agent-run-wake-cleanup-eligibility$/, policy: 'requireTrustedWriter' },
 
   // Agent resource (runtime session)
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/runtime-session$/, policy: 'requireAgentResource' },
@@ -105,7 +98,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
     pattern: /^\/api\/trusted-session\/deck-assignment\/[^/]+$/,
     policy: 'requireAgentOrDashboard',
   },
-  // NOT-539: MCP start_run / get_run / cancel_run on the session's own deck and launch workspace.
   { methods: ['POST'], pattern: /^\/api\/trusted-session\/agent-runs$/, policy: 'requireAgentResource' },
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/agent-runs\/[^/]+$/, policy: 'requireAgentResource' },
   {

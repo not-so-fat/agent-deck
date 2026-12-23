@@ -12,7 +12,7 @@
       "issuer": "dispatcher-a"
     },
     "allowedTools": ["get_playbook"],
-    "deniedTools": ["run_with_credentials"],
+    "deniedTools": ["add_credential_to_bound_deck"],
     "crossDeck": "deck-b",
     "foreignWorkspace": "/ws/other",
     "editProfile": {

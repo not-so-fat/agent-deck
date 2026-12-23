@@ -9,7 +9,6 @@ import {
   AGENT_DECK_HOST_SESSION_ID_HEADER,
   AGENT_DECK_PLAYBOOK_PIN_HEADER,
   AGENT_DECK_RECOVERED_SESSION_HEADER,
-  AGENT_DECK_RUN_TOKEN_HEADER,
   AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   countDeckCards,
@@ -39,12 +38,6 @@ import {
 import { BackendApiError, parseBackendErrorBody } from './lib/backend-api-error';
 import { formatMcpToolError } from './mcp-tools/policy';
 import {
-  tryAppendRunDenial,
-  type RunDenial,
-  findRunMetaByTokenHash,
-  readRunMeta,
-  hashRunToken,
-  isRunTokenFormat,
   mcpToolDenialReason,
   WORKER_PROFILES,
   type RunToolsProfile,
@@ -53,7 +46,6 @@ import {
   McpSessionBindingStore,
   resolveDeckBindingSource,
   type HeaderRebind,
-  type WorkerSessionIdentity,
 } from './mcp-session-binding';
 import { registerMcpTools, type McpToolInputSchema } from './mcp-tools/register';
 import { createSdkElicitationProvider } from './mcp-tools/elicitation';
@@ -170,27 +162,11 @@ function readHostSessionIdHeader(req: Request): string | undefined {
   return value || undefined;
 }
 
-/** NOT-669: deferred denial recording — retry cadence and budget (~15 s, past the 10 s stale-lock window). */
-const WORKER_DENIAL_RECORD_RETRY_MS = 50;
-const WORKER_DENIAL_RECORD_MAX_ATTEMPTS = 300;
-
-/**
- * NOT-669: the run's worker token, when the request carries one. Returned
- * unvalidated — verification resolves it against the run records, and an
- * invalid or expired token is rejected (unlike the metadata headers above,
- * this one participates in authorization). Never logged.
- */
-function readRunTokenHeader(req: Request): string | undefined {
-  const raw = req.headers[AGENT_DECK_RUN_TOKEN_HEADER];
-  const value = typeof raw === 'string' ? raw.trim() : '';
-  return value || undefined;
-}
-
 /**
  * NOT-703: the box's admin secret, when a launch client presents it for
  * standing deck-admin. Returned unvalidated — the backend verifies it
  * against the admin secret — and forwarded only for bearer-free launch
- * binds without a run token (never for workers or grant principals).
+ * binds. Grant principals cannot use this header.
  * Never logged, never echoed.
  */
 function readStandingAdminSecretHeader(req: Request): string | undefined {
@@ -202,12 +178,9 @@ function readStandingAdminSecretHeader(req: Request): string | undefined {
 /**
  * NOT-703: the `standingAdminSecret` connect-deck body field for a
  * bearer-free launch bind. Present only when the request carries the
- * standing-admin header and no run-token header.
+ * standing-admin header.
  */
 function standingAdminSecretField(req: Request): { standingAdminSecret: string } | Record<string, never> {
-  if (readRunTokenHeader(req)) {
-    return {};
-  }
   const secret = readStandingAdminSecretHeader(req);
   return secret ? { standingAdminSecret: secret } : {};
 }
@@ -303,9 +276,9 @@ export function isBearerGrantRequired(raw: string | undefined = process.env[MCP_
 
 /**
  * NOT-1284: listener modes. `owner` is the existing loopback surface
- * (launcher sessions, run-token workers, and — when
- * `AGENT_DECK_MCP_REQUIRE_BEARER` is set — any authenticated grant).
- * `worker` is a separate, run-token-only surface for remote runners:
+ * (launcher sessions and grants). With
+ * AGENT_DECK_MCP_REQUIRE_BEARER, every session requires a grant.
+ * The worker surface accepts only scoped runner grants.
  * every request must present a valid scoped runner-grant bearer
  * (NOT-1268) and nothing else — no bearer-free launch bind, no legacy
  * agent grant, no deck-ID-only header, and no standing-admin header —
@@ -490,7 +463,7 @@ export const DEFAULT_TRANSPORT_IDLE_TTL_MS = 24 * 60 * 60_000;
  * `unpulsedIdleExpiry` take this TTL. Everything else keeps the 24-hour
  * window: bridge sessions with a heartbeat, headerless leader chats (bound
  * by `bind_workspace`, which a re-initialize would lose), session-only deck
- * switches, admin sessions, and workers whose run is still live.
+ * switches and admin sessions.
  * `AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS` overrides it (`0` disables the
  * short expiry). It never exceeds the 24-hour retention.
  */
@@ -499,7 +472,7 @@ export const UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR = 'AGENT_DECK_MCP_TRANSPORT_IDL
 /**
  * NOT-959: tools whose effect lives on the session and that header
  * recovery cannot rebuild: a session-only deck switch, an admin
- * lease, or runs the leader follows. A session that ever called one stays
+ * lease. A session that ever called one stays
  * outside the short sweep for its whole life. This is deliberately
  * conservative: an approval can land after the call returns, so the local
  * binding cannot prove that nothing changed.
@@ -508,8 +481,6 @@ const SHORT_TTL_PROTECTING_TOOLS: ReadonlySet<string> = new Set([
   'switch_deck',
   'request_admin_elevation',
   'exit_admin_mode',
-  'start_run',
-  'cancel_run',
 ]);
 /** Cadence of the idle-transport sweep. */
 export const DEFAULT_TRANSPORT_SWEEP_INTERVAL_MS = 60_000;
@@ -634,8 +605,8 @@ export class AgentDeckMCPServer {
   /** NOT-638: switch_deck elicitation timers (tests); production uses the defaults. */
   private readonly deckSwitchToolCallWaitMs: number | undefined;
   private readonly deckSwitchFormLifetimeMs: number | undefined;
-  /** NOT-669: run-record home override (tests); production resolves the Agent Deck home lazily. */
-  private readonly runHomeDirOverride: string | undefined;
+  /** Home override for session recovery (tests); production resolves the Agent Deck home lazily. */
+  private readonly homeDirOverride: string | undefined;
   /**
    * NOT-191: last real client traffic per session — tool calls, handshakes,
    * stream connects, heartbeat pulses. Server-generated keep-alive touches
@@ -752,7 +723,7 @@ export class AgentDeckMCPServer {
       deckSwitchToolCallWaitMs?: number;
       /** NOT-638: switch_deck form lifetime override (tests). */
       deckSwitchFormLifetimeMs?: number;
-      /** NOT-669: Agent Deck home holding the run records (tests); otherwise resolved from the environment. */
+      /** Agent Deck home for session recovery (tests); otherwise resolved from the environment. */
       homeDir?: string;
     },
   ) {
@@ -761,7 +732,7 @@ export class AgentDeckMCPServer {
     this.toolProfile = toolProfile ?? resolveMcpToolProfile();
     this.host = host;
     this.listenerMode = options?.listenerMode ?? 'owner';
-    this.runHomeDirOverride = options?.homeDir;
+    this.homeDirOverride = options?.homeDir;
     this.grantStoreOverride = options?.grantStore;
     this.auditStoreOverride = options?.auditStore;
     this.initializeLimiter = new RequestLimiter(MCP_INITIALIZE_RATE_WINDOW_MS, options?.now);
@@ -972,12 +943,6 @@ export class AgentDeckMCPServer {
       : await this.callBackendAPI('/api/scope/deck', {}, sessionId);
     const badge = this.badgeBySession.get(sessionId);
     const cardCounts = deck ? countDeckCards(deck) : { mcp: 0, credentials: 0, playbooks: 0 };
-    // NOT-669 repair: a worker session never learns its backend runtime
-    // session id — it is the credential for direct backend dispatch, and a
-    // worker that holds it could reach worker-denied routes past the MCP
-    // enforcement layer. Workers need nothing it gates (every MCP tool
-    // resolves authority from the MCP session), so only leaders receive it.
-    const worker = this.sessionBinding.getWorkerSession(sessionId);
     return {
       workspaceRoot: snapshot.workspaceRoot,
       deck_id: (deck?.id ?? snapshot.deckId) as string,
@@ -985,7 +950,7 @@ export class AgentDeckMCPServer {
       deck_source: resolveDeckBindingSource(snapshot),
       session_deck_override: this.sessionBinding.hasSessionDeckOverride(sessionId),
       mode: snapshot.mode ?? 'normal',
-      ...(worker ? {} : { runtime_session_id: snapshot.runtimeSessionId }),
+      ...(this.sessionBinding.getGrantScope(sessionId)?.profile ? {} : { runtime_session_id: snapshot.runtimeSessionId }),
       badge,
       display_summary: formatDisplayLine(deck?.name ?? null, cardCounts, { badge }),
     };
@@ -1076,96 +1041,14 @@ export class AgentDeckMCPServer {
     }
   }
 
-  /**
-   * NOT-669: the home holding the run records. Resolved lazily so requests
-   * that never carry a worker token never touch the store resolution (which
-   * refuses the real store under a test runner).
-   */
-  private resolveRunHomeDir(): string {
-    return this.runHomeDirOverride ?? resolveAgentDeckHome();
-  }
-
-  /**
-   * NOT-669: resolve a presented worker token against the run records.
-   * `invalid` names no run; `expired` names a run that already reached a
-   * terminal state. The token itself is never logged.
-   */
-  private verifyRunToken(
-    token: string,
-  ): { ok: true; identity: WorkerSessionIdentity } | { ok: false; reason: 'invalid' | 'expired' } {
-    if (!isRunTokenFormat(token)) {
-      return { ok: false, reason: 'invalid' };
-    }
-    let found: ReturnType<typeof findRunMetaByTokenHash>;
-    try {
-      found = findRunMetaByTokenHash(this.resolveRunHomeDir(), hashRunToken(token));
-    } catch {
-      return { ok: false, reason: 'invalid' };
-    }
-    if (!found) {
-      return { ok: false, reason: 'invalid' };
-    }
-    if (found.meta.state !== 'running') {
-      return { ok: false, reason: 'expired' };
-    }
-    return {
-      ok: true,
-      identity: { runId: found.runId, profile: found.meta.tools, client: found.meta.client, metaPath: found.metaPath },
-    };
-  }
-
-  private sendRunTokenInvalid(res: Response, reason: 'invalid' | 'expired'): void {
-    res.status(401).json({
-      jsonrpc: '2.0',
-      error: {
-        code: -32001,
-        message:
-          reason === 'expired'
-            ? 'RUN_TOKEN_EXPIRED: the run this worker token belongs to has finished; reconnect without it or start a new run'
-            : 'RUN_TOKEN_INVALID: no live run matches this worker token',
-      },
-      id: null,
-    });
-  }
-
-  /**
-   * NOT-669: bind a verified worker identity to the session (adopt-once in
-   * the store). A session that already has one keeps it whatever the
-   * request carries — the identity can never be dropped by omitting the
-   * header or replaced by another token. An invalid or expired token fails
-   * the request with 401 and the transport is kept, so a correct token on
-   * the next attempt can succeed. Returns whether the request may proceed.
-   * Sessions without a token header — leaders — pass through untouched.
-   */
-  private adoptWorkerSession(sessionId: string, req: Request, res: Response): boolean {
-    if (this.sessionBinding.getWorkerSession(sessionId)) {
-      return true;
-    }
-    const token = readRunTokenHeader(req);
-    if (!token) {
-      return true;
-    }
-    const verified = this.verifyRunToken(token);
-    if (!verified.ok) {
-      console.warn('[agent-deck] Worker token rejected (transport kept).');
-      this.sendRunTokenInvalid(res, verified.reason);
-      return false;
-    }
-    // Persist before adoption, including the wire id of a recovered worker.
-    const wireId = req.headers['mcp-session-id'];
-    if (!this.blockGenericRecovery(sessionId, ...(typeof wireId === 'string' ? [wireId] : []))) {
-      res.status(503).end();
-      return false;
-    }
-    this.sessionBinding.setWorkerSession(sessionId, verified.identity);
-    return true;
+  private resolveRecoveryHomeDir(): string {
+    return this.homeDirOverride ?? resolveAgentDeckHome();
   }
 
   /**
    * NOT-669/NOT-1268: the `readonly` profile's per-call gate for
    * `call_service_tool` — only a target service tool annotated
-   * `readOnlyHint: true` may run. Shared by worker-token sessions and
-   * runner-grant sessions, which carry the same profile semantics.
+   * readOnlyHint may run.
    */
   private async checkReadOnlyAnnotatedServiceTool(
     sessionId: string,
@@ -1201,87 +1084,6 @@ export class AgentDeckMCPServer {
     return { ok: true };
   }
 
-  /**
-   * NOT-669: enforce a worker session's effective profile on one tool call,
-   * before the handler runs — so a denied call never elicits, never opens a
-   * pending approval, and never reaches the backend (except the read-only
-   * annotation lookup below, which performs no mutation). Leaders
-   * (sessions with no worker identity) are not enforced here at all.
-   */
-  private async checkWorkerToolCall(
-    sessionId: string,
-    worker: WorkerSessionIdentity,
-    name: string,
-    args: readonly unknown[],
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    const profile: RunToolsProfile = worker.profile;
-    const denialReason = mcpToolDenialReason(profile, name);
-    if (denialReason) {
-      return { ok: false, reason: denialReason };
-    }
-    if (name === 'call_service_tool' && WORKER_PROFILES[profile].mcpCallServiceTool === 'read-only-annotated') {
-      return this.checkReadOnlyAnnotatedServiceTool(sessionId, profile, args);
-    }
-    return { ok: true };
-  }
-
-  /**
-   * NOT-669: record a server-side denial on the worker's run. Best effort:
-   * the call was already denied, so a recording failure is logged and never
-   * thrown. The denial goes to the record path the token lookup resolved
-   * (custom-`--log` runs live outside the runs root), and a `false` return
-   * is logged loudly — the tool stayed denied, but the record missed it.
-   * The plaintext token never appears here — only the run id the verified
-   * identity carries.
-   */
-  private recordWorkerDenial(worker: WorkerSessionIdentity, tool: string, reason: string): void {
-    const denial = {
-      at: new Date().toISOString(),
-      client: worker.client,
-      profile: worker.profile,
-      source: 'agent-deck' as const,
-      kind: 'mcp_tool' as const,
-      target: tool,
-      reason,
-    };
-    this.tryRecordWorkerDenial(worker, denial, 0);
-  }
-
-  /**
-   * NOT-669 repair round 4: record off the response-critical path. Each
-   * attempt is a single non-blocking lock try; while another writer holds
-   * the record lock, retries run on timers (the event loop and the denied
-   * response are never blocked) until the stale-lock window has passed.
-   */
-  private tryRecordWorkerDenial(worker: WorkerSessionIdentity, denial: RunDenial, attempt: number): void {
-    let outcome: 'recorded' | 'missing' | 'busy';
-    try {
-      outcome = tryAppendRunDenial(worker.metaPath, denial, 0);
-    } catch (error) {
-      console.warn('[agent-deck] Failed to record a worker denial:', error instanceof Error ? error.message : error);
-      return;
-    }
-    if (outcome === 'busy' && attempt < WORKER_DENIAL_RECORD_MAX_ATTEMPTS) {
-      const timer = setTimeout(
-        () => this.tryRecordWorkerDenial(worker, denial, attempt + 1),
-        WORKER_DENIAL_RECORD_RETRY_MS,
-      );
-      timer.unref?.();
-      return;
-    }
-    if (outcome !== 'recorded') {
-      console.warn(
-        `[agent-deck] Worker denial for tool "${denial.target}" on run "${worker.runId}" was enforced but not recorded: the run record is ${outcome === 'missing' ? 'missing' : 'still locked'}.`,
-      );
-    }
-  }
-
-  /**
-   * NOT-669: the single enforcement choke point every registered tool flows
-   * through. A denied worker call returns immediately with the structured
-   * `PROFILE_DENIED` error and a denial on the run — no elicitation, no
-   * pending approval, no handler run.
-   */
   private async invokeToolWithWorkerEnforcement(
     sessionId: string,
     name: string,
@@ -1292,23 +1094,6 @@ export class AgentDeckMCPServer {
     // returns, so the attempt alone moves the session out of the short sweep.
     if (SHORT_TTL_PROTECTING_TOOLS.has(name) && this.sessions.has(sessionId)) {
       this.shortTtlProtectedSessions.add(sessionId);
-    }
-    const worker = this.sessionBinding.getWorkerSession(sessionId);
-    if (worker) {
-      const verdict = await this.checkWorkerToolCall(sessionId, worker, name, args);
-      if (verdict.ok) {
-        return handler(...args);
-      }
-      this.recordWorkerDenial(worker, name, verdict.reason);
-      return {
-        content: [
-          {
-            type: 'text' as const,
-            text: JSON.stringify({ code: 'PROFILE_DENIED', profile: worker.profile, tool: name, reason: verdict.reason }),
-          },
-        ],
-        isError: true,
-      };
     }
     // NOT-1268 defense in depth: a runner-grant session is profile-gated
     // here too, so no registration path can bypass the transport-level
@@ -1626,15 +1411,11 @@ export class AgentDeckMCPServer {
    * re-initializing:
    * - it sends no bridge heartbeat (bridges keep their existing policy);
    * - it never called a tool whose effect lives on the session (session-only
-   *   switch, admin elevation, run start/cancel);
+   *   switch or admin elevation);
    * - it was bound from an explicit launch deck header, and its deck,
    *   workspace, and normal mode still equal that binding. This excludes
    *   headerless leader chats bound with `bind_workspace`, folder-pin and
-   *   default-deck sessions, grants, and approved session decks;
-   * - a worker session's run is no longer running, so the worker token is
-   *   already dead and no run or wake depends on the transport. A worker
-   *   expires without a recovery record: its id stays closed (404), since a
-   *   rebuilt session would lack the worker identity.
+   *   default-deck sessions, grants, and approved session decks.
    */
   private unpulsedIdleExpiry(sessionId: string): HeaderRebind | undefined {
     if (this.heartbeatCapableSessions.has(sessionId) || this.shortTtlProtectedSessions.has(sessionId)) {
@@ -1643,13 +1424,6 @@ export class AgentDeckMCPServer {
     const rebind = this.sessionBinding.getMatchingHeaderRebind(sessionId);
     if (!rebind) {
       return undefined;
-    }
-    const worker = this.sessionBinding.getWorkerSession(sessionId);
-    if (worker) {
-      const read = readRunMeta(worker.metaPath);
-      if (!read.ok || read.meta.state === 'running') {
-        return undefined;
-      }
     }
     return rebind;
   }
@@ -1701,12 +1475,12 @@ export class AgentDeckMCPServer {
     this.rememberClosedSession(sessionId);
   }
 
-  // A cache miss cannot distinguish a restart from an evicted worker or
+  // A cache miss cannot distinguish a restart from an evicted session or
   // expired launch. Keep only SHA-256 digests on disk, never tokens, deck
   // ids or paths. A live route or exact idle binding takes precedence.
   private retirementStore(): Database.Database {
     if (!this.retirementDb) {
-      const home = this.resolveRunHomeDir();
+      const home = this.resolveRecoveryHomeDir();
       mkdirSync(home, { recursive: true, mode: 0o700 });
       const db = new Database(path.join(home, 'mcp-retired.sqlite'));
       try {
@@ -1795,12 +1569,8 @@ export class AgentDeckMCPServer {
         if (shortTtlMs > 0 && idleMs >= shortTtlMs) {
           const rebind = this.unpulsedIdleExpiry(sessionId);
           if (rebind) {
-            // An ended worker expires closed: no recovery record, so the
-            // id can never come back without its worker identity.
-            if (!this.sessionBinding.getWorkerSession(sessionId)) {
-              if (!this.blockGenericRecovery(sessionId)) continue;
-              this.rememberIdleExpired(sessionId, rebind);
-            }
+            if (!this.blockGenericRecovery(sessionId)) continue;
+            this.rememberIdleExpired(sessionId, rebind);
             candidates.push(sessionId);
           }
         }
@@ -2380,6 +2150,16 @@ export class AgentDeckMCPServer {
   }
 
   private setupRoutes() {
+    // Fail closed even on follow-ups. A stale client must never inherit owner access.
+    if (!this.isWorkerListener) {
+      this.app.use('/mcp', (req, res, next) => {
+        if (req.headers['x-agent-deck-run-token'] !== undefined) {
+          res.sendStatus(401);
+          return;
+        }
+        next();
+      });
+    }
     this.app.post('/mcp', async (req: Request, res: Response) => {
       await this.handleMcpPost(req, res);
     });
@@ -2971,7 +2751,7 @@ export class AgentDeckMCPServer {
   }
 
   /**
-   * NOT-539: the launch-bound execution workspace for `start_run` comes from
+   * The launch-bound workspace comes from
    * the launcher only — the workspace header on the initial launch request or
    * the host's AGENT_DECK_WORKSPACE — never from `bind_workspace` or a
    * follow-up request. Read once, at initial launch authentication.
@@ -3035,7 +2815,7 @@ export class AgentDeckMCPServer {
         ...(executionWorkspace ? { executionWorkspace } : {}),
         ...(recoverFromMcpSessionId ? { recoverFromMcpSessionId } : {}),
         // NOT-703: launch binds are bearer-free by construction; the field
-        // is present only with the header and without a run token.
+        // is present only with the header.
         ...standingAdminSecretField(req),
       }),
     });
@@ -3559,12 +3339,6 @@ export class AgentDeckMCPServer {
     res: Response,
     presentedSessionId?: string,
   ): Promise<void> {
-    // NOT-669: worker identity adopts (and a bad token 401s) before any
-    // grant/launch check, on every follow-up — grant sessions included, so
-    // a worker token can never be laundered through another auth path.
-    if (!this.adoptWorkerSession(sessionId, req, res)) {
-      return;
-    }
     // Grant-bound sessions revalidate the bearer on every request and
     // never take the trust-the-header launch path: a forged deck header
     // is denied by the grant allowlist, not trusted into a new deck.
@@ -3735,22 +3509,6 @@ export class AgentDeckMCPServer {
       }
     }
 
-    // NOT-669: an initialize carrying a worker token verifies it before any
-    // backend call — an invalid or expired token is rejected with 401 and
-    // no runtime session is created. Adoption onto the fresh session id
-    // happens in `establishTransportSession`.
-    if (isInit) {
-      const token = readRunTokenHeader(req);
-      if (token) {
-        const verified = this.verifyRunToken(token);
-        if (!verified.ok) {
-          console.warn('[agent-deck] Worker token rejected before MCP init (no session created).');
-          this.sendRunTokenInvalid(res, verified.reason);
-          return;
-        }
-      }
-    }
-
     if (!isInit) {
       // NOT-1284: the worker surface runs its runner-grant gate before
       // session existence too — bearerless, legacy, expired, revoked, and
@@ -3805,7 +3563,7 @@ export class AgentDeckMCPServer {
       return;
     }
     // NOT-1284: the worker surface has no bearer-free initialize — a
-    // deck-ID-only, workspace-only, or run-token-only presentation is
+    // deck-ID-only, workspace-only, or legacy header presentation is
     // denied here before any session record exists.
     if (this.isWorkerListener) {
       this.sendGrantRequired(res);
@@ -4369,14 +4127,6 @@ export class AgentDeckMCPServer {
    * unassigned) — never before.
    */
   private async establishTransportSession(req: Request, res: Response, sessionId: string): Promise<void> {
-    // NOT-669: bind a verified worker identity before the transport exists,
-    // so the session is a worker session from its first tool call. A bad
-    // token answers 401 with no session, like the deck-auth failures above.
-    if (!this.adoptWorkerSession(sessionId, req, res)) {
-      await this.disconnectTrustedSession(sessionId, req).catch(() => {});
-      this.sessionBinding.clearSession(sessionId);
-      return;
-    }
     const body = req.body;
     const server = await this.createMcpServer(sessionId);
     let sessionEntry: McpSession | undefined;
@@ -4491,12 +4241,6 @@ export class AgentDeckMCPServer {
     const session = sessionId ? this.sessions.get(sessionId) : undefined;
     if (!sessionId || !session) {
       this.sendSessionNotFound(sessionIdHeader, res);
-      return;
-    }
-
-    // NOT-669: stream/close requests adopt (and a bad token 401s) like any
-    // other follow-up.
-    if (!this.adoptWorkerSession(sessionId, req, res)) {
       return;
     }
 

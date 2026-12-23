@@ -4,7 +4,7 @@
  * A launch MCP session presenting the box's admin secret in
  * `x-agent-deck-standing-admin` gets standing `agent-admin` mode for its
  * whole lifetime: no `request_admin_elevation`, no dashboard approval, and
- * no 30-minute lease lapse. Wrong/empty secrets, run-token workers, and
+ * no 30-minute lease lapse. Wrong/empty secrets, and
  * grant sessions stay `normal`, and `switch_deck` still needs approval.
  *
  * Runs against the real MCP server + HTTP policy layer (strict SKIP flags off).
@@ -14,30 +14,14 @@ import Fastify from 'fastify';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   AGENT_DECK_DECK_ID_HEADER,
-  AGENT_DECK_RUN_TOKEN_HEADER,
   AGENT_DECK_STANDING_ADMIN_HEADER,
-  AGENT_DECK_WORKSPACE_HEADER,
   generateId,
 } from '@agent-deck/shared';
 
-import {
-  appendRunLogLine,
-  collectRunStatus,
-  hashRunToken,
-  mintRunToken,
-  newRunId,
-  readRunMeta,
-  runPaths,
-  withRunMetaLock,
-  writeRunMeta,
-  writeRunTokenPointer,
-  type RunMeta,
-} from '../agent-run/records';
-import type { RunToolsProfile } from '../agent-run/profiles';
 import { AuditStore } from '../audit/store';
 import { ClientGrantStore } from '../auth/client-grants';
 import { MCP_REQUIRE_BEARER_ENV_VAR, type AgentDeckMCPServer } from '../mcp-server';
@@ -60,32 +44,6 @@ import {
   startMcpServer,
 } from './test-harness';
 
-/** Fixture stream event (NOT-1313: local stand-in for the retired adapter event). */
-type StepEvent =
-  | { kind: 'text'; text: string; sessionId?: string }
-  | { kind: 'tool'; name: string; sessionId?: string }
-  | { kind: 'notice'; message: string; sessionId?: string }
-  | { kind: 'result'; subtype: string; result: unknown; sessionId?: string }
-  | { kind: 'error'; message: string; sessionId?: string };
-type Step = { event: StepEvent; gate?: Promise<void> };
-
-function deferred(): { promise: Promise<void>; release: () => void } {
-  let release!: () => void;
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
-}
-
-function successSteps(): Step[] {
-  return [
-    { event: { kind: 'text', text: 'working', sessionId: 'ses_1' } },
-    { event: { kind: 'tool', name: 'Read', sessionId: 'ses_1' } },
-    { event: { kind: 'notice', message: 'heads up', sessionId: 'ses_1' } },
-    { event: { kind: 'result', subtype: 'success', result: 'done', sessionId: 'ses_1' } },
-  ];
-}
-
 /** Isolated admin secret for this file (env-backed, never the real box secret). */
 const ADMIN_SECRET = 'not703-standing-admin-test-secret-0123456789abcdef';
 
@@ -107,12 +65,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
   function makeDir(prefix: string): string {
     const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
     tmpDirs.push(dir);
-    return dir;
-  }
-
-  function worktree(): string {
-    const dir = makeDir('ad-standing-admin-wt-');
-    fs.writeFileSync(path.join(dir, 'README.md'), 'hello\n');
     return dir;
   }
 
@@ -151,7 +103,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     }
   });
 
-  async function setup(options: { steps?: () => Step[] } = {}) {
+  async function setup() {
     const db = new DatabaseManager(':memory:');
     const deckA = await db.createDeck({ name: 'alpha' });
     const deckB = await db.createDeck({ name: 'beta' });
@@ -175,98 +127,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const grantDb = new Database(':memory:');
     grantDbs.push(grantDb);
     const grantStore = new ClientGrantStore(grantDb);
-
-    // Fixture run records (no model) so the worker negative case can mint
-    // a real run token through the retained record store (NOT-1313: the
-    // start_run MCP tool and the run service are retired).
-    const starts: Array<{ runToken?: string }> = [];
-    const steps = options.steps ?? successSteps;
-
-    function launchFixtureRun(input: {
-      deckId: string;
-      deckName: string;
-      cwd: string;
-      tools: RunToolsProfile;
-      client?: RunMeta['client'];
-      startedBySessionId?: string;
-    }) {
-      const runId = newRunId();
-      const token = mintRunToken();
-      const tokenHash = hashRunToken(token);
-      const paths = runPaths(home, runId);
-      const meta: RunMeta = {
-        runId,
-        deck: input.deckId,
-        deckName: input.deckName,
-        client: input.client ?? 'codex',
-        tools: input.tools,
-        cwd: input.cwd,
-        pid: process.pid,
-        startedAt: new Date().toISOString(),
-        state: 'running',
-        runTokenHash: tokenHash,
-        ...(input.startedBySessionId ? { startedBySessionId: input.startedBySessionId } : {}),
-      };
-      fs.mkdirSync(path.dirname(paths.metaPath), { recursive: true });
-      writeRunMeta(paths.metaPath, meta);
-      writeRunTokenPointer(home, tokenHash, runId, paths.metaPath);
-      starts.push({ runToken: token });
-      void (async () => {
-        let sessionId: string | null = null;
-        let failed = false;
-        for (const step of steps()) {
-          if (step.gate) {
-            await step.gate;
-          }
-          const ts = new Date().toISOString();
-          const event = step.event;
-          if (event.sessionId) {
-            sessionId = event.sessionId;
-          }
-          switch (event.kind) {
-            case 'text':
-              appendRunLogLine(paths.logPath, { t: 'text', ts, text: event.text });
-              break;
-            case 'tool':
-              appendRunLogLine(paths.logPath, { t: 'tool', ts, name: event.name });
-              break;
-            case 'notice':
-              appendRunLogLine(paths.logPath, { t: 'notice', ts, message: event.message, sessionId });
-              break;
-            case 'result':
-              appendRunLogLine(paths.logPath, {
-                t: 'result',
-                ts,
-                sessionId: sessionId ?? event.sessionId ?? null,
-                subtype: event.subtype,
-                result: event.result,
-              });
-              break;
-            case 'error':
-              appendRunLogLine(paths.logPath, { t: 'error', ts, sessionId, message: event.message });
-              failed = true;
-              break;
-          }
-          if (failed) {
-            break;
-          }
-        }
-        if (!failed) {
-          appendRunLogLine(paths.logPath, { t: 'end', ts: new Date().toISOString(), sessionId });
-        }
-        withRunMetaLock(paths.metaPath, () => {
-          const current = readRunMeta(paths.metaPath);
-          if (current.ok) {
-            writeRunMeta(paths.metaPath, {
-              ...current.meta,
-              state: failed ? 'error' : 'ended',
-              ...(sessionId ? { sessionId } : {}),
-            });
-          }
-        });
-      })();
-      return { runId, metaPath: paths.metaPath, logPath: paths.logPath, token };
-    }
 
     const fastify = Fastify();
     fastify.decorate('db', db);
@@ -351,8 +211,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       store,
       audit,
       home,
-      starts,
-      launchFixtureRun,
       deckA,
       deckB,
       grantStore,
@@ -387,24 +245,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
 
   function runtimeSessionId(ctx: Ctx, mcpSessionId: string): string | null {
     return ctx.store.findActiveRuntimeSessionByMcpSessionId(mcpSessionId)?.sessionId ?? null;
-  }
-
-  async function untilTerminal(ctx: Ctx, _session: Session, runId: string) {
-    for (let i = 0; i < 400; i += 1) {
-      const status = collectRunStatus(runId, ctx.home);
-      const info = status.found ? status.info : null;
-      const state = info
-        ? info.state === 'running' && info.lastLogTs === null
-          ? 'starting'
-          : info.state
-        : 'died';
-      if (['ended', 'error', 'died', 'canceled'].includes(state)) {
-        const metaRead = readRunMeta(runPaths(ctx.home, runId).metaPath);
-        return { runId, state, effectiveProfile: metaRead.ok ? metaRead.meta.tools : null };
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    throw new Error('run did not reach a terminal state');
   }
 
   it('correct secret: list_collection and full get_decks succeed with no elevation', async () => {
@@ -513,59 +353,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const collection = await call(ctx, session, 'list_collection', {});
     expect(collection.isError).toBe(true);
     expect(collection.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
-  });
-
-  it('run-token worker: header is ignored, list_collection answers PROFILE_DENIED, session stays normal', async () => {
-    const hold = deferred();
-    const ctx = await setup({
-      steps: () => [
-        { event: { kind: 'text', text: 'working', sessionId: 'ses_1' }, gate: hold.promise },
-        ...successSteps().slice(1),
-      ],
-    });
-    try {
-      const wt = worktree();
-      const leader = await open(ctx, {
-        ...launchHeaders(ctx.deckA.id),
-        [AGENT_DECK_WORKSPACE_HEADER]: wt,
-      });
-      const before = ctx.starts.length;
-      const launched = ctx.launchFixtureRun({
-        deckId: ctx.deckA.id,
-        deckName: ctx.deckA.name,
-        client: 'codex',
-        cwd: wt,
-        tools: 'edit',
-        startedBySessionId: leader.id,
-      });
-      await vi.waitFor(() => {
-        expect(ctx.starts.length).toBe(before + 1);
-      });
-      const token = ctx.starts[before].runToken as string;
-      expect(token).toMatch(/^[0-9a-f]{64}$/);
-
-      const worker = await open(ctx, {
-        ...launchHeaders(ctx.deckA.id),
-        [AGENT_DECK_WORKSPACE_HEADER]: wt,
-        [AGENT_DECK_RUN_TOKEN_HEADER]: token,
-        [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
-      });
-
-      const denied = await call(ctx, worker, 'list_collection', {});
-      expect(denied.isError).toBe(true);
-      expect(denied.data).toMatchObject({ code: 'PROFILE_DENIED', tool: 'list_collection' });
-      expect(runtimeMode(ctx, worker.id)).toBe('normal');
-      const workerRuntimeId = runtimeSessionId(ctx, worker.id);
-      if (workerRuntimeId) {
-        expect(ctx.store.isSessionStandingAdmin(workerRuntimeId)).toBe(false);
-      }
-
-      hold.release();
-      const finished = await untilTerminal(ctx, leader, launched.runId);
-      expect(finished.effectiveProfile).toBe('edit');
-    } finally {
-      hold.release();
-    }
   });
 
   it('grant session: header is ignored, list_collection answers ADMIN_REQUIRED, session stays normal', async () => {

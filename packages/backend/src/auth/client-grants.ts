@@ -388,7 +388,7 @@ export class ClientGrantStore {
    * owner-approved profile for five minutes. The dispatcher authenticates
    * locally by presenting its issuer identity, which renewal re-checks;
    * the run submitter is recorded on the grant. Runner grants never gain
-   * `start_run`/finalization authority here — the bound profile denies
+   * execution or finalization authority here — the bound profile denies
    * them at the MCP layer.
    */
   issueRunnerGrant(input: IssueRunnerGrantInput): IssuedGrant {

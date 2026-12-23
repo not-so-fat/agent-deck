@@ -19,7 +19,6 @@ import { readUseManifest } from '../playbooks/stub-sync';
 import {
   resolveBindingActiveSource,
   resolveDeckBindingSource,
-  type WorkerSessionIdentity,
 } from '../mcp-session-binding';
 import { executeListCollection, executeManageDeckCard } from './deck-card-ops';
 import { McpToolProfile, profileIncludes } from './profile';
@@ -92,14 +91,10 @@ export type McpToolHost = {
     hasSessionDeckOverride(sessionId: string): boolean;
     /** NOT-537: pinned playbook version for this MCP session, if any. */
     getPlaybookPin?(sessionId: string): PlaybookPin | undefined;
-    /** NOT-539: launch-bound execution workspace for start_run, if the launcher named one. */
-    getExecutionWorkspace?(sessionId: string): string | undefined;
     /** NOT-604: saved deckName of a folder assignment naming a deleted deck, if this unassigned session holds one. */
     getUnassignedMissingDeckName?(sessionId: string): string | undefined;
     /** NOT-606: why the user default deck did not apply, if this unassigned session holds one. */
     getUnassignedDefaultDeckIssue?(sessionId: string): UnassignedDefaultDeckIssue | undefined;
-    /** NOT-669 repair: worker identity of this session, if it is a worker session. */
-    getWorkerSession?(sessionId: string): WorkerSessionIdentity | undefined;
   };
   /**
    * NOT-597: best-effort promotion of an unassigned session whose
@@ -210,9 +205,6 @@ export function registerMcpTools(host: McpToolHost): void {
     return;
   }
   registerRuntimeTools(host);
-  // NOT-1313: start_run/get_run/cancel_run and run_with_credentials are
-  // retired. Fleet execution lives on Runner nodes and Deck executes no
-  // commands; it serves grants, skills, and feedback only.
   if (profileIncludes(host.profile, 'editing')) {
     registerEditingTools(host);
   }
@@ -939,7 +931,7 @@ function registerRuntimeTools(host: McpToolHost): void {
 
   r('get_decks', {
     title: 'Get Decks',
-    description: "Show only this session's active deck (metadata only). This is not a directory of decks: a deck the user names that is not listed here may still exist — reach it with switch_deck by exact name.",
+    description: "Show metadata for the active deck in normal mode or all decks in admin mode. An unlisted deck may still exist. Use switch_deck by exact name to request access.",
     inputSchema: {},
   }, async () => {
     try {

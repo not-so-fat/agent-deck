@@ -175,7 +175,6 @@ export type DashboardAccessSessionFlags = {
   hasRuntimeSession: boolean;
   isUnassigned: boolean;
   isGrant: boolean;
-  isWorker: boolean;
 };
 
 export function checkDashboardAccessEligibility(
@@ -211,12 +210,6 @@ export function checkDashboardAccessEligibility(
         'Dashboard access links are not available to remote-grant sessions. Ask the owner to open the dashboard directly.',
     };
   }
-  if (flags.isWorker) {
-    return {
-      ok: false,
-      reason: 'Dashboard access links are not available to worker sessions.',
-    };
-  }
   return { ok: true };
 }
 
@@ -247,10 +240,6 @@ export async function handleCreateDashboardAccessUrl(host: McpToolHost): Promise
         typeof snapshot.runtimeSessionId === 'string' && snapshot.runtimeSessionId.trim().length > 0,
       isUnassigned: binding.isUnassigned?.(sessionId) ?? true,
       isGrant: binding.isGrantSession?.(sessionId) ?? true,
-      isWorker:
-        typeof binding.getWorkerSession === 'function'
-          ? binding.getWorkerSession(sessionId) != null
-          : true,
     };
     const eligibility = checkDashboardAccessEligibility(flags);
     if (!eligibility.ok) {

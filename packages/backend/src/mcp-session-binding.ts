@@ -4,7 +4,6 @@ import {
   AGENT_DECK_CLIENT_HEADER,
   AGENT_DECK_CORRELATION_HEADER,
   AGENT_DECK_SESSION_HEADER,
-  AGENT_DECK_WORKER_PROFILE_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   normalizeCorrelationId,
   normalizeHostSessionId,
@@ -12,7 +11,7 @@ import {
   type BindingActiveSource,
   type PlaybookPin,
 } from '@agent-deck/shared';
-import type { RunClient, RunToolsProfile } from './agent-run';
+import type { RunToolsProfile } from './agent-run';
 import type { ClientPrincipal } from './auth/client-grants';
 import type { UnassignedDefaultDeckIssue } from './mcp-unassigned';
 
@@ -56,24 +55,6 @@ export type GrantSessionScope = {
   allowedTools?: string[] | null;
 };
 
-/**
- * NOT-669: worker identity bound to one MCP session. The session presented
- * the run's unguessable worker token, so it is that run's worker and every
- * MCP tool call is enforced against the run's effective profile.
- */
-export type WorkerSessionIdentity = {
-  runId: string;
-  profile: RunToolsProfile;
-  client: RunClient;
-  /**
-   * NOT-669 repair round 3: the run record's resolved meta.json path, as the
-   * token lookup found it. Server-side denials are recorded here — never
-   * reconstructed from the run id, which would miss custom-`--log` runs
-   * whose records live outside the runs root.
-   */
-  metaPath: string;
-};
-
 /** NOT-959: deck + normalized workspace an explicit launch deck header bound. */
 export type HeaderRebind = { deckId: string; workspaceRoot: string | undefined };
 
@@ -107,7 +88,7 @@ export class McpSessionBindingStore {
    * Launch-bound execution workspace per MCP session (NOT-539): the host
    * folder the launcher named (workspace header or host env) when it
    * authenticated a launch session. Adopt-once and never moved by
-   * `bind_workspace`, so the agent cannot choose where `start_run` executes.
+   * `bind_workspace`.
    * `null` records a launch that named no workspace (frozen absence).
    */
   private executionWorkspaceByMcp = new Map<string, string | null>();
@@ -167,14 +148,6 @@ export class McpSessionBindingStore {
    * `active_source: "session"`; never consulted for deck, mode, or auth.
    */
   private approvedSessionOverrideByMcp = new Set<string>();
-  /**
-   * NOT-669: worker identity per MCP session. Adopt-once like the
-   * correlation id: the first verified identity sticks for the session
-   * lifetime, so it can never be dropped by omitting the header, replaced
-   * by another token, or bypassed by reconnecting — a reconnect mints a
-   * fresh session that must present its own valid token.
-   */
-  private workerByMcp = new Map<string, WorkerSessionIdentity>();
   /**
    * NOT-959: the deck (and workspace) an explicit launch deck header bound
    * this session to. Only these sessions can be rebuilt from their own
@@ -392,7 +365,6 @@ export class McpSessionBindingStore {
     this.modeByMcp.delete(mcpSessionId);
     this.correlationByMcp.delete(mcpSessionId);
     this.pinByMcp.delete(mcpSessionId);
-    this.workerByMcp.delete(mcpSessionId);
     this.executionWorkspaceByMcp.delete(mcpSessionId);
     this.assignmentByMcp.delete(mcpSessionId);
     this.missingDeckNameByMcp.delete(mcpSessionId);
@@ -538,28 +510,6 @@ export class McpSessionBindingStore {
   }
 
   /**
-   * NOT-669: adopt a verified worker identity. First identity wins; later
-   * calls — same or different — are ignored so the identity bound at
-   * session start can never be dropped or replaced. Returns the stored
-   * identity.
-   */
-  setWorkerSession(mcpSessionId: string, identity: WorkerSessionIdentity): WorkerSessionIdentity {
-    const existing = this.workerByMcp.get(mcpSessionId);
-    if (existing) {
-      return existing;
-    }
-    const stored = { ...identity };
-    this.workerByMcp.set(mcpSessionId, stored);
-    return stored;
-  }
-
-  /** NOT-669: the worker identity bound to this session, if it is a worker session. */
-  getWorkerSession(mcpSessionId: string): WorkerSessionIdentity | undefined {
-    const identity = this.workerByMcp.get(mcpSessionId);
-    return identity ? { ...identity } : undefined;
-  }
-
-  /**
    * NOT-959: snapshot the binding a launch just established from an explicit
    * deck header (callers never use this for a folder pin, user default,
    * grant, or recovered session deck). Recorded from the live binding, so it
@@ -636,7 +586,6 @@ export class McpSessionBindingStore {
     this.correlationByMcp.delete(sessionId);
     this.hostSessionByMcp.delete(sessionId);
     this.pinByMcp.delete(sessionId);
-    this.workerByMcp.delete(sessionId);
     this.executionWorkspaceByMcp.delete(sessionId);
     this.launchByMcp.delete(sessionId);
     this.grantByMcp.delete(sessionId);
@@ -725,13 +674,6 @@ export class McpSessionBindingStore {
       headers[AGENT_DECK_CORRELATION_HEADER] = correlationId;
     }
 
-    // Worker identity marker for daemon-side execution routes
-    // (`run_with_credentials`): derived from the server-side worker session,
-    // never from agent input. Leaders (no worker session) send no marker.
-    const worker = this.getWorkerSession(sessionId);
-    if (worker && (worker.profile === 'readonly' || worker.profile === 'edit')) {
-      headers[AGENT_DECK_WORKER_PROFILE_HEADER] = worker.profile;
-    }
 
     return headers;
   }
