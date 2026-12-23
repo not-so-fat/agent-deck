@@ -21,6 +21,8 @@ export const WORKER_ADMIN_ONLY_MCP_TOOLS: readonly string[] = [
   'manage_deck_card',
   'list_collection',
   'create_deck',
+  // NOT-1408: bound-deck operating-instructions sync is leader-admin only.
+  'set_operating_instructions',
 ];
 
 /**
