@@ -81,8 +81,19 @@ truncated or wrong-path file can never wipe a deck's instructions.
 
 `packages/backend/src/mcp-tools/operating-instructions.http.test.ts` runs
 this exact workflow against a temporary deck and a fixture
-`core/leader/operating-instructions.md`: apply, fresh `get_session_context`
-(including from a new session after reload), idempotent repeat, a changed
-file, and the denial/invalid/missing cases above.
+`core/leader/operating-instructions.md`: the real preflight script
+(spawned; missing, empty, and over-limit sources refuse with exit 2, a
+valid source reports its normalized length and SHA-256, and the limit is
+checked against the shared `OPERATING_INSTRUCTIONS_MAX_LENGTH`), apply,
+fresh `get_session_context` (including from a new session after reload),
+idempotent repeat, a changed file, a live worker-grant session denied
+with `PROFILE_DENIED`, and the unprivileged/invalid/missing cases above.
 `packages/backend/src/routes/decks.operating-instructions.test.ts` covers
 the HTTP write path and on-disk reload.
+
+Run them from `packages/backend`:
+
+```sh
+npx vitest run src/mcp-tools/operating-instructions.http.test.ts src/routes/decks.operating-instructions.test.ts
+npx vitest run src/agent-run/profiles.test.ts src/mcp-tools/worker-tool-partition.test.ts src/store/deck-codec.test.ts
+```

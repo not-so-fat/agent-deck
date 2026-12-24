@@ -10,12 +10,20 @@
  */
 import Database from 'better-sqlite3';
 import Fastify from 'fastify';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { AGENT_DECK_DECK_ID_HEADER, AGENT_DECK_STANDING_ADMIN_HEADER } from '@agent-deck/shared';
+import {
+  AGENT_DECK_DECK_ID_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
+  AGENT_DECK_WORKSPACE_HEADER,
+  OPERATING_INSTRUCTIONS_MAX_LENGTH,
+} from '@agent-deck/shared';
 
 import { isMcpToolDeniedByProfile } from '../agent-run/profiles';
 import { AuditStore } from '../audit/store';
@@ -31,7 +39,12 @@ import { FileStoreWriter } from '../store/writer';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import { PlaybookManager } from '../playbooks/playbook-manager';
-import { callToolMcpResult, openSession, startMcpServer } from './test-harness';
+import { callToolMcpResult, listTools, MCP_ACCEPT, openSession, startMcpServer } from './test-harness';
+
+const PREFLIGHT_SCRIPT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../../scripts/sync-operating-instructions.mjs',
+);
 
 const ADMIN_SECRET = 'not1408-operating-instructions-test-secret-0123456789';
 
@@ -148,6 +161,7 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
     return {
       port: started.port,
       db,
+      grantStore,
       leaderDeck,
       otherDeck,
       storeHome,
@@ -196,6 +210,18 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
     return text;
   }
 
+  /** Spawn the documented preflight script exactly as the leader workflow runs it. */
+  function runPreflight(agentBox: string) {
+    return spawnSync(process.execPath, [PREFLIGHT_SCRIPT, '--agent-box', agentBox], {
+      encoding: 'utf8',
+    });
+  }
+
+  function normalized(text: string): string {
+    if (text === '' || text === '\n') return '';
+    return text.endsWith('\n') ? text : `${text}\n`;
+  }
+
   function writeFixture(agentBox: string, text: string) {
     const sourcePath = path.join(agentBox, 'core', 'leader', 'operating-instructions.md');
     fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
@@ -207,6 +233,15 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
     const agentBox = makeDir('ad-opinstr-agent-box-');
     writeFixture(agentBox, FIXTURE_V1);
     const leader = await openLeaderSession(ctx, agentBox);
+
+    // Step 1 of the documented workflow: the real preflight script passes
+    // and reports the normalized SHA-256 used for verification.
+    const preflight = runPreflight(agentBox);
+    expect(preflight.status, preflight.stderr).toBe(0);
+    expect(preflight.stdout).toContain(`normalized_chars: ${normalized(FIXTURE_V1).length}`);
+    expect(preflight.stdout).toContain(
+      `sha256: ${createHash('sha256').update(normalized(FIXTURE_V1), 'utf8').digest('hex')}`,
+    );
 
     const tools = await call(ctx, leader, 'get_session_context', {});
     expect(tools.data.operatingInstructions).toBe('# Stale leader instructions\n');
@@ -275,6 +310,52 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
     // Worker profiles deny the tool outright (partition classification).
     expect(isMcpToolDeniedByProfile('readonly', 'set_operating_instructions')).toBe(true);
     expect(isMcpToolDeniedByProfile('edit', 'set_operating_instructions')).toBe(true);
+
+    // A live worker-granted session (edit profile — the broader worker
+    // profile) is denied at the transport with PROFILE_DENIED, the tool is
+    // not advertised, and stored instructions do not change.
+    const issued = ctx.grantStore.issueRunnerGrant({
+      label: 'opinstr-worker',
+      defaultDeck: ctx.leaderDeck.id,
+      runId: 'run-opinstr-1',
+      workspaceRoot: agentBox,
+      profile: 'edit',
+      submitter: 'test',
+      issuer: 'test',
+    });
+    const workerHeaders = {
+      authorization: `Bearer ${issued.token}`,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.leaderDeck.id,
+      [AGENT_DECK_WORKSPACE_HEADER]: agentBox,
+    };
+    const workerSessionId = await openSession(ctx.port, nextId(), workerHeaders);
+    const workerToolNames = (await listTools(ctx.port, workerSessionId, nextId(), workerHeaders)).map(
+      (tool) => tool.name,
+    );
+    expect(workerToolNames).not.toContain('set_operating_instructions');
+
+    const workerResponse = await fetch(`http://127.0.0.1:${ctx.port}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: MCP_ACCEPT,
+        authorization: workerHeaders.authorization,
+        'mcp-session-id': workerSessionId,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: nextId(),
+        method: 'tools/call',
+        params: {
+          name: 'set_operating_instructions',
+          arguments: { operatingInstructions: FIXTURE_V2 },
+        },
+      }),
+    });
+    expect(workerResponse.status).toBe(403);
+    const workerBody = (await workerResponse.json()) as { error?: { message?: string } };
+    expect(workerBody.error?.message).toContain('PROFILE_DENIED');
+    expect((await ctx.db.getDeck(ctx.leaderDeck.id))?.operatingInstructions).toBe(FIXTURE_V1);
   });
 
   it('rejects invalid and empty input, and missing source never reaches the tool', async () => {
@@ -296,10 +377,54 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
     expect((await ctx.db.getDeck(ctx.leaderDeck.id))?.operatingInstructions).toBe(FIXTURE_V1);
     expect(ctx.writeCount()).toBe(writesBefore);
 
-    // Missing source: the workflow refuses before any MCP write.
+    // Missing and empty sources: the documented preflight script (spawned
+    // for real) refuses before any MCP write.
     const emptyBox = makeDir('ad-opinstr-empty-box-');
-    expect(() => readSource(emptyBox)).toThrow(/Missing operating instructions source/);
+    let preflight = runPreflight(emptyBox);
+    expect(preflight.status).toBe(2);
+    expect(preflight.stderr).toMatch(/missing operating instructions source/);
+    writeFixture(emptyBox, '  \n\n');
+    preflight = runPreflight(emptyBox);
+    expect(preflight.status).toBe(2);
+    expect(preflight.stderr).toMatch(/empty operating instructions source/);
     expect((await ctx.db.getDeck(ctx.leaderDeck.id))?.operatingInstructions).toBe(FIXTURE_V1);
     expect(ctx.writeCount()).toBe(writesBefore);
+  });
+
+  it('preflight script refuses missing, empty, and over-limit sources and reports SHA for valid ones', () => {
+    const agentBox = makeDir('ad-opinstr-preflight-box-');
+
+    // Missing source file.
+    let result = runPreflight(agentBox);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/missing operating instructions source/);
+
+    // Empty / whitespace-only source.
+    writeFixture(agentBox, '  \n\n');
+    result = runPreflight(agentBox);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/empty operating instructions source/);
+
+    // Valid source: normalized length + SHA-256 over the normalized text.
+    writeFixture(agentBox, FIXTURE_V1);
+    result = runPreflight(agentBox);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`normalized_chars: ${normalized(FIXTURE_V1).length}`);
+    expect(result.stdout).toContain(
+      `sha256: ${createHash('sha256').update(normalized(FIXTURE_V1), 'utf8').digest('hex')}`,
+    );
+
+    // Over the shared bound (bound to OPERATING_INSTRUCTIONS_MAX_LENGTH so
+    // the script's hardcoded mirror cannot drift silently), then exactly
+    // at the bound after normalization.
+    writeFixture(agentBox, 'x'.repeat(OPERATING_INSTRUCTIONS_MAX_LENGTH));
+    result = runPreflight(agentBox);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toMatch(/exceed .* characters after normalization/);
+
+    writeFixture(agentBox, `${'x'.repeat(OPERATING_INSTRUCTIONS_MAX_LENGTH - 1)}\n`);
+    result = runPreflight(agentBox);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`normalized_chars: ${OPERATING_INSTRUCTIONS_MAX_LENGTH}`);
   });
 });
