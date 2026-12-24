@@ -103,6 +103,11 @@ interface DeckIdRequest {
   Params: { id: string };
 }
 
+interface UpdateOperatingInstructionsRequest {
+  Params: { id: string };
+  Body: { operatingInstructions?: unknown };
+}
+
 interface AddServiceToDeckRequest {
   Params: { id: string };
   Body: { serviceId: string; position?: number };
@@ -406,6 +411,114 @@ export async function registerDeckRoutes(
       return reply.status(400).send(response);
     }
   });
+
+  // Update deck operating instructions (NOT-1408)
+  //
+  // The admin write path behind the `set_operating_instructions` MCP tool:
+  // the complete Markdown arrives as data in the request body — the server
+  // never reads a file at a caller-supplied path. Authorization is the
+  // route policy (`requireDeckAdmin`: dashboard or agent-admin) plus the
+  // bound-deck scope below, so an agent-admin may only sync its own bound
+  // deck; the dashboard may target any deck, as with PUT /:id. Validation
+  // and persistence reuse the shared instructions schema and the existing
+  // updateDeck + flushDeckFile dual-write. Repeating the identical
+  // normalized text is a no-op (`changed: false`, no store write).
+  fastify.put<UpdateOperatingInstructionsRequest>(
+    '/:id/operating-instructions',
+    async (request, reply) => {
+      try {
+        const raw = request.body?.operatingInstructions;
+        if (typeof raw !== 'string') {
+          return reply.status(400).send({
+            success: false,
+            error: 'operatingInstructions: must be a string containing the complete Markdown',
+          } satisfies ApiResponse);
+        }
+        if (!raw.trim()) {
+          return reply.status(400).send({
+            success: false,
+            error:
+              'operatingInstructions: must not be empty — refusing to replace stored instructions with an empty source (clear instructions in the dashboard instead)',
+          } satisfies ApiResponse);
+        }
+        const instructionsError = invalidOperatingInstructions(raw);
+        if (instructionsError) {
+          return reply.status(400).send({
+            success: false,
+            error: instructionsError,
+          } satisfies ApiResponse);
+        }
+        const normalized = OperatingInstructionsSchema.parse(raw);
+
+        const deckRef = await resolveDeckRef(fastify.db, request.params.id);
+        if (!deckRef) {
+          const response: ApiResponse = {
+            success: false,
+            error: 'Deck not found',
+          };
+          return reply.status(404).send(response);
+        }
+        await requireBoundDeckScope(request, fastify.db, deckRef.id);
+
+        if ((deckRef.operatingInstructions ?? '') === normalized) {
+          const response: ApiResponse<{
+            id: string;
+            name: string;
+            operatingInstructions: string;
+            changed: false;
+          }> = {
+            success: true,
+            data: {
+              id: deckRef.id,
+              name: deckRef.name,
+              operatingInstructions: normalized,
+              changed: false,
+            },
+          };
+          return reply.send(response);
+        }
+
+        const deck = await fastify.db.updateDeck(deckRef.id, {
+          operatingInstructions: normalized,
+        });
+        if (!deck) {
+          const response: ApiResponse = {
+            success: false,
+            error: 'Deck not found',
+          };
+          return reply.status(404).send(response);
+        }
+
+        await flushDeckFile(fastify.db, deck.id, storeWriter);
+
+        const response: ApiResponse<{
+          id: string;
+          name: string;
+          operatingInstructions: string;
+          changed: true;
+        }> = {
+          success: true,
+          data: {
+            id: deck.id,
+            name: deck.name,
+            operatingInstructions: deck.operatingInstructions,
+            changed: true,
+          },
+        };
+
+        return reply.send(response);
+      } catch (error) {
+        const scoped = boundDeckScopeResponse(error);
+        const response: ApiResponse = {
+          success: false,
+          error: scoped.message,
+          ...(scoped.error_code ? { error_code: scoped.error_code } : {}),
+        };
+
+        return reply.status(scoped.status).send(response);
+      }
+    },
+  );
 
   // Delete deck
   fastify.delete<DeckIdRequest>('/:id', async (request, reply) => {
