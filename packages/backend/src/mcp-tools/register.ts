@@ -133,6 +133,19 @@ export type McpToolHost = {
   };
   toolResult(data: unknown): { content: Array<{ type: 'text'; text: string }> };
   toolError(error: unknown): { content: Array<{ type: 'text'; text: string }> };
+  /**
+   * NOT-1428: agent-key (standing grant) store access for the admin-only
+   * `issue_key` / `revoke_key` / `list_keys` tools. Absent on unit-test
+   * hosts that predate the tools; production hosts resolve the shared
+   * store the MCP bearer auth already uses.
+   */
+  getGrantStore?: () => import('../auth/client-grants').ClientGrantStore | null;
+  /**
+   * NOT-1428: append the same grant audit events the `/api/agent-grants`
+   * owner API writes (`grant.created` / `grant.revoked`, actor `owner`,
+   * target = grant id only — never a key value or label-bearing payload).
+   */
+  recordGrantAudit?: (event: 'grant.created' | 'grant.revoked', targetId: string) => void;
 };
 
 const cardTypeSchema = z.enum(['service', 'credential', 'playbook']);
@@ -1479,6 +1492,153 @@ function registerEditingTools(host: McpToolHost): void {
       return host.toolError(error);
     }
   });
+
+  // NOT-1428: admin sessions issue, revoke and list standing agent keys
+  // (client grants) through the same store functions and audit events as
+  // the dashboard-only `/api/agent-grants` API. Every handler runs
+  // `requireMcpAdmin` first, so a normal session and a key-connected
+  // session (mode `normal`) get ADMIN_REQUIRED and nothing changes.
+  r('issue_key', {
+    title: 'Issue Key',
+    description:
+      'Admin-only: issue a new Agent Deck key for one or more decks (deck UUIDs or exact deck names) under the given label; the first deck becomes the key\'s default deck. The key is shown once in this response only — pass it straight to whatever holds keys for workers (for example your launcher\'s credential store); never write it into notes, files, playbooks, or commits.',
+    inputSchema: {
+      decks: z.array(z.string().min(1)).min(1),
+      label: z.string().min(1),
+    },
+  }, async (input) => handleIssueKey(host, input));
+
+  r('revoke_key', {
+    title: 'Revoke Key',
+    description:
+      'Admin-only: revoke a key by id. The key fails closed at its next request; there is no un-revoke — issue a new key instead.',
+    inputSchema: {
+      id: z.string().optional(),
+      key_id: z.string().optional(),
+    },
+  }, async (input) => handleRevokeKey(host, input));
+
+  r('list_keys', {
+    title: 'List Keys',
+    description:
+      'Admin-only: list every key with its id, label, deck UUIDs, created time, and revoked state. Never returns a key value.',
+    inputSchema: {},
+  }, async () => handleListKeys(host));
+}
+
+/**
+ * NOT-1428: resolve every deck ref before minting anything, so a bad ref
+ * creates nothing. `fetchDeck` resolves UUIDs and exact names through the
+ * same backend deck route the owner API uses; an admin session may read
+ * any deck, so resolution is not bound-deck scoped.
+ */
+async function handleIssueKey(
+  host: McpToolHost,
+  input: { decks?: unknown; label?: unknown },
+) {
+  const denied = await requireMcpAdmin(host);
+  if (denied) return denied;
+  const store = host.getGrantStore?.();
+  if (!store) {
+    return host.toolError(new Error('Internal: grant store not available'));
+  }
+  const label = typeof input?.label === 'string' ? input.label.trim() : '';
+  if (!label) {
+    return host.toolError(new Error('label required'));
+  }
+  const refs = input?.decks;
+  if (
+    !Array.isArray(refs) ||
+    refs.length === 0 ||
+    refs.some((ref) => typeof ref !== 'string' || !ref.trim())
+  ) {
+    return host.toolError(
+      new Error('decks must be a non-empty list of deck ids or exact deck names'),
+    );
+  }
+  const resolved: string[] = [];
+  for (const ref of refs as string[]) {
+    let deck: { id: string };
+    try {
+      deck = await host.fetchDeck(ref.trim());
+    } catch {
+      return host.toolError(new Error(`deck not found: ${ref.trim()}`));
+    }
+    if (!resolved.includes(deck.id)) {
+      resolved.push(deck.id);
+    }
+  }
+  const issued = store.issueGrant({
+    label,
+    defaultDeck: resolved[0],
+    allowedDecks: resolved,
+  });
+  host.recordGrantAudit?.('grant.created', issued.grant.id);
+  return host.toolResult({
+    key: issued.token,
+    id: issued.grant.id,
+    label: issued.grant.label,
+    decks: issued.grant.allowedDecks,
+    defaultDeck: issued.grant.defaultDeck,
+    createdAt: issued.grant.createdAt,
+  });
+}
+
+async function handleRevokeKey(
+  host: McpToolHost,
+  input: { id?: unknown; key_id?: unknown },
+) {
+  const denied = await requireMcpAdmin(host);
+  if (denied) return denied;
+  const store = host.getGrantStore?.();
+  if (!store) {
+    return host.toolError(new Error('Internal: grant store not available'));
+  }
+  const rawId = (input?.id ?? input?.key_id) as unknown;
+  const id = typeof rawId === 'string' ? rawId.trim() : '';
+  if (!id) {
+    return host.toolError(new Error('id required'));
+  }
+  const existing = store.getGrant(id);
+  if (!existing) {
+    return host.toolError(new Error(`key not found: ${id}`));
+  }
+  let revokedAt = existing.revokedAt;
+  if (!existing.revokedAt) {
+    store.revokeGrant(id);
+    host.recordGrantAudit?.('grant.revoked', id);
+    revokedAt = store.getGrant(id)?.revokedAt ?? null;
+  }
+  return host.toolResult({
+    id: existing.id,
+    label: existing.label,
+    decks: existing.allowedDecks,
+    revoked: true,
+    revokedAt,
+  });
+}
+
+async function handleListKeys(host: McpToolHost) {
+  const denied = await requireMcpAdmin(host);
+  if (denied) return denied;
+  const store = host.getGrantStore?.();
+  if (!store) {
+    return host.toolError(new Error('Internal: grant store not available'));
+  }
+  // Explicit field mapping: ids and labels only, never a key value or a
+  // verifier — the same metadata-only posture as GET /api/agent-grants.
+  const keys = store.listGrants().map((grant) => ({
+    id: grant.id,
+    label: grant.label,
+    decks: grant.allowedDecks,
+    defaultDeck: grant.defaultDeck,
+    createdAt: grant.createdAt,
+    expiresAt: grant.expiresAt,
+    revokedAt: grant.revokedAt,
+    revoked: grant.revokedAt !== null,
+    lastUsedAt: grant.lastUsedAt,
+  }));
+  return host.toolResult({ keys });
 }
 
 function registerLegacyTools(host: McpToolHost): void {

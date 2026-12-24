@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- NOT-1428: admin sessions can issue, revoke, and list standing agent keys with the MCP tools `issue_key`, `revoke_key`, and `list_keys`. `issue_key` takes one or more decks (UUIDs or exact names) and a label and shows the key (`adg_...`) once; `list_keys` never returns a key value. All three require an agent-admin session — non-admin and key-connected sessions get `ADMIN_REQUIRED` — and they write the same grant audit events as the dashboard `/api/agent-grants` API, which is unchanged.
+
 ## 4.0.0 — 2026-12-23
 
 Retire per-run grants and port 2211; worker-decks --json with deck IDs

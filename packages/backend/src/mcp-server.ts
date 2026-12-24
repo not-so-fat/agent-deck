@@ -1585,6 +1585,19 @@ export class AgentDeckMCPServer {
       backendUrl: this.backendUrl,
       toolResult: (data) => this.toolResult(data),
       toolError: (error) => this.toolError(error),
+      // NOT-1428: admin key tools share the MCP server's grant store (the
+      // injected one in tests; the shared backend database file otherwise)
+      // and write the same audit events as `/api/agent-grants`.
+      getGrantStore: () => this.getGrantStore(),
+      recordGrantAudit: (event, targetId) => {
+        this.getAuditStore()?.append({
+          actor: 'owner',
+          event,
+          targetId,
+          outcome: 'succeeded',
+          reasonCode: null,
+        });
+      },
       tryPromoteUnassignedSession: (id) => this.tryPromoteUnassignedSession(id),
       // NOT-213: host-native approval form for this session. Capability
       // detection reads the capabilities the client reported at initialize;
