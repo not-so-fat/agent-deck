@@ -558,9 +558,11 @@ describe('MCP launch-selected deck (NOT-105)', () => {
   // Standalone from the valid-name test above (NOT-1378 repair): every
   // assertion here is reachable without a successful name resolution, so
   // this test reaches the unknown/ambiguous/headerless behaviour on its
-  // own. Pre-fix these already failed closed (id-only lookup → 404/401)
-  // and headerless was untouched, so this is a regression guard against
+  // own. These already failed closed before NOT-1411 (id-only lookup →
+  // 401) and headerless was untouched, so this is a regression guard against
   // a default-fallback or first-match implementation, not red-first proof.
+  // NOT-1411: an unknown or ambiguous launch deck now answers 404 (the
+  // backend's Deck-not-found) with no OAuth challenge, instead of 401.
   it('unknown or ambiguous deck name fails closed without default fallback; headerless binds the default deck', async () => {
     const { backendUrl, db, deckAlpha, deckBeta } = await buildListeningBackend();
     const started = await startMcpServer(backendUrl, 'standard');
@@ -574,9 +576,12 @@ describe('MCP launch-selected deck (NOT-105)', () => {
     const unknown = await postInitialize(started.port, 1, 'vitest', {
       [AGENT_DECK_DECK_ID_HEADER]: 'no-such-deck',
     });
-    expect(unknown.status).toBe(401);
+    expect(unknown.status).toBe(404);
     expect(unknown.headers.get('mcp-session-id')).toBeNull();
-    await unknown.arrayBuffer();
+    expect(unknown.headers.get('www-authenticate')).toBeNull();
+    const unknownBody = (await unknown.json()) as { error?: { message?: string } };
+    expect(unknownBody.error?.message ?? '').toContain('LAUNCH_DECK_INVALID');
+    expect(unknownBody.error?.message ?? '').toContain('Deck not found');
 
     // A name matching two decks case-insensitively is ambiguous → fails
     // closed the same way, never a first-match bind.
@@ -584,9 +589,11 @@ describe('MCP launch-selected deck (NOT-105)', () => {
     const ambiguous = await postInitialize(started.port, 2, 'vitest', {
       [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.name,
     });
-    expect(ambiguous.status).toBe(401);
+    expect(ambiguous.status).toBe(404);
     expect(ambiguous.headers.get('mcp-session-id')).toBeNull();
-    await ambiguous.arrayBuffer();
+    expect(ambiguous.headers.get('www-authenticate')).toBeNull();
+    const ambiguousBody = (await ambiguous.json()) as { error?: { message?: string } };
+    expect(ambiguousBody.error?.message ?? '').toContain('LAUNCH_DECK_INVALID');
 
     // Headerless behaviour is unchanged: no deck header (workspace only)
     // still binds the user default deck.
