@@ -23,6 +23,7 @@ import {
   readHttpWorkspaceHeader,
   resolveConfigPath,
   spliceManagedJsonEntry,
+  windowsAclProvesOwnerOnly,
   writeJsonFile,
 } from './mcp-config';
 import { compareSemver } from './upgrade';
@@ -1043,4 +1044,50 @@ describe('NOT-1427 repair: Windows literal-secret gate', () => {
       }
     },
   );
+
+  // NOT-1427 repair round 4: owner/broad matching is by ACE principal
+  // (the token before `:(`), never a substring scan — the echoed file
+  // path line (`C:\Users\alice\...`) contains the username but grants
+  // nothing, and a different principal (`alice2`) is not the owner.
+  it('does not let the echoed file-path line satisfy the owner check', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    BUILTIN\\Users:(I)(R)',
+      '    NT AUTHORITY\\SYSTEM:(I)(F)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  it('proves owner-only when the owner ACE principal is present and no broad principal is', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    DESKTOP-1\\alice:(F)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(true);
+  });
+
+  it('refuses when a broad principal retains an ACE alongside the owner', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    DESKTOP-1\\alice:(F)',
+      '    Everyone:(I)(R)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  it('does not count a merely similar principal (alice2) as the owner (alice)', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    DESKTOP-1\\alice2:(F)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
 });

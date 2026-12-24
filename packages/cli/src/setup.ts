@@ -428,7 +428,15 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
       return 1;
     }
     if (!added.ok) {
-      console.warn(`Claude CLI failed (${added.error ?? 'unknown error'}) — wrote ${claudeConfigPath} instead`);
+      // NOT-1427 repair round 4: an 'already exists' CLI failure is the
+      // expected re-run outcome when the CLI's registration is visible
+      // to it but not to the file probe above — the file merge below is
+      // authoritative and already wrote the entry, so do not warn
+      // 'Claude CLI failed' for it.
+      const alreadyExists = /already exists/i.test(added.error ?? '');
+      if (!alreadyExists) {
+        console.warn(`Claude CLI failed (${added.error ?? 'unknown error'}) — wrote ${claudeConfigPath} instead`);
+      }
     }
     const target = scope === 'project' ? '.mcp.json' : '~/.claude.json';
     if (scope === 'project') {

@@ -1145,4 +1145,45 @@ describe('NOT-1427 per-folder standing-admin entries', () => {
       else process.env.AGENT_DECK_HOME = previousHome;
     }
   });
+
+  it('NOT-1427 repair round 4: when git cannot verify tracked state, the literal is refused fail-closed', async () => {
+    const SECRET = 'not1427-use-corruptindex-secret-0123456789';
+    const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
+    // Corrupt the index: `git ls-files` exits 128 (not 0 tracked / 1
+    // untracked), so tracked state is unverifiable. The old guard treated
+    // any nonzero exit as untracked and wrote the literal.
+    fs.writeFileSync(path.join(workspace, '.git', 'index'), 'garbage-not-an-index');
+    const claudePath = path.join(workspace, '.mcp.json');
+    const deckHome = path.join(makeWorkspace(), '.agent-deck');
+    fs.mkdirSync(deckHome, { recursive: true });
+    fs.writeFileSync(path.join(deckHome, 'admin-secret'), `${SECRET}\n`, { mode: 0o600 });
+    const previousHome = process.env.AGENT_DECK_HOME;
+    process.env.AGENT_DECK_HOME = deckHome;
+    createCollectionAdminMock.mockImplementation(defaultCollectionAdmin);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const parsed = parseUseArgs(['dev', '--client', 'claude']);
+      expect('error' in parsed).toBe(false);
+      if ('error' in parsed) {
+        return;
+      }
+      const result = await runUse({ ...parsed, workspaceRoot: workspace });
+      expect('error' in result).toBe(false);
+      const text = fs.readFileSync(claudePath, 'utf8');
+      expect(text).not.toContain(SECRET);
+      const written = JSON.parse(text) as { mcpServers: Record<string, { headers?: unknown }> };
+      expect(written.mcpServers['agent-deck']?.headers).toEqual({
+        'x-agent-deck-workspace': workspace,
+      });
+      const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
+      expect(shown).toContain(claudePath);
+      expect(shown).toContain('could not verify');
+      expect(shown).not.toContain(SECRET);
+    } finally {
+      if (previousHome === undefined) delete process.env.AGENT_DECK_HOME;
+      else process.env.AGENT_DECK_HOME = previousHome;
+    }
+  });
 });

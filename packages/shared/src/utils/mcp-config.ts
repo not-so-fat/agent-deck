@@ -474,6 +474,58 @@ function currentWindowsUsername(): string | undefined {
 }
 
 /**
+ * Pure owner-only verdict over `icacls <file>` output (NOT-1427 repair
+ * round 4): true only when an ACE line grants the current user and no
+ * ACE line grants a broad principal. Matching is by ACE *principal* —
+ * the token before `:(` on lines containing `:(` — never a substring
+ * scan of the whole output: the first line echoes the file path
+ * (e.g. `C:\Users\alice\...`), which contains the username but grants
+ * nothing, and a merely similar principal (`alice2`) is not the owner
+ * (`alice`). Broad principals are matched exactly (name or SID).
+ */
+export function windowsAclProvesOwnerOnly(aclOutput: string, username: string): boolean {
+  const broadPrincipals = new Set([
+    'everyone',
+    's-1-1-0',
+    'builtin\\users',
+    's-1-5-32-545',
+    'nt authority\\authenticated users',
+    'authenticated users',
+    's-1-5-11',
+  ]);
+  const bareName = username.split('\\').pop() ?? username;
+  const ownerNames = new Set([username.toLowerCase(), bareName.toLowerCase()]);
+  let ownerPresent = false;
+  for (const line of aclOutput.split(/\r?\n/)) {
+    const aceAt = line.indexOf(':(');
+    if (aceAt < 0) {
+      continue;
+    }
+    // ACE lines are indented continuations (`    DOMAIN\user:(F)`), so
+    // the trimmed text before `:(` is the principal. It may itself
+    // contain a space (`NT AUTHORITY\Authenticated Users`), and in
+    // single-line listings it may be preceded by the file path — match
+    // both the whole text and its last whitespace token, exactly.
+    const before = line.slice(0, aceAt).trim().toLowerCase();
+    if (!before) {
+      continue;
+    }
+    const candidates = [before, before.split(/\s+/).pop() ?? before];
+    if (candidates.some((principal) => broadPrincipals.has(principal))) {
+      return false;
+    }
+    const ownerPresentForLine = candidates.some((principal) => {
+      const principalBare = principal.split('\\').pop() ?? principal;
+      return ownerNames.has(principal) || ownerNames.has(principalBare);
+    });
+    if (ownerPresentForLine) {
+      ownerPresent = true;
+    }
+  }
+  return ownerPresent;
+}
+
+/**
  * Windows ACL equivalent of mode 600: remove inherited/group ACEs and
  * grant the current user full control, then verify via `icacls` that no
  * broad principal (Everyone, BUILTIN\Users, Authenticated Users) retains
@@ -498,30 +550,7 @@ function tightenWindowsAclToOwner(filePath: string): boolean {
   if (listed.error || listed.status !== 0 || typeof listed.stdout !== 'string') {
     return false;
   }
-  const aclLines = listed.stdout
-    .split(/\r?\n/)
-    .filter((line) => line.trim() !== '' && !line.startsWith('Successfully processed'));
-  // ACE lines only: they carry `:(...)`. The first output line echoes the
-  // file path itself (e.g. C:\Users\alice\...), which contains the username
-  // but grants nothing — scanning it would make the owner check vacuous.
-  const aceLines = aclLines.filter((line) => line.includes(':('));
-  const broadPrincipals = [
-    'everyone',
-    'builtin\\users',
-    'nt authority\\authenticated users',
-    'authenticated users',
-  ];
-  const hasBroadAccess = aceLines.some((line) =>
-    broadPrincipals.some((principal) => line.toLowerCase().includes(principal)),
-  );
-  if (hasBroadAccess) {
-    return false;
-  }
-  const bareName = username.split('\\').pop() ?? username;
-  return (
-    aceLines.some((line) => line.toLowerCase().includes(username.toLowerCase())) ||
-    aceLines.some((line) => line.toLowerCase().includes(bareName.toLowerCase()))
-  );
+  return windowsAclProvesOwnerOnly(listed.stdout, username);
 }
 
 /**
@@ -1505,7 +1534,11 @@ function gitToplevelFor(dir: string): string | undefined {
  * literal. When the file is already tracked (`git ls-files`), the literal
  * is refused: the presentation downgrades to the headerless shape with a
  * warning naming the file and the fix (`git rm --cached <path>`, then
- * re-run). Outside a git work tree — or for non-literal presentations —
+ * re-run). The guard fails closed (NOT-1427 repair round 4): when
+ * `git ls-files` cannot prove the file untracked (any exit other than
+ * 0/1), or the exclude pattern cannot be added and verified in
+ * `.git/info/exclude`, the literal is likewise refused with a warning.
+ * Outside a git work tree — or for non-literal presentations —
  * the presentation is returned unchanged. The secret value is never in
  * the warning.
  */
@@ -1528,16 +1561,36 @@ export function guardLiteralStandingAdminAgainstGit(
     return presentation;
   }
   const relPosix = rel.split(path.sep).join('/');
-  let tracked = false;
+  // Escape gitignore glob metacharacters so the anchored pattern names
+  // exactly this path (a folder named e.g. `a[b]` is literal, not a
+  // character class).
+  const excludePattern = `/${relPosix.replace(/\\/g, '\\\\').replace(/[*?[]/g, '\\$&')}`;
+  let tracked: boolean;
   try {
     const result = spawnSync(
       'git',
       ['-C', toplevel, 'ls-files', '--error-unmatch', '--', relPosix],
       { encoding: 'utf8', env: gitChildEnv() },
     );
+    // `git ls-files --error-unmatch` exits 0 (tracked) or 1 (untracked);
+    // any other outcome (128 on a corrupt index, spawn failure) means
+    // tracked state is unverifiable — fail closed rather than guess
+    // "untracked" and write the literal where it could be committed
+    // (NOT-1427 repair round 4).
+    if (result.error || (result.status !== 0 && result.status !== 1)) {
+      console.warn(
+        `Refusing to write the agent-deck admin secret into ${displayPath}: could not verify whether it is git-tracked (git ls-files failed). Wrote the headerless entry instead. ` +
+          `Fix: run \`git ls-files\` inside the repo (repairing a corrupt index if reported), then re-run setup/use.`,
+      );
+      return undefined;
+    }
     tracked = result.status === 0;
   } catch {
-    tracked = false;
+    console.warn(
+      `Refusing to write the agent-deck admin secret into ${displayPath}: could not verify whether it is git-tracked. Wrote the headerless entry instead. ` +
+        `Fix: check the repository state inside the repo, then re-run setup/use.`,
+    );
+    return undefined;
   }
   if (tracked) {
     console.warn(
@@ -1546,8 +1599,45 @@ export function guardLiteralStandingAdminAgainstGit(
     );
     return undefined;
   }
-  ensureGitExcluded(toplevel, [`/${relPosix}`]);
+  try {
+    ensureGitExcluded(toplevel, [excludePattern]);
+  } catch {
+    console.warn(
+      `Refusing to write the agent-deck admin secret into ${displayPath}: could not add ${excludePattern} to .git/info/exclude, so the literal could be committed. Wrote the headerless entry instead. ` +
+        `Fix: add ${excludePattern} to ${path.join(toplevel, '.git', 'info', 'exclude')}, then re-run setup/use.`,
+    );
+    return undefined;
+  }
+  // Verify the exclude actually landed: ensureGitExcluded silently
+  // no-ops when its own git probe fails, which would leave the literal
+  // committable. Only a verified pattern lets the literal through.
+  if (!gitExcludeContains(toplevel, excludePattern)) {
+    console.warn(
+      `Refusing to write the agent-deck admin secret into ${displayPath}: ${excludePattern} is not present in .git/info/exclude, so the literal could be committed. Wrote the headerless entry instead. ` +
+        `Fix: add ${excludePattern} to .git/info/exclude, then re-run setup/use.`,
+    );
+    return undefined;
+  }
   return presentation;
+}
+
+/** True when `.git/info/exclude` in `toplevel` carries `pattern` as a line. */
+function gitExcludeContains(toplevel: string, pattern: string): boolean {
+  try {
+    const result = spawnSync('git', ['-C', toplevel, 'rev-parse', '--git-path', 'info/exclude'], {
+      encoding: 'utf8',
+      env: gitChildEnv(),
+    });
+    if (result.status !== 0 || typeof result.stdout !== 'string' || !result.stdout.trim()) {
+      return false;
+    }
+    const excludeRel = result.stdout.trim();
+    const excludePath = path.isAbsolute(excludeRel) ? excludeRel : path.resolve(toplevel, excludeRel);
+    const existing = fs.readFileSync(excludePath, 'utf8');
+    return existing.split(/\r?\n/).some((line) => line.trim() === pattern);
+  } catch {
+    return false;
+  }
 }
 
 /**
