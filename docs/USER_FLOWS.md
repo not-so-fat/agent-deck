@@ -126,6 +126,7 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 | 2 | For OAuth services, click **Connect** and finish in the browser | Card health turns healthy |
 | 3 | Drag the card onto the deck | Agents on that deck see the service via `call_service_tool` |
 | 4 | For scripts, run the command through `agent-deck exec` ([Decks and cards](./ARCHITECTURE.md#decks-and-cards)) | Command runs with the key injected, no `.env` |
+| 5 | Open the dashboard **Grants** page (`/grants`) to create or revoke a remote agent grant (key) for chosen decks | The Grants page is available in every mode — hosted and local. Creating a grant shows the one-time bearer once; revoking a grant marks it revoked and stops it working immediately |
 
 - **Success:** the agent calls the service with no key in chat or repo.
 - **Common failures:** unhealthy service (card health shows it; see [SETUP.md](./SETUP.md) troubleshooting); deleting a card a playbook depends on warns.

@@ -65,7 +65,7 @@ export default function AuditPage() {
 
   if (contextLoading) return <PageMessage message="Loading audit history…" />;
   if (contextError) return <PageMessage message="Owner sign-in is required to view audit history." isError />;
-  if (!hosted) return <PageMessage message="Audit history is available in hosted mode only." />;
+  if (!hosted) return <PageMessage message="Audit history is hosted-mode only." />;
 
   return (
     <div className="flex min-h-dvh flex-col bg-gray-950 text-gray-100">
