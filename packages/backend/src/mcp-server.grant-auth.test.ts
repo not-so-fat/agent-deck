@@ -644,7 +644,10 @@ describe('MCP remote grant authorization (NOT-318)', () => {
 
   it('NOT-1393: retired per-run runner grants never authenticate; standing grants still bind and serve', async () => {
     const { server, grantStore, db } = buildServer();
-    stubBackend();
+    // The stubbed backend resolves a presented deck name to its canonical
+    // UUID, mirroring resolveDeckRef in the real connect-deck route.
+    const deckBUuid = randomUUID();
+    stubBackend((requested) => (requested === 'deck-b' ? deckBUuid : requested));
     const { established, delivered } = fakeTransport(
       server as McpServerInternals & { [k: string]: unknown },
     );
@@ -697,7 +700,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     const standing = grantStore.issueGrant({
       label: 'standing',
       defaultDeck: 'deck-a',
-      allowedDecks: ['deck-a', 'deck-b'],
+      allowedDecks: ['deck-a', 'deck-b', deckBUuid],
     });
     expect(JSON.stringify(standing.grant)).not.toContain(standing.token);
     expect(JSON.stringify(standing.grant)).not.toContain(parseGrantToken(standing.token)!.secret);
@@ -716,5 +719,38 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       { ...auth, 'mcp-session-id': established[0] },
     );
     expect(delivered).toHaveLength(1);
+
+    // Normal deck bindings still reach authorized assets without admin
+    // elevation: the same standing grant binds by deck name (resolved to
+    // the canonical UUID deck) and by UUID header, and serves tools on
+    // both bindings.
+    const serveOn = async (sessionId: string, headers: Record<string, string>) => {
+      await postMcp(
+        server,
+        {
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'get_playbook', arguments: { playbook_id: 'pb-1' } },
+        },
+        { ...headers, 'mcp-session-id': sessionId },
+      );
+    };
+
+    const byNameHeaders = { ...auth, [AGENT_DECK_DECK_ID_HEADER]: 'deck-b' };
+    await postMcp(server, initializeBody(2), byNameHeaders);
+    expect(established).toHaveLength(2);
+    expect(server.sessionBinding.getBinding(established[1]).deckId).toBe(deckBUuid);
+    expect(server.sessionBinding.getGrantScope(established[1])?.grantId).toBe(standing.grant.id);
+    await serveOn(established[1], byNameHeaders);
+    expect(delivered).toHaveLength(2);
+
+    const byUuidHeaders = { ...auth, [AGENT_DECK_DECK_ID_HEADER]: deckBUuid };
+    await postMcp(server, initializeBody(3), byUuidHeaders);
+    expect(established).toHaveLength(3);
+    expect(server.sessionBinding.getBinding(established[2]).deckId).toBe(deckBUuid);
+    expect(server.sessionBinding.getGrantScope(established[2])?.grantId).toBe(standing.grant.id);
+    await serveOn(established[2], byUuidHeaders);
+    expect(delivered).toHaveLength(3);
   });
 });
