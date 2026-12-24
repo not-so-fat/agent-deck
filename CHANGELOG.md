@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- NOT-1428: admin sessions can issue, revoke, and list standing agent keys with the MCP tools `issue_key`, `revoke_key`, and `list_keys`. `issue_key` takes one or more decks (UUIDs or exact names) and a label and shows the key (`adg_...`) once; `list_keys` never returns a key value. All three require an agent-admin session — non-admin and key-connected sessions get `ADMIN_REQUIRED` — and they write the same grant audit events as the dashboard `/api/agent-grants` API, which is unchanged. `revoke_key` also revokes the key's runtime sessions, matching `POST /api/agent-grants/:id/revoke`.
 - NOT-1429: Show the Grants page in every mode. The dashboard Grants page (`/grants`) and its home-page link are now available in local mode as well as hosted mode: list keys (agent grants), create a key with a one-time bearer display, and revoke a key. Hosted mode renders exactly as before.
 
 ## 4.0.0 — 2026-12-23

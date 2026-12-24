@@ -57,6 +57,8 @@ The tables below use the same **transport credential** columns as the representa
 
 Forged `x-agent-deck-client: dashboard` without a dashboard principal: **403** `DASHBOARD_REQUIRED` (`auth-matrix.test.ts` §8).
 
+MCP admin key tools (NOT-1428) are not HTTP routes: `issue_key`, `revoke_key`, and `list_keys` run inside the MCP server against the same grant store and write the same `grant.created` / `grant.revoked` audit events as `/api/agent-grants`, but they are gated by `requireMcpAdmin` (agent-admin mode) rather than the dashboard principal. A normal session and a session connected with a key both answer `ADMIN_REQUIRED` and change nothing; the HTTP `/api/agent-grants` routes above stay `requireDashboard` and unchanged.
+
 ## CSRF and hosted same-origin
 
 | Control | Applies to | Behavior | Tests |
