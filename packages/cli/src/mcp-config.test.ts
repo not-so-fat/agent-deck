@@ -19,8 +19,12 @@ import {
   mergeCodexTomlConfig,
   mergeMcpServerConfig,
   mergeMuseServerConfig,
+  prepareUserOnlyConfigFile,
   readHttpWorkspaceHeader,
   resolveConfigPath,
+  spliceManagedJsonEntry,
+  windowsAclProvesOwnerOnly,
+  writeJsonFile,
 } from './mcp-config';
 import { compareSemver } from './upgrade';
 
@@ -912,5 +916,209 @@ describe('NOT-566 codexTomlHasLauncherEntry', () => {
       ),
     ).toBe(false);
     expect(codexTomlHasLauncherEntry('')).toBe(false);
+  });
+});
+
+describe('NOT-1427 repair: byte-preserving managed JSON splice', () => {
+  const entry = { type: 'http', url: 'http://127.0.0.1:1110/mcp', headers: { 'x-agent-deck-standing-admin': 's'.repeat(40) } };
+
+  it('replaces only the agent-deck value; compact unrelated bytes survive exactly', () => {
+    const original =
+      '{"theme":"dark","mcpServers":{"memory":{"command":"npx","args":["-y","caf\\u00e9"]},"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}}}\n';
+    const next = mergeMcpServerConfig(JSON.parse(original) as Record<string, unknown>, entry);
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(spliced).not.toBeNull();
+    expect(spliced!.slice(0, spliced!.indexOf('"agent-deck"'))).toBe(
+      original.slice(0, original.indexOf('"agent-deck"')),
+    );
+    expect(JSON.parse(spliced!)).toEqual(next);
+    // Idempotent: splicing the same entry again changes nothing.
+    expect(spliceManagedJsonEntry(spliced!, next)).toBe(spliced);
+  });
+
+  it('inserts agent-deck into existing servers and schema_version at the root', () => {
+    const original = '{\n  "theme": "dark",\n  "mcpServers": {\n    "memory": {"command": "npx"}\n  }\n}\n';
+    const next = {
+      theme: 'dark',
+      schema_version: 1,
+      mcpServers: { memory: { command: 'npx' }, 'agent-deck': entry },
+    };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(spliced).not.toBeNull();
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced).toContain('"memory": {"command": "npx"}');
+    expect(spliceManagedJsonEntry(spliced!, next)).toBe(spliced);
+  });
+
+  it('inserts mcpServers into a root without one', () => {
+    const original = '{"theme":"dark"}\n';
+    const next = { theme: 'dark', mcpServers: { 'agent-deck': entry } };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced!.startsWith('{"theme":"dark"')).toBe(true);
+  });
+
+  it('removes only the agent-deck entry', () => {
+    const original =
+      '{"mcpServers":{"memory":{"command":"npx"},"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}}}\n';
+    const next = { mcpServers: { memory: { command: 'npx' } } };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced).toContain('{"command":"npx"}');
+  });
+
+  it('falls back (null) when anything unmanaged differs', () => {
+    const original = '{"theme":"dark","mcpServers":{"agent-deck":{"url":"http://x/mcp"}}}';
+    const next = { theme: 'light', mcpServers: { 'agent-deck': entry } };
+    expect(spliceManagedJsonEntry(original, next)).toBeNull();
+  });
+
+  it('splices a statusLine change (setup installs it in the same file) without reformatting', () => {
+    const original =
+      '{"mcpServers":{"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}},"other":[1,2,  3]}\n';
+    const next = {
+      mcpServers: { 'agent-deck': entry },
+      other: [1, 2, 3],
+      statusLine: { type: 'command', command: '/bin/agent-deck statusline' },
+    };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(spliced).not.toBeNull();
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced).toContain('"other":[1,2,  3]');
+    expect(spliceManagedJsonEntry(spliced!, next)).toBe(spliced);
+  });
+
+  it('writeJsonFile preserves unrelated bytes through the public writer', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-splice-'));
+    try {
+      const filePath = path.join(dir, 'mcp.json');
+      const original =
+        '{"mcpServers":{"memory":{"command":"npx","args":["-y","caf\\u00e9"]},"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}}}\n';
+      fs.writeFileSync(filePath, original);
+      writeJsonFile(filePath, mergeMcpServerConfig(JSON.parse(original), entry));
+      const written = fs.readFileSync(filePath, 'utf8');
+      expect(written.slice(0, written.indexOf('"agent-deck"'))).toBe(
+        original.slice(0, original.indexOf('"agent-deck"')),
+      );
+      const before = written;
+      writeJsonFile(filePath, mergeMcpServerConfig(JSON.parse(written), entry));
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(before);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('NOT-1427 repair: Windows literal-secret gate', () => {
+  it('refuses a win32 literal write it cannot prove owner-only, naming file and icacls fix, writing nothing', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-win32-'));
+    try {
+      const filePath = path.join(dir, 'settings.json');
+      let thrown: unknown;
+      try {
+        prepareUserOnlyConfigFile(filePath, 0o600, 'win32');
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toContain(filePath);
+      expect((thrown as Error).message).toContain('icacls');
+      // The gate runs before any secret write: no file was created.
+      expect(fs.existsSync(filePath)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses an existing win32 file when icacls cannot tighten it (unavailable on POSIX)',
+    () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-win32-'));
+      try {
+        const filePath = path.join(dir, 'settings.json');
+        fs.writeFileSync(filePath, '{}');
+        expect(() => prepareUserOnlyConfigFile(filePath, 0o600, 'win32')).toThrow(filePath);
+        expect(() => prepareUserOnlyConfigFile(filePath, 0o600, 'win32')).toThrow(/icacls/);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // NOT-1427 repair round 4: owner/broad matching is by ACE principal
+  // (the token before `:(`), never a substring scan — the echoed file
+  // path line (`C:\Users\alice\...`) contains the username but grants
+  // nothing, and a different principal (`alice2`) is not the owner.
+  it('does not let the echoed file-path line satisfy the owner check', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    BUILTIN\\Users:(I)(R)',
+      '    NT AUTHORITY\\SYSTEM:(I)(F)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  it('proves owner-only when the owner ACE principal is present and no broad principal is', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    DESKTOP-1\\alice:(F)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(true);
+  });
+
+  it('refuses when a broad principal retains an ACE alongside the owner', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    DESKTOP-1\\alice:(F)',
+      '    Everyone:(I)(R)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  it('does not count a merely similar principal (alice2) as the owner (alice)', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json',
+      '    DESKTOP-1\\alice2:(F)',
+      '',
+      'Successfully processed 1 files; Failed processing 0 files',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  // NOT-1427 repair round 5: single-line listings put the file path and
+  // the ACE principal on one line (`C:\Users\alice\file OTHER\bob:(F)`).
+  // Only the principal token — never the echoed path — may satisfy or
+  // defeat the owner check.
+  it('single-line listing: the echoed path username does not satisfy the owner check', () => {
+    const output = 'C:\\Users\\alice\\settings.json OTHER\\bob:(F)';
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  it('single-line listing: the owner ACE principal proves owner-only', () => {
+    const output = 'C:\\Users\\alice\\settings.json DESKTOP-1\\alice:(F)';
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(true);
+  });
+
+  it('single-line listing: a broad principal token defeats the owner check', () => {
+    const output = 'C:\\Users\\alice\\settings.json Everyone:(F)';
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  // A spaced broad principal on a path-prefixed line
+  // (`... NT AUTHORITY\Authenticated Users:(F)`) is neither the whole
+  // pre-`:(` text nor its last token, so exact candidate matching alone
+  // misses it and the owner ACE would wrongly prove owner-only.
+  it('single-line listing: a spaced broad principal after the path defeats the owner check', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json DESKTOP-1\\alice:(F)',
+      'C:\\Users\\alice\\settings.json NT AUTHORITY\\Authenticated Users:(F)',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
   });
 });

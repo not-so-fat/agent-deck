@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_STANDING_ADMIN_HEADER,
+  buildAgentDeckEntry,
   generateId,
 } from '@agent-deck/shared';
 
@@ -699,4 +700,26 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
     expect(JSON.stringify(collection.data)).not.toContain(ADMIN_SECRET);
   });
+  it('NOT-1427: a connection built from a written entry is standing admin (admin-only tool, no elevation)', async () => {
+    const ctx = await setup();
+    // The entry `agent-deck setup` writes for a literal-header client:
+    // build the connect headers straight from it, as the client would.
+    const entry = buildAgentDeckEntry(
+      'cursor',
+      { host: '127.0.0.1', mcpPort: 1110 },
+      { standingAdmin: { kind: 'literal', secret: ADMIN_SECRET } },
+    );
+    const writtenHeaders = entry.headers as Record<string, string>;
+    expect(writtenHeaders[AGENT_DECK_STANDING_ADMIN_HEADER]).toBe(ADMIN_SECRET);
+
+    const session = await open(ctx, {
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      ...writtenHeaders,
+    });
+    expect(runtimeMode(ctx, session.id)).toBe('agent-admin');
+    const collection = await call(ctx, session, 'list_collection', {});
+    expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
+    expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
+  });
+
 });

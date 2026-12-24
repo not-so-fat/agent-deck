@@ -417,4 +417,26 @@ describe('doctor host connections (NOT-574)', () => {
     expect(lines[0]).toContain('Deck source: none');
     expect(lines[0]).toContain('agent-deck default <deck>');
   });
+  it('NOT-1427: reports per client whether the entry presents the admin secret, without the value', async () => {
+    const { home } = makeRoots();
+    const fixtureSecret = 'doctor-fixture-secret-value-must-not-print-00';
+    // Cursor global presents it; the other hosts have no headed entry.
+    fs.mkdirSync(path.join(home, '.cursor'), { recursive: true });
+    writeJson(path.join(home, '.cursor', 'mcp.json'), {
+      mcpServers: {
+        'agent-deck': {
+          url: 'http://127.0.0.1:1110/mcp',
+          headers: { 'x-agent-deck-standing-admin': fixtureSecret },
+        },
+      },
+    });
+    await runDoctor({ daemonHealth: { up: false, sessions: [] } });
+    const text = output.join('\n');
+    expect(text).toContain('Cursor connection:');
+    expect(text).toContain('Standing-admin header: present');
+    expect(text).toContain('Standing-admin header: absent');
+    expect(text).not.toContain(fixtureSecret);
+  });
+
 });
+

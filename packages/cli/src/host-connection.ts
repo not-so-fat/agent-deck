@@ -5,6 +5,8 @@ import path from 'node:path';
 import { gitLookupHitsCeiling } from '@agent-deck/shared';
 import {
   codexTomlHasAgentDeckEntry,
+  codexTomlPresentsStandingAdmin,
+  entryPresentsStandingAdmin,
   isHttpAgentDeckEntry,
   readDefaultDeck,
 } from './mcp-config';
@@ -74,6 +76,8 @@ export interface HostConnectionInput {
   daemonUp: boolean;
   /** Live sessions from `/api/scope/bindings`, attributed per host and folder. */
   sessions: HostLiveSession[];
+  /** NOT-1427: whether the preferred entry presents the admin secret. */
+  presentsStandingAdmin?: boolean;
 }
 
 export interface HostConnectionResult {
@@ -81,6 +85,8 @@ export interface HostConnectionResult {
   state: HostConnectionState;
   remedy: string;
   detail: string;
+  /** NOT-1427: whether the entry presents the admin secret (no value). */
+  presentsStandingAdmin: boolean;
 }
 
 const HOST_LABELS: Record<HostId, string> = {
@@ -178,6 +184,7 @@ export function classifyHostConnection(input: HostConnectionInput): HostConnecti
       state: 'no-entry',
       remedy: remedyFor(host, 'no-entry'),
       detail: 'no project or global entry',
+      presentsStandingAdmin: input.presentsStandingAdmin ?? false,
     };
   }
   if (host === 'muse' && input.hasStaleConflict) {
@@ -186,6 +193,7 @@ export function classifyHostConnection(input: HostConnectionInput): HostConnecti
       state: 'stale-conflicting-entry',
       remedy: remedyFor(host, 'stale-conflicting-entry'),
       detail: 'project and global entries conflict',
+      presentsStandingAdmin: input.presentsStandingAdmin ?? false,
     };
   }
   if (host === 'muse' && input.hasProjectEntry && !input.folderInRepository) {
@@ -194,6 +202,7 @@ export function classifyHostConnection(input: HostConnectionInput): HostConnecti
       state: 'folder-not-repository',
       remedy: remedyFor(host, 'folder-not-repository'),
       detail: 'project entry present',
+      presentsStandingAdmin: input.presentsStandingAdmin ?? false,
     };
   }
   if (!input.daemonUp) {
@@ -202,6 +211,7 @@ export function classifyHostConnection(input: HostConnectionInput): HostConnecti
       state: 'entry-daemon-down',
       remedy: remedyFor(host, 'entry-daemon-down'),
       detail: entryDetail(input),
+      presentsStandingAdmin: input.presentsStandingAdmin ?? false,
     };
   }
   if (input.hasProjectEntry && !input.folderTrusted) {
@@ -210,6 +220,7 @@ export function classifyHostConnection(input: HostConnectionInput): HostConnecti
       state: 'folder-not-trusted',
       remedy: remedyFor(host, 'folder-not-trusted'),
       detail: 'project entry present',
+      presentsStandingAdmin: input.presentsStandingAdmin ?? false,
     };
   }
   const matchingSessions = countMatchingSessions(input.sessions, host, input.folder);
@@ -219,6 +230,7 @@ export function classifyHostConnection(input: HostConnectionInput): HostConnecti
       state: 'connected',
       remedy: remedyFor(host, 'connected'),
       detail: `${entryDetail(input)}, ${matchingSessions} live session${matchingSessions === 1 ? '' : 's'}`,
+      presentsStandingAdmin: input.presentsStandingAdmin ?? false,
     };
   }
   return {
@@ -226,6 +238,7 @@ export function classifyHostConnection(input: HostConnectionInput): HostConnecti
     state: 'entry-daemon-up-no-session',
     remedy: remedyFor(host, 'entry-daemon-up-no-session'),
     detail: entryDetail(input),
+    presentsStandingAdmin: input.presentsStandingAdmin ?? false,
   };
 }
 
@@ -290,7 +303,12 @@ export function remedyFor(host: HostId, state: HostConnectionState): string {
 }
 
 export function formatHostConnectionLine(result: HostConnectionResult): string {
-  return `${HOST_LABELS[result.host]} connection: ${result.state} (${result.detail}). Remedy: ${result.remedy}`;
+  return `${HOST_LABELS[result.host]} connection: ${result.state} (${result.detail}). Standing-admin header: ${result.presentsStandingAdmin ? 'present' : 'absent'}. Remedy: ${result.remedy}`;
+}
+
+/** NOT-1427: per-client standing-admin presence for `status` (no value). */
+export function formatStandingAdminLine(result: HostConnectionResult): string {
+  return `${HOST_LABELS[result.host]} standing-admin header: ${result.presentsStandingAdmin ? 'present' : 'absent'}`;
 }
 
 /** Canonical folder for trust comparisons (`/tmp` vs `/private/tmp` on macOS). */
@@ -623,6 +641,8 @@ export function inspectHostConnection(
       hasStaleConflict: false,
       daemonUp: daemon.up,
       sessions: daemon.sessions,
+      // NOT-1427: the project entry shadows the global one when present.
+      presentsStandingAdmin: codexTomlPresentsStandingAdmin(hasProjectEntry ? projectText : userText),
     });
   }
 
@@ -640,6 +660,7 @@ export function inspectHostConnection(
       hasStaleConflict: false,
       daemonUp: daemon.up,
       sessions: daemon.sessions,
+      presentsStandingAdmin: entryPresentsStandingAdmin(hasProjectEntry ? projectEntry : globalEntry),
     });
   }
 
@@ -657,6 +678,7 @@ export function inspectHostConnection(
       hasStaleConflict: false,
       daemonUp: daemon.up,
       sessions: daemon.sessions,
+      presentsStandingAdmin: entryPresentsStandingAdmin(hasProjectEntry ? projectEntry : globalEntry),
     });
   }
 
@@ -675,6 +697,7 @@ export function inspectHostConnection(
     hasStaleConflict: hasMuseStaleConflict(projectEntry, globalEntry),
     daemonUp: daemon.up,
     sessions: daemon.sessions,
+    presentsStandingAdmin: entryPresentsStandingAdmin(hasProjectEntry ? projectEntry : globalEntry),
   });
 }
 

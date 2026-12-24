@@ -100,7 +100,7 @@ describe('agent-harness templates', () => {
     for (const text of texts) {
       expect(text).toContain('Muse connects over pure MCP too');
       expect(text).toContain('agent-deck setup --client muse');
-      expect(text).toContain('global headerless fallback');
+      expect(text).toContain('global fallback presenting the admin secret');
       expect(text).toContain('agent-deck setup --client codex|claude|cursor|muse');
       expect(text).toContain('trust the folder, then reload MCP (restart Muse)');
       expect(text).toContain('`/mcp` should show agent-deck');
