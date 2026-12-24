@@ -64,15 +64,12 @@ export default function GrantsPage() {
   const [confirmingRevoke, setConfirmingRevoke] = useState<string | null>(null);
   const initializedDecks = useRef(false);
 
-  const { data: contextResponse, isLoading: contextLoading, error: contextError } =
+  const { isLoading: contextLoading, error: contextError } =
     useQuery<DashboardContextResponse>({
       queryKey: ["/api/dashboard-auth/context"],
     });
-  const isHosted = contextResponse?.data.hosted === true;
-
   const { data: decksResponse } = useQuery<DecksResponse>({
     queryKey: ["/api/decks"],
-    enabled: isHosted,
   });
   const decks = decksResponse?.data ?? [];
 
@@ -82,7 +79,6 @@ export default function GrantsPage() {
     error: grantsError,
   } = useQuery<AgentGrantListResponse>({
     queryKey: ["/api/agent-grants"],
-    enabled: isHosted,
   });
   const grants = grantsResponse?.data ?? EMPTY_GRANTS;
 
@@ -178,9 +174,6 @@ export default function GrantsPage() {
   }
   if (contextError) {
     return <PageMessage message="Owner sign-in is required to manage grants." isError />;
-  }
-  if (!isHosted) {
-    return <PageMessage message="Remote agent grants are available in hosted mode only." />;
   }
 
   return (
