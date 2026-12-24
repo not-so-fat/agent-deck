@@ -1,10 +1,15 @@
 # Changelog
 
-## Unreleased
+## 4.0.0 — 2026-12-23
 
-Retire per-run grants, the worker listener, and run-bound tool profiles (NOT-1393)
+Retire per-run grants and port 2211; worker-decks --json with deck IDs
 
 - **Breaking (NOT-1393): the scoped worker MCP on port 2211 described in 3.1.0 below is retired.** Startup no longer exposes a worker listener or any per-run grant lifecycle (issuance, renewal, or revocation), and no worker profile is required or bound to a run; the `AGENT_DECK_MCP_WORKER_*` config is ignored. Deck provides playbooks, services, credentials, and feedback while Runner owns execution. Normal name and UUID deck bindings and standing agent grants are unchanged and need no admin elevation.
+- NOT-1411: agent-deck: worker-decks --json with deck IDs, and 404 for an unknown launch deck (#338)
+- NOT-1393: agent-deck: Retire Deck per-run grants, port 2211 and run-bound profiles (#337)
+- NOT-1408: agent-deck: Sync leader operating instructions from the repo through admin MCP (#336)
+- NOT-1378: agent-deck: Resolve deck names and UUIDs in the local MCP launch header (#335)
+- Retire Deck run surfaces and document scoped access and launcher responsibilities (#334)
 
 ## 3.1.0 — 2026-12-22
 
