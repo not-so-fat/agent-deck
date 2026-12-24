@@ -117,6 +117,9 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
 
   // Deck admin (agent-admin mode)
   { methods: ['POST'], pattern: /^\/api\/decks$/, policy: 'requireDeckAdmin' },
+  // NOT-1408: bound-deck operating instructions sync — dashboard or an
+  // agent-admin session scoped to its bound deck (handler enforces scope).
+  { methods: ['PUT'], pattern: /^\/api\/decks\/[^/]+\/operating-instructions$/, policy: 'requireDeckAdmin' },
   // NOT-703: collection reads are agent-admin-readable (PRD §4 "list safe
   // metadata across decks/cards") — dashboard-approved or standing — so
   // leaders can list the full collection. Credential rows carry no secret

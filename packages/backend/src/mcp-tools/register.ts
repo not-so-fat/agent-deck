@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import fs from 'node:fs';
 import path from 'node:path';
-import { countDeckCards, formatDisplayLine, normalizeCorrelationId, PatchOpSchema, type PlaybookPin } from '@agent-deck/shared';
+import { countDeckCards, formatDisplayLine, normalizeCorrelationId, OperatingInstructionsSchema, PatchOpSchema, type PlaybookPin } from '@agent-deck/shared';
 import type { ElicitationResult, ElicitFormOptions } from './elicitation';
 import {
   DeckSwitchApprovalCommitUnavailable,
@@ -1316,6 +1316,42 @@ function registerEditingTools(host: McpToolHost): void {
     if (denied) return denied;
     try {
       const result = await executeManageDeckCard(host, input);
+      return host.toolResult(result);
+    } catch (error) {
+      return host.toolError(error);
+    }
+  });
+
+  r('set_operating_instructions', {
+    title: 'Set Operating Instructions',
+    description:
+      'Admin-only: replace the bound deck\'s operating instructions with the complete Markdown supplied as `operatingInstructions` (the data itself — never a server-side file path; the server never reads arbitrary files). Takes no deck id: it always applies to this session\'s bound deck. Rejects empty or over-limit text without changing stored instructions. Repeating identical text is a no-op (`changed: false`, no store write); a change returns `changed: true`. After applying, call get_session_context once and verify `operatingInstructions` matches the supplied text exactly. To sync from a repo file (e.g. core/leader/operating-instructions.md in an agent-box checkout), read the file locally first, then pass its full contents here.',
+    inputSchema: {
+      operatingInstructions: z.string().describe('Complete Markdown to store on the bound deck, exactly as read from the source file.'),
+    },
+  }, async ({ operatingInstructions }) => {
+    const denied = await requireMcpAdmin(host);
+    if (denied) return denied;
+    if (typeof operatingInstructions !== 'string' || !operatingInstructions.trim()) {
+      return host.toolError(
+        new Error(
+          'operatingInstructions must be a non-empty string containing the complete Markdown — refusing to replace stored instructions with an empty source.',
+        ),
+      );
+    }
+    const parsed = OperatingInstructionsSchema.safeParse(operatingInstructions);
+    if (!parsed.success) {
+      return host.toolError(
+        new Error(`operatingInstructions: ${parsed.error.issues[0]?.message ?? parsed.error.message}`),
+      );
+    }
+    try {
+      const deckId = await host.getBoundDeckId();
+      const result = await host.callBackendAPI(`/api/decks/${deckId}/operating-instructions`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operatingInstructions }),
+      });
       return host.toolResult(result);
     } catch (error) {
       return host.toolError(error);
