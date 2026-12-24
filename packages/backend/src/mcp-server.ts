@@ -247,6 +247,20 @@ class SessionRecoveryDeniedError extends Error {
   }
 }
 
+/**
+ * NOT-1411: the launch deck named by `x-agent-deck-deck-id` does not exist
+ * (backend connect-deck answered 404 "Deck not found"). Answered as HTTP
+ * 404 with `LAUNCH_DECK_INVALID: Deck not found` and no OAuth challenge —
+ * a 401 would send MCP clients into OAuth registration. Real credential
+ * failures keep the uniform 401.
+ */
+class LaunchDeckNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LaunchDeckNotFoundError';
+  }
+}
+
 type GrantPrincipal = Extract<import('./auth/client-grants').ClientPrincipal, { kind: 'grant' }>;
 
 /**
@@ -2430,6 +2444,12 @@ export class AgentDeckMCPServer {
       if (body.error_code === 'SESSION_DECK_MISSING') {
         throw new SessionDeckMissingError(body.error ?? 'SESSION_DECK_MISSING');
       }
+      // NOT-1411: an unknown launch deck is a 404, not a credential
+      // failure — distinguish it here so callers can answer 404 instead
+      // of the uniform 401 (which triggers client OAuth).
+      if (response.status === 404) {
+        throw new LaunchDeckNotFoundError(body.error ?? 'Deck not found');
+      }
       throw new Error(body.error ?? 'LAUNCH_DECK_INVALID');
     }
 
@@ -2700,6 +2720,7 @@ export class AgentDeckMCPServer {
         this.sendLaunchDeckInvalid(
           res,
           error instanceof Error ? error.message : 'LAUNCH_DECK_INVALID',
+          this.launchDeckInvalidStatus(error),
         );
         return false;
       }
@@ -2717,12 +2738,21 @@ export class AgentDeckMCPServer {
     return false;
   }
 
-  private sendLaunchDeckInvalid(res: Response, message: string): void {
-    res.status(401).json({
+  /**
+   * NOT-1411: an unknown launch deck (backend 404) answers HTTP 404 with
+   * Deck's message and no OAuth challenge, so MCP clients do not start
+   * OAuth registration. Any other launch-auth failure keeps 401.
+   */
+  private sendLaunchDeckInvalid(res: Response, message: string, status: 401 | 404 = 401): void {
+    res.status(status).json({
       jsonrpc: '2.0',
       error: { code: -32001, message: `LAUNCH_DECK_INVALID: ${message}` },
       id: null,
     });
+  }
+
+  private launchDeckInvalidStatus(error: unknown): 401 | 404 {
+    return error instanceof LaunchDeckNotFoundError ? 404 : 401;
   }
 
   /**
@@ -3202,8 +3232,8 @@ export class AgentDeckMCPServer {
         // dangling user default degrades the same way; the file is left in
         // place and revalidated on every initialize. NOT-606: the unassigned
         // reply also names the missing or unreadable default when that is
-        // the reason no default applied. The header path below keeps its
-        // fail-closed 401.
+        // the reason no default applied. The header path below stays
+        // fail-closed (NOT-1411: 404 for an unknown deck, else 401).
         const canFallThroughToDefault =
           manifestDeck && !launchDeck && defaultDeck && defaultDeck !== manifestDeck;
         if (canFallThroughToDefault) {
@@ -3257,6 +3287,7 @@ export class AgentDeckMCPServer {
           this.sendLaunchDeckInvalid(
             res,
             error instanceof Error ? error.message : 'LAUNCH_DECK_INVALID',
+            this.launchDeckInvalidStatus(error),
           );
           return;
         }

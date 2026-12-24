@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   approvedWorkerDeckIds,
   readDefaultDeck,
@@ -15,7 +15,12 @@ import {
   runDefault,
   type DefaultDeps,
 } from './default-deck';
-import { formatWorkerDecksResult, parseWorkerDecksArgs, runWorkerDecks } from './worker-decks';
+import {
+  formatWorkerDecksResult,
+  parseWorkerDecksArgs,
+  runWorkerDecks,
+  runWorkerDecksCommand,
+} from './worker-decks';
 
 const DECKS = [
   { id: '11111111-1111-4111-8111-111111111111', name: 'alpha' },
@@ -71,6 +76,64 @@ describe('agent-deck default (NOT-600)', () => {
     if ('error' in cleared) throw new Error(cleared.error);
     expect(formatWorkerDecksResult(cleared)).toBe('Worker decks cleared for alpha.');
     expect(approvedWorkerDeckIds(tempHome, DECKS[0].id)).toEqual([]);
+  });
+
+  it('NOT-1411: worker-decks --json prints [{id,name}] incl. caller; unknown deck exits nonzero; text unchanged', async () => {
+    await runWorkerDecks(
+      { callerRef: 'alpha', workerRefs: ['beta'], clear: false },
+      { ...deps, homeDir: tempHome },
+    );
+
+    expect(parseWorkerDecksArgs(['alpha', '--json'])).toEqual({
+      callerRef: 'alpha',
+      workerRefs: [],
+      clear: false,
+      json: true,
+    });
+    expect(parseWorkerDecksArgs(['alpha'])).toEqual({
+      callerRef: 'alpha',
+      workerRefs: [],
+      clear: false,
+      json: false,
+    });
+
+    const logged: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(' '));
+    });
+    const errorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(String).join(' '));
+      });
+    try {
+      const code = await runWorkerDecksCommand(['alpha', '--json'], {
+        ...deps,
+        homeDir: tempHome,
+      });
+      expect(code).toBe(0);
+      const parsedJson = JSON.parse(logged.join('\n')) as Array<{ id: string; name: string }>;
+      expect(parsedJson).toEqual([
+        { id: DECKS[0].id, name: 'alpha' },
+        { id: DECKS[1].id, name: 'beta' },
+      ]);
+      for (const deck of parsedJson) {
+        expect(deck.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+      }
+
+      logged.length = 0;
+      expect(
+        await runWorkerDecksCommand(['nope', '--json'], { ...deps, homeDir: tempHome }),
+      ).toBe(1);
+      expect(logged.join('\n')).toContain('Deck not found: nope');
+
+      logged.length = 0;
+      expect(await runWorkerDecksCommand(['alpha'], { ...deps, homeDir: tempHome })).toBe(0);
+      expect(logged.join('\n')).toBe('Worker decks for alpha: beta');
+    } finally {
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 
   it('bare shows none when no default is set', async () => {

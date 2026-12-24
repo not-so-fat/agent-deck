@@ -10,6 +10,8 @@ export interface WorkerDecksOptions {
   /** Worker decks to approve (replaces the list); absent means show. */
   workerRefs: string[];
   clear: boolean;
+  /** Print the resulting decks (caller first) as a JSON array of {id, name}. */
+  json?: boolean;
 }
 
 export type WorkerDecksDeps = {
@@ -25,9 +27,12 @@ function defaultDeps(): WorkerDecksDeps {
 export function parseWorkerDecksArgs(args: string[]): WorkerDecksOptions | { error: string } {
   const refs: string[] = [];
   let clear = false;
+  let json = false;
   for (const arg of args) {
     if (arg === '--clear') {
       clear = true;
+    } else if (arg === '--json') {
+      json = true;
     } else if (arg === '--help' || arg === '-h') {
       return { error: 'help' };
     } else if (arg.startsWith('-')) {
@@ -43,7 +48,7 @@ export function parseWorkerDecksArgs(args: string[]): WorkerDecksOptions | { err
   if (clear && workerRefs.length > 0) {
     return { error: 'Pass either worker decks or --clear, not both' };
   }
-  return { callerRef, workerRefs, clear };
+  return { callerRef, workerRefs, clear, json };
 }
 
 export type WorkerDecksResult = {
@@ -99,15 +104,39 @@ export function formatWorkerDecksResult(result: WorkerDecksResult): string {
     : `Worker decks for ${result.caller.name}: ${names}`;
 }
 
-export async function runWorkerDecksCommand(args: string[]): Promise<number> {
+/**
+ * NOT-1411: the machine-readable deck list — the calling deck itself first,
+ * then each approved worker deck, as `[{id, name}]` with UUID ids. One
+ * answer serves name→UUID lookup, approval checks, and grant deck lists.
+ */
+export function formatWorkerDecksJson(result: WorkerDecksResult): string {
+  const decks = [result.caller];
+  for (const worker of result.workers) {
+    if (!decks.some((deck) => deck.id === worker.id)) {
+      decks.push(worker);
+    }
+  }
+  return JSON.stringify(
+    decks.map((deck) => ({ id: deck.id, name: deck.name })),
+    null,
+    2,
+  );
+}
+
+export async function runWorkerDecksCommand(
+  args: string[],
+  deps: WorkerDecksDeps = defaultDeps(),
+): Promise<number> {
   const parsed = parseWorkerDecksArgs(args);
   if ('error' in parsed) {
     if (parsed.error === 'help') {
       console.log(`Usage:
-  agent-deck worker-decks <deck>                      Show the worker decks approved for <deck>
+  agent-deck worker-decks <deck> [--json]             Show the worker decks approved for <deck>
   agent-deck worker-decks <deck> <worker-deck>...     Approve exactly these worker decks for <deck>
   agent-deck worker-decks <deck> --clear              Remove every worker deck approval for <deck>
 
+With --json the decks print as a JSON array of {id, name} objects: the deck
+itself first, then each approved worker deck.
 The launcher checks these approvals when submitting work. Each list applies
 only to the calling deck.`);
       return 0;
@@ -115,11 +144,11 @@ only to the calling deck.`);
     console.error(parsed.error);
     return 1;
   }
-  const result = await runWorkerDecks(parsed);
+  const result = await runWorkerDecks(parsed, deps);
   if ('error' in result) {
     console.error(result.error);
     return 1;
   }
-  console.log(formatWorkerDecksResult(result));
+  console.log(parsed.json ? formatWorkerDecksJson(result) : formatWorkerDecksResult(result));
   return 0;
 }

@@ -58,7 +58,7 @@ function printUsage() {
   agent-deck setup --client codex|cursor|claude|claude-desktop|muse [--scope global|project] [--start]
   agent-deck use <deck> [--client cursor|claude|codex|muse|both] [--refresh] [--mcp-port PORT]
   agent-deck default [<deck>] [--clear]
-  agent-deck worker-decks <deck> [<worker-deck>...|--clear]
+  agent-deck worker-decks <deck> [<worker-deck>...|--clear] [--json]
   agent-deck install [--to VERSION] [--migrate-cli] [--purge-global]
   agent-deck upgrade [--check] [--to VERSION] [--scan DIR]...
   agent-deck doctor
