@@ -759,7 +759,7 @@ describe('MCP session context bootstrap (NOT-189)', () => {
     }
   });
 
-  it('invalid launch deck is rejected at connect before any deck data', async () => {
+  it('NOT-1411: unknown launch deck answers 404 LAUNCH_DECK_INVALID with no OAuth challenge', async () => {
     const { backendUrl } = await buildListeningBackend();
     const started = await startMcpServer(backendUrl, 'standard');
     mcpServer = started.server;
@@ -767,9 +767,11 @@ describe('MCP session context bootstrap (NOT-189)', () => {
     const init = await postInitialize(started.port, 1, 'vitest', {
       [AGENT_DECK_DECK_ID_HEADER]: '00000000-0000-4000-8000-000000000000',
     });
-    expect(init.status).toBe(401);
+    expect(init.status).toBe(404);
+    expect(init.headers.get('www-authenticate')).toBeNull();
     const body = (await init.json()) as { error?: { message?: string } };
     expect(body.error?.message ?? '').toContain('LAUNCH_DECK_INVALID');
+    expect(body.error?.message ?? '').toContain('Deck not found');
   });
 
   it('revoked launch deck returns the existing deck error with no deck data serialized', async () => {
