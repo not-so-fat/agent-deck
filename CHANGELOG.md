@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.0.0 — 2026-12-23
+
+Retire per-run grants and port 2211; worker-decks --json with deck IDs
+
+- NOT-1411: agent-deck: worker-decks --json with deck IDs, and 404 for an unknown launch deck (#338)
+- NOT-1393: agent-deck: Retire Deck per-run grants, port 2211 and run-bound profiles (#337)
+- NOT-1408: agent-deck: Sync leader operating instructions from the repo through admin MCP (#336)
+- NOT-1378: agent-deck: Resolve deck names and UUIDs in the local MCP launch header (#335)
+- Retire Deck run surfaces and document scoped access and launcher responsibilities (#334)
+
 ## Unreleased
 
 Retire per-run grants, the worker listener, and run-bound tool profiles (NOT-1393)
