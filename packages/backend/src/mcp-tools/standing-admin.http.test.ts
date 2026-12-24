@@ -202,7 +202,12 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       typeof address === 'object' && address && 'port' in address ? address.port : 0;
     const backendUrl = `http://127.0.0.1:${backendPort}`;
 
-    const started = await startMcpServer(backendUrl, 'standard', { homeDir: home, grantStore });
+    const started = await startMcpServer(backendUrl, 'standard', {
+      homeDir: home,
+      grantStore,
+      auditStore: audit,
+      trustedSessionStore: store,
+    });
     mcpServer = started.server;
 
     return {
@@ -445,6 +450,215 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const afterExit = await call(ctx, session, 'list_collection', {});
     expect(afterExit.isError).toBe(true);
     expect(afterExit.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+  });
+
+  it('NOT-1428: admin issue_key by deck name mints a key that binds only that deck and gets 403 on the other', async () => {
+    const ctx = await setup();
+    const admin = await open(ctx, standingHeaders(ctx.deckA.id));
+
+    const issued = await call(ctx, admin, 'issue_key', {
+      label: 'worker-alpha',
+      decks: ['alpha'],
+    });
+    expect(issued.isError, JSON.stringify(issued.data)).toBe(false);
+    const key = String(issued.data.key);
+    expect(key).toMatch(/^adg_/);
+    expect(issued.data).toMatchObject({
+      label: 'worker-alpha',
+      decks: [ctx.deckA.id],
+    });
+    expect(typeof issued.data.id).toBe('string');
+    // Same audit event the owner API writes for an issuance (id only).
+    expect(ctx.audit.list({ limit: 50 })).toContainEqual(
+      expect.objectContaining({
+        actor: 'owner',
+        event: 'grant.created',
+        targetId: issued.data.id,
+        outcome: 'succeeded',
+      }),
+    );
+
+    // A new connection with the key binds deck A...
+    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+    const authA = {
+      authorization: `Bearer ${key}`,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+    };
+    rpcId += 1;
+    const initA = await postInitialize(ctx.port, rpcId, 'vitest', authA);
+    expect(initA.status).toBe(200);
+    await initA.json();
+    const sessionA = initA.headers.get('mcp-session-id');
+    expect(sessionA).toBeTruthy();
+    rpcId += 1;
+    const bound = await callToolMcpResult(ctx.port, sessionA!, 'get_bound_deck', {}, rpcId, authA);
+    expect(bound.isError, JSON.stringify(bound.data)).toBe(false);
+    expect(bound.data.id).toBe(ctx.deckA.id);
+
+    // ...and the same key with deck B is denied 403 with no session.
+    rpcId += 1;
+    const initB = await postInitialize(ctx.port, rpcId, 'vitest', {
+      authorization: `Bearer ${key}`,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckB.id,
+    });
+    expect(initB.status).toBe(403);
+    expect(initB.headers.get('mcp-session-id')).toBeNull();
+    await initB.json();
+  });
+
+  it('NOT-1428: list_keys shows id, label and deck UUIDs (name input listed by UUID) and never a key value', async () => {
+    const ctx = await setup();
+    const admin = await open(ctx, standingHeaders(ctx.deckA.id));
+
+    // A deck name carrying URL-significant characters must still resolve
+    // through fetchDeck (the ref is URL-encoded into /api/decks/:id).
+    const weirdDeck = await ctx.db.createDeck({ name: 'gamma/delta?x#y' });
+
+    const issued = await call(ctx, admin, 'issue_key', {
+      label: 'worker-beta',
+      decks: ['beta', weirdDeck.name],
+    });
+    expect(issued.isError, JSON.stringify(issued.data)).toBe(false);
+
+    const listed = await call(ctx, admin, 'list_keys', {});
+    expect(listed.isError, JSON.stringify(listed.data)).toBe(false);
+    const keys = listed.data.keys as Array<Record<string, unknown>>;
+    expect(Array.isArray(keys)).toBe(true);
+    const entry = keys.find((candidate) => candidate.id === issued.data.id);
+    expect(entry).toMatchObject({
+      label: 'worker-beta',
+      decks: [ctx.deckB.id, weirdDeck.id],
+      revoked: false,
+    });
+    expect(typeof entry?.createdAt).toBe('string');
+    expect(JSON.stringify(listed.data)).not.toContain(String(issued.data.key));
+  });
+
+  it('NOT-1428: revoke_key ends the key at its next request and list_keys shows it revoked', async () => {
+    const ctx = await setup();
+    const admin = await open(ctx, standingHeaders(ctx.deckA.id));
+
+    const issued = await call(ctx, admin, 'issue_key', {
+      label: 'worker-revoke',
+      decks: ['alpha'],
+    });
+    expect(issued.isError, JSON.stringify(issued.data)).toBe(false);
+    const key = String(issued.data.key);
+
+    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+    const auth = {
+      authorization: `Bearer ${key}`,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+    };
+    rpcId += 1;
+    const init = await postInitialize(ctx.port, rpcId, 'vitest', auth);
+    expect(init.status).toBe(200);
+    await init.json();
+    const grantSessionId = init.headers.get('mcp-session-id');
+    expect(grantSessionId).toBeTruthy();
+    rpcId += 1;
+    const bound = await callToolMcpResult(ctx.port, grantSessionId!, 'get_bound_deck', {}, rpcId, auth);
+    expect(bound.isError, JSON.stringify(bound.data)).toBe(false);
+
+    // The key's live runtime session row (parity with the HTTP revoke
+    // route's revokeRuntimeSessionsByGrant second layer).
+    const runtimeRowId = ctx.store.findActiveRuntimeSessionByMcpSessionId(grantSessionId!)?.sessionId;
+    expect(runtimeRowId).toBeTruthy();
+    expect(ctx.store.getRuntimeSessionRow(runtimeRowId!)?.revoked_at).toBeNull();
+
+    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '0';
+    const revoked = await call(ctx, admin, 'revoke_key', { id: issued.data.id });
+    expect(revoked.isError, JSON.stringify(revoked.data)).toBe(false);
+    expect(revoked.data).toMatchObject({
+      id: issued.data.id,
+      label: 'worker-revoke',
+      revoked: true,
+    });
+    expect(revoked.data.sessionsRevoked).toBeGreaterThanOrEqual(1);
+    expect(ctx.store.getRuntimeSessionRow(runtimeRowId!)?.revoked_at).toBeTruthy();
+    expect(ctx.audit.list({ limit: 50 })).toContainEqual(
+      expect.objectContaining({
+        actor: 'owner',
+        event: 'grant.revoked',
+        targetId: issued.data.id,
+        outcome: 'succeeded',
+      }),
+    );
+
+    // The next request on the key's live session fails closed with 401.
+    rpcId += 1;
+    const after = await fetch(`http://127.0.0.1:${ctx.port}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'mcp-session-id': grantSessionId!,
+        ...auth,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpcId,
+        method: 'tools/list',
+        params: {},
+      }),
+    });
+    expect(after.status).toBe(401);
+    await expect(after.json()).resolves.toMatchObject({
+      error: { message: 'GRANT_REQUIRED' },
+    });
+
+    const listed = await call(ctx, admin, 'list_keys', {});
+    expect(listed.isError, JSON.stringify(listed.data)).toBe(false);
+    const keys = listed.data.keys as Array<Record<string, unknown>>;
+    const entry = keys.find((candidate) => candidate.id === issued.data.id);
+    expect(entry).toMatchObject({ revoked: true });
+    expect(entry?.revokedAt).toBeTruthy();
+  });
+
+  it('NOT-1428: non-admin and key-connected sessions get ADMIN_REQUIRED from all three tools and change nothing', async () => {
+    const ctx = await setup();
+    const preExisting = ctx.grantStore.issueGrant({
+      label: 'pre-existing',
+      defaultDeck: ctx.deckA.id,
+      allowedDecks: [ctx.deckA.id],
+    });
+    const idsBefore = ctx.grantStore.listGrants().map((grant) => grant.id);
+
+    const attempts: Array<{ name: string; args: unknown }> = [
+      { name: 'issue_key', args: { label: 'nope', decks: ['alpha'] } },
+      { name: 'revoke_key', args: { id: preExisting.grant.id } },
+      { name: 'list_keys', args: {} },
+    ];
+
+    const normal = await open(ctx, launchHeaders(ctx.deckA.id));
+    for (const { name, args } of attempts) {
+      const denied = await call(ctx, normal, name, args);
+      expect(denied.isError, `${name}: ${JSON.stringify(denied.data)}`).toBe(true);
+      expect(denied.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+    }
+
+    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+    const auth = {
+      authorization: `Bearer ${preExisting.token}`,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+    };
+    rpcId += 1;
+    const init = await postInitialize(ctx.port, rpcId, 'vitest', auth);
+    expect(init.status).toBe(200);
+    await init.json();
+    const grantSessionId = init.headers.get('mcp-session-id');
+    expect(grantSessionId).toBeTruthy();
+
+    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '0';
+    for (const { name, args } of attempts) {
+      rpcId += 1;
+      const denied = await callToolMcpResult(ctx.port, grantSessionId!, name, args, rpcId, auth);
+      expect(denied.isError, `${name}: ${JSON.stringify(denied.data)}`).toBe(true);
+      expect(denied.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+    }
+
+    expect(ctx.grantStore.listGrants().map((grant) => grant.id)).toEqual(idsBefore);
+    expect(ctx.grantStore.getGrant(preExisting.grant.id)?.revokedAt).toBeNull();
   });
 
   it('the secret never appears in connect-deck or MCP responses', async () => {

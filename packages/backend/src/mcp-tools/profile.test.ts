@@ -55,7 +55,12 @@ describe('tool tiers by profile', () => {
     // create_dashboard_access_url follows.
     expect(names).toContain('get_card_usage_events');
     expect(names).toContain('create_dashboard_access_url');
-    expect(names.length).toBeLessThanOrEqual(23);
+    // NOT-1428: the three admin-only key tools ride the editing tier;
+    // they stay denied to every non-admin session at call time.
+    expect(names).toContain('issue_key');
+    expect(names).toContain('revoke_key');
+    expect(names).toContain('list_keys');
+    expect(names.length).toBeLessThanOrEqual(26);
   });
 
   it('legacy adds deprecated aliases', () => {

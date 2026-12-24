@@ -177,6 +177,7 @@ Client header `x-agent-deck-client`:
 | `bind_workspace` / `switch_bound_deck` | Bind session to workspace + deck |
 | `get_session_binding` | Workspace, effective deck, `display_summary` |
 | `get_decks`, `get_bound_deck`, `create_deck` | Deck read/create (`get_bound_deck` includes services, credentials, playbook summaries) |
+| `issue_key` / `revoke_key` / `list_keys` | Admin-only (agent-admin session): issue, revoke, and list standing agent keys (`adg_...` grants) by deck UUID or exact name. A key is shown once on issuance; list/revoke never return a key value. Non-admin and key-connected sessions get `ADMIN_REQUIRED` |
 | `manage_deck_card` | Link, unlink, or reorder cards on bound deck (`card_type`: service \| credential \| playbook) |
 | `list_collection` | Collection metadata (optional `card_type` filter) |
 | `register_service` / `update_service` | MCP collection create/update (delete via dashboard/CLI) |
