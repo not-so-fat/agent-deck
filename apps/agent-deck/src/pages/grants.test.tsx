@@ -152,15 +152,70 @@ describe("GrantsPage", () => {
     expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
   });
 
-  it("does not load grant data outside hosted mode", async () => {
+  it("renders the key list and create form in local mode (hosted: false)", async () => {
     vi.mocked(fetch).mockImplementation(async (input) => {
-      expect(String(input)).toBe("/api/dashboard-auth/context");
-      return jsonResponse({ success: true, data: { hosted: false } });
+      const url = String(input);
+      if (url === "/api/dashboard-auth/context") {
+        return jsonResponse({ success: true, data: { hosted: false } });
+      }
+      if (url === "/api/decks") {
+        return jsonResponse({ success: true, data: DECKS });
+      }
+      if (url === "/api/agent-grants") {
+        return jsonResponse({ success: true, data: [ACTIVE_GRANT] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
     });
 
     renderPage();
-    expect(await screen.findByText("Remote agent grants are available in hosted mode only.")).toBeInTheDocument();
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("Worker")).toBeInTheDocument();
+    expect(screen.getByLabelText("Agent label")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create grant" })).toBeInTheDocument();
+    expect(screen.queryByText(/hosted mode only/)).not.toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("hosted mode only");
+  });
+
+  it("creates and revokes a key in local mode (hosted: false)", async () => {
+    let revoked = false;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/dashboard-auth/context") {
+        return jsonResponse({ success: true, data: { hosted: false } });
+      }
+      if (url === "/api/decks") {
+        return jsonResponse({ success: true, data: DECKS });
+      }
+      if (url === "/api/agent-grants" && method === "GET") {
+        return jsonResponse({
+          success: true,
+          data: [{ ...ACTIVE_GRANT, revokedAt: revoked ? "2026-10-04T12:00:00.000Z" : null }],
+        });
+      }
+      if (url === "/api/agent-grants" && method === "POST") {
+        return jsonResponse({
+          success: true,
+          data: { grant: ACTIVE_GRANT, token: ONE_TIME_TOKEN },
+        }, 201);
+      }
+      if (url.endsWith(`/api/agent-grants/${ACTIVE_GRANT.id}/revoke`) && method === "POST") {
+        revoked = true;
+        return jsonResponse({ success: true, data: { revoked: true, sessionsRevoked: 1 } });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+
+    renderPage();
+    expect(await screen.findByText("Worker")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Agent label"), {
+      target: { value: "Worker" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create grant" }));
+    expect(await screen.findByDisplayValue(ONE_TIME_TOKEN)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm revoke" }));
+    expect(await screen.findByText("revoked")).toBeInTheDocument();
   });
 });
 

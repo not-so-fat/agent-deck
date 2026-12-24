@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- NOT-1429: Show the Grants page in every mode. The dashboard Grants page (`/grants`) and its home-page link are now available in local mode as well as hosted mode: list keys (agent grants), create a key with a one-time bearer display, and revoke a key. Hosted mode renders exactly as before.
+
 ## 4.0.0 — 2026-12-23
 
 Retire per-run grants and port 2211; worker-decks --json with deck IDs

@@ -415,21 +415,19 @@ export default function Home() {
               {/* Live MCP sessions (replaces editing-deck name/cards chip) */}
               <LiveSessionBadges highlightDeckId={editingDeckId ?? undefined} />
 
+              <Link href="/grants">
+                <Button variant="outline" size="sm" className="shrink-0 border-white/20 bg-white/5 text-[#E8F6F4]">
+                  <ShieldCheck className="mr-2 h-4 w-4" />
+                  <span className="font-ui-display">Grants</span>
+                </Button>
+              </Link>
               {dashboardContext?.data.hosted && (
-                <>
-                  <Link href="/grants">
-                    <Button variant="outline" size="sm" className="shrink-0 border-white/20 bg-white/5 text-[#E8F6F4]">
-                      <ShieldCheck className="mr-2 h-4 w-4" />
-                      <span className="font-ui-display">Grants</span>
-                    </Button>
-                  </Link>
-                  <Link href="/audit">
-                    <Button variant="outline" size="sm" className="shrink-0 border-white/20 bg-white/5 text-[#E8F6F4]">
-                      <ScrollText className="mr-2 h-4 w-4" />
-                      <span className="font-ui-display">Audit</span>
-                    </Button>
-                  </Link>
-                </>
+                <Link href="/audit">
+                  <Button variant="outline" size="sm" className="shrink-0 border-white/20 bg-white/5 text-[#E8F6F4]">
+                    <ScrollText className="mr-2 h-4 w-4" />
+                    <span className="font-ui-display">Audit</span>
+                  </Button>
+                </Link>
               )}
 
               <Link href="/feedback-signals">
