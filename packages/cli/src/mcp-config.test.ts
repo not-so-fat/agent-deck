@@ -1090,4 +1090,35 @@ describe('NOT-1427 repair: Windows literal-secret gate', () => {
     ].join('\r\n');
     expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
   });
+
+  // NOT-1427 repair round 5: single-line listings put the file path and
+  // the ACE principal on one line (`C:\Users\alice\file OTHER\bob:(F)`).
+  // Only the principal token — never the echoed path — may satisfy or
+  // defeat the owner check.
+  it('single-line listing: the echoed path username does not satisfy the owner check', () => {
+    const output = 'C:\\Users\\alice\\settings.json OTHER\\bob:(F)';
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  it('single-line listing: the owner ACE principal proves owner-only', () => {
+    const output = 'C:\\Users\\alice\\settings.json DESKTOP-1\\alice:(F)';
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(true);
+  });
+
+  it('single-line listing: a broad principal token defeats the owner check', () => {
+    const output = 'C:\\Users\\alice\\settings.json Everyone:(F)';
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
+
+  // A spaced broad principal on a path-prefixed line
+  // (`... NT AUTHORITY\Authenticated Users:(F)`) is neither the whole
+  // pre-`:(` text nor its last token, so exact candidate matching alone
+  // misses it and the owner ACE would wrongly prove owner-only.
+  it('single-line listing: a spaced broad principal after the path defeats the owner check', () => {
+    const output = [
+      'C:\\Users\\alice\\settings.json DESKTOP-1\\alice:(F)',
+      'C:\\Users\\alice\\settings.json NT AUTHORITY\\Authenticated Users:(F)',
+    ].join('\r\n');
+    expect(windowsAclProvesOwnerOnly(output, 'alice')).toBe(false);
+  });
 });

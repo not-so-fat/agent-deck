@@ -1186,4 +1186,89 @@ describe('NOT-1427 per-folder standing-admin entries', () => {
       else process.env.AGENT_DECK_HOME = previousHome;
     }
   });
+
+  // NOT-1427 repair round 5: a repo whose HEAD is corrupt makes
+  // `git rev-parse --show-toplevel` fail (128) exactly like dubious
+  // ownership or a missing git binary. The round-4 guard treated "no
+  // toplevel" as "outside a repo" and wrote the literal fail-open; a
+  // `.git` marker in an ancestor must fail closed instead.
+  it('NOT-1427 repair round 5: an unresolvable repo (corrupt HEAD) refuses the literal fail-closed', async () => {
+    const SECRET = 'not1427-use-corrupt-head-secret-0123456789';
+    const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workspace, '.git', 'HEAD'), 'garbage-not-a-head\n');
+    const claudePath = path.join(workspace, '.mcp.json');
+    const deckHome = path.join(makeWorkspace(), '.agent-deck');
+    fs.mkdirSync(deckHome, { recursive: true });
+    fs.writeFileSync(path.join(deckHome, 'admin-secret'), `${SECRET}\n`, { mode: 0o600 });
+    const previousHome = process.env.AGENT_DECK_HOME;
+    process.env.AGENT_DECK_HOME = deckHome;
+    createCollectionAdminMock.mockImplementation(defaultCollectionAdmin);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const parsed = parseUseArgs(['dev', '--client', 'claude']);
+      expect('error' in parsed).toBe(false);
+      if ('error' in parsed) {
+        return;
+      }
+      const result = await runUse({ ...parsed, workspaceRoot: workspace });
+      expect('error' in result).toBe(false);
+      const text = fs.readFileSync(claudePath, 'utf8');
+      expect(text).not.toContain(SECRET);
+      const written = JSON.parse(text) as { mcpServers: Record<string, { headers?: unknown }> };
+      expect(written.mcpServers['agent-deck']?.headers).toEqual({
+        'x-agent-deck-workspace': workspace,
+      });
+      const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
+      expect(shown).toContain(claudePath);
+      expect(shown).not.toContain(SECRET);
+    } finally {
+      if (previousHome === undefined) delete process.env.AGENT_DECK_HOME;
+      else process.env.AGENT_DECK_HOME = previousHome;
+    }
+  });
+
+  // NOT-1427 repair round 5: a pattern merely present in
+  // `.git/info/exclude` does not prove the file is ignored — a
+  // `.gitignore` negation (`!.mcp.json`) outranks info/exclude by
+  // precedence, so `git add -A` would still publish the literal. The
+  // guard must verify with `git check-ignore` and refuse fail-closed.
+  it('NOT-1427 repair round 5: a .gitignore negation defeats the exclude, so the literal is refused', async () => {
+    const SECRET = 'not1427-use-negated-secret-0123456789abcd';
+    const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workspace, '.gitignore'), '!.mcp.json\n');
+    const claudePath = path.join(workspace, '.mcp.json');
+    const deckHome = path.join(makeWorkspace(), '.agent-deck');
+    fs.mkdirSync(deckHome, { recursive: true });
+    fs.writeFileSync(path.join(deckHome, 'admin-secret'), `${SECRET}\n`, { mode: 0o600 });
+    const previousHome = process.env.AGENT_DECK_HOME;
+    process.env.AGENT_DECK_HOME = deckHome;
+    createCollectionAdminMock.mockImplementation(defaultCollectionAdmin);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const parsed = parseUseArgs(['dev', '--client', 'claude']);
+      expect('error' in parsed).toBe(false);
+      if ('error' in parsed) {
+        return;
+      }
+      const result = await runUse({ ...parsed, workspaceRoot: workspace });
+      expect('error' in result).toBe(false);
+      const text = fs.readFileSync(claudePath, 'utf8');
+      expect(text).not.toContain(SECRET);
+      const written = JSON.parse(text) as { mcpServers: Record<string, { headers?: unknown }> };
+      expect(written.mcpServers['agent-deck']?.headers).toEqual({
+        'x-agent-deck-workspace': workspace,
+      });
+      const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
+      expect(shown).toContain(claudePath);
+      expect(shown).toContain('.gitignore');
+      expect(shown).not.toContain(SECRET);
+    } finally {
+      if (previousHome === undefined) delete process.env.AGENT_DECK_HOME;
+      else process.env.AGENT_DECK_HOME = previousHome;
+    }
+  });
 });

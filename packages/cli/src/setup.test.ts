@@ -585,6 +585,54 @@ describe('setup statusline defaults', () => {
     },
   );
 
+  // NOT-1427 repair round 5: the CLI may print "already exists" on
+  // stdout instead of stderr; either stream must suppress the warning.
+  it.skipIf(process.platform === 'win32')(
+    "NOT-1427 repair round 5: claude setup does not warn 'Claude CLI failed' when the CLI says already exists on stdout",
+    async () => {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-claude-exists-out-'));
+      const binDir = path.join(tmpHome, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const fakeClaude = path.join(binDir, 'claude');
+      fs.writeFileSync(fakeClaude, '#!/bin/sh\necho "Error: MCP server agent-deck already exists"\nexit 1\n', {
+        mode: 0o755,
+      });
+      vi.spyOn(os, 'homedir').mockReturnValue(tmpHome);
+      const previousPath = process.env.PATH;
+      process.env.PATH = binDir;
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        expect(
+          await runSetup([
+            '--client',
+            'claude',
+            '--scope',
+            'global',
+            '--host',
+            '127.0.0.1',
+            '--mcp-port',
+            '1111',
+            '--no-statusline',
+            '--no-menubar',
+          ]),
+        ).toBe(0);
+        const written = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude.json'), 'utf8')) as {
+          mcpServers: Record<string, unknown>;
+        };
+        expect(written.mcpServers['agent-deck']).toMatchObject({ type: 'http' });
+        expect(warn.mock.calls.flat().join('\n')).not.toContain('Claude CLI failed');
+      } finally {
+        log.mockRestore();
+        warn.mockRestore();
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+        vi.restoreAllMocks();
+        fs.rmSync(tmpHome, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('NOT-565 repair: claude project setup writes the per-folder header entry, preserving use + other entries', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-claude-proj-'));
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-claude-projw-'));
