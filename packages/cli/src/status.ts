@@ -6,6 +6,10 @@ import { readCliBackendPort, parseCliMcpPort } from './defaults';
 import { formatDashboardStatusLine } from './dashboard-open';
 import { formatCursorMcpInspection, inspectCursorMcpConfig } from './cursor-mcp-inspect';
 import {
+  formatStandingAdminLine,
+  inspectAllHostConnections,
+} from './host-connection';
+import {
   formatLastStartFailureLines,
   formatLastStopLines,
   readLastStartFailure,
@@ -107,6 +111,14 @@ export async function runStatus(): Promise<number> {
   console.log('');
   for (const line of formatHarnessDiagnosis(diagnoseAllHarnesses('global'))) {
     console.log(line);
+  }
+
+  // NOT-1427: per-client standing-admin presence (never the value).
+  console.log('');
+  for (const result of inspectAllHostConnections(process.cwd(), {
+    daemon: { up: probe.backendUp && probe.mcpUp, sessions: [] },
+  })) {
+    console.log(`  ${formatStandingAdminLine(result)}`);
   }
 
   return probe.backendUp && probe.mcpUp ? 0 : 1;

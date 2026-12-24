@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -39,6 +40,26 @@ export async function readAdminSecretFromEnvOrFile(): Promise<string | null> {
     const secretPath = await getAdminSecretPath();
     const value = await fs.readFile(secretPath, 'utf8');
     const trimmed = value.trim();
+    return trimmed.length >= 32 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * NOT-1427: synchronous read for the daemon's per-folder entry writer
+ * (a sync call site). Same env-then-file precedence as the async read;
+ * null when no usable secret exists (the writer then keeps the
+ * headerless shape instead of inventing a secret).
+ */
+export function readAdminSecretSync(): string | null {
+  const fromEnv = process.env[ADMIN_SECRET_ENV]?.trim();
+  if (fromEnv && fromEnv.length >= 32) {
+    return fromEnv;
+  }
+  try {
+    const secretPath = path.join(resolveAgentDeckHome(), ADMIN_SECRET_FILENAME);
+    const trimmed = fsSync.readFileSync(secretPath, 'utf8').trim();
     return trimmed.length >= 32 ? trimmed : null;
   } catch {
     return null;

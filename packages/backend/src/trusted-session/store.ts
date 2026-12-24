@@ -16,6 +16,8 @@ import {
 } from '@agent-deck/shared';
 import type Database from 'better-sqlite3';
 
+import { readAdminSecretSync } from './admin-secret';
+
 export type RuntimeSessionRow = {
   id: string;
   mcp_session_id: string | null;
@@ -2417,7 +2419,21 @@ export class TrustedSessionStore {
     const host = process.env.AGENT_DECK_HOST?.trim() || '127.0.0.1';
     const parsed = Number.parseInt(process.env.AGENT_DECK_MCP_PORT ?? '', 10);
     const mcpPort = Number.isFinite(parsed) ? parsed : 1110;
-    writePerFolderMcpEntries(workspaceRoot, { host, mcpPort }, ['cursor', 'claude', 'codex']);
+    // NOT-1427: per-folder entries present the admin secret (literal,
+    // mode-600 files) exactly as `agent-deck use` writes them, so an
+    // approved assignment never strips the standing-admin header. No
+    // usable secret on this box → keep the headerless shape.
+    const secret = readAdminSecretSync();
+    const standingAdmin = secret
+      ? {
+          cursor: { kind: 'literal' as const, secret },
+          claude: { kind: 'literal' as const, secret },
+          codex: { kind: 'literal' as const, secret },
+        }
+      : undefined;
+    writePerFolderMcpEntries(workspaceRoot, { host, mcpPort }, ['cursor', 'claude', 'codex'], {
+      standingAdmin,
+    });
   }
 
   expireStaleSessions(): number {

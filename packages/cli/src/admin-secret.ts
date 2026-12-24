@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { resolveAgentDeckHome } from '@agent-deck/shared';
+import { resolveAgentDeckHome, type StandingAdminPresentation } from '@agent-deck/shared';
 
 const ADMIN_SECRET_FILENAME = 'admin-secret';
 
@@ -55,4 +55,67 @@ export function verifyAdminSecret(provided: string, expected: string): boolean {
     return false;
   }
   return timingSafeEqual(digest, expectedDigest);
+}
+
+export const CLAUDE_HEADERS_HELPER_FILENAME = 'mcp-headers-helper';
+
+export function getClaudeHeadersHelperPath(): string {
+  return path.join(resolveAgentDeckHome(), CLAUDE_HEADERS_HELPER_FILENAME);
+}
+
+/**
+ * NOT-1427: the Claude Code `headersHelper` executable. It reads the
+ * admin secret at connect time (env override first, then the secret
+ * file — the same precedence the daemon verifies with) and prints the
+ * standing-admin header as JSON. The script embeds only the secret
+ * file's path, never the secret value, so replacing the secret needs
+ * no re-run of setup. Idempotent: an unchanged helper is left alone.
+ */
+export async function ensureClaudeHeadersHelper(): Promise<string> {
+  const helperPath = getClaudeHeadersHelperPath();
+  const secretPath = await getAdminSecretPath();
+  const content = [
+    '#!/usr/bin/env node',
+    "const fs = require('node:fs');",
+    `const secretPath = ${JSON.stringify(secretPath)};`,
+    "let secret = (process.env.AGENT_DECK_ADMIN_SECRET || '').trim();",
+    'if (secret.length < 32) {',
+    '  try { secret = fs.readFileSync(secretPath, \'utf8\').trim(); } catch { secret = \'\'; }',
+    '}',
+    "process.stdout.write(JSON.stringify({ 'x-agent-deck-standing-admin': secret }));",
+    '',
+  ].join('\n');
+  try {
+    const existing = await fs.readFile(helperPath, 'utf8');
+    if (existing === content) {
+      return helperPath;
+    }
+  } catch {
+    // write below
+  }
+  await fs.mkdir(path.dirname(helperPath), { recursive: true, mode: 0o700 });
+  await fs.writeFile(helperPath, content, { encoding: 'utf8', mode: 0o700 });
+  return helperPath;
+}
+
+/**
+ * NOT-1427: the standing-admin presentation `setup`/`use` write for one
+ * client and scope. Claude Code's global entry (its own ~/.claude.json)
+ * uses the connect-time `headersHelper`; every other entry — including
+ * the shared Claude/Muse per-folder `.mcp.json`, whose shape both
+ * clients must read identically (NOT-571) — carries the literal header,
+ * and its holding file is written mode 600 by the shared writers.
+ * The secret is ensured (created on first setup) and never returned to
+ * any logger: callers pass the presentation straight to the builders.
+ */
+export async function resolveStandingAdminPresentation(
+  client: 'claude' | 'codex' | 'cursor' | 'muse',
+  scope: 'global' | 'project',
+): Promise<StandingAdminPresentation> {
+  if (client === 'claude' && scope === 'global' && process.platform !== 'win32') {
+    await ensureClaudeHeadersHelper();
+    return { kind: 'headersHelper', helperPath: getClaudeHeadersHelperPath() };
+  }
+  const secret = (await readAdminSecret()) ?? (await ensureAdminSecret());
+  return { kind: 'literal', secret };
 }

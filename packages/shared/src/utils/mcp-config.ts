@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import { AGENT_DECK_STANDING_ADMIN_HEADER } from '../constants/trusted-session';
 import { sanitizeJsonText } from './strip-ansi';
 
 /** Shared recovery sentence for Cursor MCP diagnostics and docs (NOT-50, pure-MCP form NOT-567). */
@@ -23,6 +24,41 @@ export const MUSE_SCHEMA_VERSION = 1;
 export interface McpEndpoint {
   host: string;
   mcpPort: number;
+}
+
+/**
+ * NOT-1427: how a written entry presents the admin secret so the client
+ * connection is a standing-admin session. `literal` embeds the secret as
+ * the `x-agent-deck-standing-admin` header value (the holding config file
+ * must be mode 600 — see {@link writeJsonFile} options); `headersHelper`
+ * names a helper executable Claude Code runs at connect time to obtain
+ * the header (the helper reads the admin-secret file, so replacing the
+ * secret needs no re-run and no literal lands in the client config).
+ * Callers that pass neither keep the legacy headerless shape.
+ */
+export type StandingAdminPresentation =
+  | { kind: 'literal'; secret: string }
+  | { kind: 'headersHelper'; helperPath: string };
+
+export interface AgentDeckEntryOptions {
+  workspaceRoot?: string;
+  standingAdmin?: StandingAdminPresentation;
+}
+
+function literalStandingAdminHeader(
+  standingAdmin: StandingAdminPresentation | undefined,
+): Record<string, string> | undefined {
+  return standingAdmin?.kind === 'literal' && standingAdmin.secret
+    ? { [AGENT_DECK_STANDING_ADMIN_HEADER]: standingAdmin.secret }
+    : undefined;
+}
+
+function headersHelperPath(
+  standingAdmin: StandingAdminPresentation | undefined,
+): string | undefined {
+  return standingAdmin?.kind === 'headersHelper' && standingAdmin.helperPath
+    ? standingAdmin.helperPath
+    : undefined;
 }
 
 export function buildMcpUrl({ host, mcpPort }: McpEndpoint): string {
@@ -85,12 +121,13 @@ export type CodexAgentDeckEntry = {
  */
 export function buildCodexAgentDeckEntry(
   endpoint: McpEndpoint,
-  options: { workspaceRoot: string },
+  options: { workspaceRoot: string; standingAdmin?: StandingAdminPresentation },
 ): CodexAgentDeckEntry {
   return {
     url: buildMcpUrl(endpoint),
     http_headers: {
       'x-agent-deck-workspace': path.resolve(options.workspaceRoot),
+      ...literalStandingAdminHeader(options.standingAdmin),
     },
   };
 }
@@ -102,11 +139,23 @@ export function buildCodexAgentDeckEntry(
  * Per-folder entries written by `agent-deck use` use the same server name,
  * so they shadow this fallback where an assignment exists.
  */
-export function buildGlobalFallbackHttpEntry(endpoint: McpEndpoint): Record<string, unknown> {
-  return {
+export function buildGlobalFallbackHttpEntry(
+  endpoint: McpEndpoint,
+  options?: { standingAdmin?: StandingAdminPresentation },
+): Record<string, unknown> {
+  const entry: Record<string, unknown> = {
     type: 'http',
     url: buildMcpUrl(endpoint),
   };
+  const literal = literalStandingAdminHeader(options?.standingAdmin);
+  if (literal) {
+    entry.headers = literal;
+  }
+  const helper = headersHelperPath(options?.standingAdmin);
+  if (helper) {
+    entry.headersHelper = helper;
+  }
+  return entry;
 }
 
 /**
@@ -127,7 +176,7 @@ export function buildGlobalFallbackHttpEntry(endpoint: McpEndpoint): Record<stri
 export function buildAgentDeckEntry(
   client: McpClient,
   endpoint: McpEndpoint,
-  options?: { workspaceRoot?: string },
+  options?: AgentDeckEntryOptions,
 ): Record<string, unknown> {
   if (client === 'codex') {
     if (!options?.workspaceRoot) {
@@ -135,7 +184,10 @@ export function buildAgentDeckEntry(
         'buildAgentDeckEntry(codex) requires options.workspaceRoot for the x-agent-deck-workspace header',
       );
     }
-    return buildCodexAgentDeckEntry(endpoint, { workspaceRoot: options.workspaceRoot });
+    return buildCodexAgentDeckEntry(endpoint, {
+      workspaceRoot: options.workspaceRoot,
+      standingAdmin: options.standingAdmin,
+    });
   }
 
   if (client === 'claude-desktop') {
@@ -148,22 +200,36 @@ export function buildAgentDeckEntry(
   if (client === 'muse' || client === 'claude') {
     // NOT-571: Muse writes the identical entry Claude writes (NOT-563) —
     // the same <folder>/.mcp.json, the same shape — so the two clients no
-    // longer overwrite each other's agent-deck entry.
+    // longer overwrite each other's agent-deck entry. NOT-1427 keeps that
+    // invariant for the shared per-folder file: both take the literal
+    // presentation there. The `headersHelper` presentation is Claude-only
+    // (its global ~/.claude.json file) and never passed for Muse.
+    if (options?.standingAdmin?.kind === 'headersHelper' && client === 'muse') {
+      throw new Error(
+        'buildAgentDeckEntry(muse) cannot use a headersHelper standing-admin presentation; pass a literal presentation',
+      );
+    }
     if (options?.workspaceRoot) {
       // Per-folder pure-MCP entry: the daemon resolves the deck from
       // `.agent-deck/use.json` — no deck id in the file.
-      return {
+      const headers: Record<string, string> = {
+        'x-agent-deck-workspace': path.resolve(options.workspaceRoot),
+        ...literalStandingAdminHeader(options.standingAdmin),
+      };
+      const entry: Record<string, unknown> = {
         type: 'http',
         url: buildMcpUrl(endpoint),
-        headers: {
-          'x-agent-deck-workspace': path.resolve(options.workspaceRoot),
-        },
+        headers,
       };
+      const helper = headersHelperPath(options.standingAdmin);
+      if (helper) {
+        entry.headersHelper = helper;
+      }
+      return entry;
     }
-    // Global setup fallback: headerless pure HTTP, no launcher and no
-    // executable lookup. (The per-folder form above already returned, so
-    // no workspaceRoot is in scope here.)
-    return buildGlobalFallbackHttpEntry(endpoint);
+    // Global setup fallback: headerless pure HTTP unless the caller asks
+    // for a standing-admin presentation (NOT-1427 `setup` does).
+    return buildGlobalFallbackHttpEntry(endpoint, { standingAdmin: options?.standingAdmin });
   }
 
   if (client === 'cursor') {
@@ -176,15 +242,18 @@ export function buildAgentDeckEntry(
         url: buildMcpUrl(endpoint),
         headers: {
           'x-agent-deck-workspace': path.resolve(options.workspaceRoot),
+          ...literalStandingAdminHeader(options.standingAdmin),
         },
       };
     }
-    // NOT-567 global setup fallback: headerless pure HTTP, no launcher
-    // and no executable lookup. Unassigned folders connect through it
-    // and land in the explain-only session.
-    return {
-      url: buildMcpUrl(endpoint),
-    };
+    // NOT-567 global setup fallback: headerless pure HTTP unless the
+    // caller asks for a standing-admin presentation (NOT-1427 `setup`
+    // does). Unassigned folders connect through it and land in the
+    // explain-only session.
+    const literal = literalStandingAdminHeader(options?.standingAdmin);
+    return literal
+      ? { url: buildMcpUrl(endpoint), headers: literal }
+      : { url: buildMcpUrl(endpoint) };
   }
 
   throw new Error(`Unsupported client: ${client satisfies never}`);
@@ -210,15 +279,47 @@ export function isHttpAgentDeckEntry(entry: unknown): boolean {
  * to resolve.
  */
 export function readHttpWorkspaceHeader(entry: unknown): string | undefined {
+  return readHttpHeader(entry, 'x-agent-deck-workspace');
+}
+
+/**
+ * One named header value from a pure-MCP HTTP entry (NOT-1427): JSON
+ * clients carry `headers`, Codex's JSON/object forms carry
+ * `http_headers`. Returned as-is; never resolved or expanded.
+ */
+export function readHttpHeader(entry: unknown, headerName: string): string | undefined {
   if (!isHttpAgentDeckEntry(entry)) {
     return undefined;
   }
-  const headers = (entry as Record<string, unknown>).headers;
-  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
-    return undefined;
+  const record = entry as Record<string, unknown>;
+  for (const key of ['headers', 'http_headers'] as const) {
+    const headers = record[key];
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+      continue;
+    }
+    const value = (headers as Record<string, unknown>)[headerName];
+    if (typeof value === 'string' && value.length > 0) {
+      return value;
+    }
   }
-  const workspaceRoot = (headers as Record<string, unknown>)['x-agent-deck-workspace'];
-  return typeof workspaceRoot === 'string' && workspaceRoot.length > 0 ? workspaceRoot : undefined;
+  return undefined;
+}
+
+/**
+ * True when a written entry presents the admin secret (NOT-1427): a
+ * non-empty `x-agent-deck-standing-admin` literal header, or a Claude
+ * Code `headersHelper` (which supplies the header at connect time).
+ * Presence only — the value is never returned.
+ */
+export function entryPresentsStandingAdmin(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    return false;
+  }
+  const record = entry as Record<string, unknown>;
+  if (typeof record.headersHelper === 'string' && record.headersHelper.trim().length > 0) {
+    return true;
+  }
+  return readHttpHeader(entry, AGENT_DECK_STANDING_ADMIN_HEADER) !== undefined;
 }
 
 /**
@@ -350,9 +451,56 @@ export function mergeMcpServerConfig(
   };
 }
 
-export function writeJsonFile(filePath: string, data: Record<string, unknown>): void {
+/**
+ * NOT-1427: a config file holding a literal admin-secret copy must be
+ * readable by its owner alone. Tightens an existing file to mode 600
+ * before the write and verifies after; when the mode cannot be made
+ * owner-only the write stops with an error naming the file and the fix
+ * (the secret value is never in the message). Windows has no POSIX mode
+ * bits, so there is nothing to tighten or verify.
+ */
+export function prepareUserOnlyConfigFile(filePath: string, mode = 0o600): void {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    if (!fs.existsSync(filePath) || (fs.statSync(filePath).mode & 0o077) !== 0) {
+      fs.chmodSync(filePath, mode);
+    }
+  } catch {
+    throw new Error(
+      `Refusing to write the agent-deck admin secret into ${filePath}: it must be readable only by its owner (mode 600). ` +
+        `Fix: chmod 600 ${filePath}, then re-run setup.`,
+    );
+  }
+  if ((fs.statSync(filePath).mode & 0o077) !== 0) {
+    throw new Error(
+      `Refusing to write the agent-deck admin secret into ${filePath}: it must be readable only by its owner (mode 600). ` +
+        `Fix: chmod 600 ${filePath}, then re-run setup.`,
+    );
+  }
+}
+
+function enforceUserOnlyMode(filePath: string, mode: number): void {
+  prepareUserOnlyConfigFile(filePath, mode);
+}
+
+export function writeJsonFile(
+  filePath: string,
+  data: Record<string, unknown>,
+  options?: { mode?: number },
+): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  if (options?.mode !== undefined && fs.existsSync(filePath)) {
+    prepareUserOnlyConfigFile(filePath, options.mode);
+  }
+  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, {
+    encoding: 'utf8',
+    ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+  });
+  if (options?.mode !== undefined) {
+    enforceUserOnlyMode(filePath, options.mode);
+  }
 }
 
 export function readTextFile(filePath: string): string {
@@ -362,9 +510,18 @@ export function readTextFile(filePath: string): string {
   return fs.readFileSync(filePath, 'utf8');
 }
 
-export function writeTextFile(filePath: string, text: string): void {
+export function writeTextFile(filePath: string, text: string, options?: { mode?: number }): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, text, 'utf8');
+  if (options?.mode !== undefined && fs.existsSync(filePath)) {
+    prepareUserOnlyConfigFile(filePath, options.mode);
+  }
+  fs.writeFileSync(filePath, text, {
+    encoding: 'utf8',
+    ...(options?.mode !== undefined ? { mode: options.mode } : {}),
+  });
+  if (options?.mode !== undefined) {
+    enforceUserOnlyMode(filePath, options.mode);
+  }
 }
 
 /**
@@ -461,11 +618,24 @@ export function formatCodexMcpSection(entry: CodexAgentDeckEntry): string {
  * entries written by `agent-deck use` shadow it. No trailing newline —
  * the merge helper owns file framing.
  */
-export function formatCodexGlobalFallbackSection(endpoint: McpEndpoint): string {
-  return [
+export function formatCodexGlobalFallbackSection(
+  endpoint: McpEndpoint,
+  options?: { standingAdmin?: StandingAdminPresentation },
+): string {
+  const lines = [
     '[mcp_servers.agent-deck]',
     `url = "${escapeTomlBasicString(buildMcpUrl(endpoint))}"`,
-  ].join('\n');
+  ];
+  const literal = literalStandingAdminHeader(options?.standingAdmin);
+  if (literal) {
+    const headers = Object.entries(literal)
+      .map(
+        ([name, value]) => `"${escapeTomlBasicString(name)}" = "${escapeTomlBasicString(value)}"`,
+      )
+      .join(', ');
+    lines.push(`http_headers = { ${headers} }`);
+  }
+  return lines.join('\n');
 }
 
 /**
@@ -601,6 +771,50 @@ export function codexTomlHasLauncherEntry(existingText: string): boolean {
         depth = 0;
       }
       index += 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when Codex TOML's `agent-deck` entry presents the standing-admin
+ * header (NOT-1427): the header name appears in a managed
+ * `[mcp_servers.agent-deck]` section (or sub-table) or in a bare/dotted
+ * `agent-deck` definition under `[mcp_servers]`. Presence only — the
+ * value is never extracted.
+ */
+export function codexTomlPresentsStandingAdmin(existingText: string): boolean {
+  if (!existingText.includes(AGENT_DECK_STANDING_ADMIN_HEADER)) {
+    return false;
+  }
+  const lines = existingText.split('\n');
+  let inManaged = false;
+  let inServers = false;
+  let depth = 0;
+  let inAgentDeckBlock = false;
+  for (const line of lines) {
+    if (isTomlSectionHeader(line)) {
+      inManaged = CODEX_AGENT_DECK_SECTION_RE.test(line);
+      inServers = CODEX_MCP_SERVERS_SECTION_RE.test(line);
+      depth = 0;
+      inAgentDeckBlock = false;
+      continue;
+    }
+    if (inManaged && line.includes(AGENT_DECK_STANDING_ADMIN_HEADER)) {
+      return true;
+    }
+    if (inServers) {
+      if (depth === 0 && CODEX_MCP_SERVERS_AGENT_DECK_KEY_RE.test(line)) {
+        inAgentDeckBlock = true;
+      }
+      if (inAgentDeckBlock && line.includes(AGENT_DECK_STANDING_ADMIN_HEADER)) {
+        return true;
+      }
+      depth += tomlBracketDelta(line);
+      if (depth <= 0) {
+        depth = 0;
+        inAgentDeckBlock = false;
+      }
     }
   }
   return false;
@@ -780,6 +994,7 @@ export function writePerFolderMcpEntries(
   workspaceRoot: string,
   endpoint: McpEndpoint,
   clients: McpClient[],
+  options?: { standingAdmin?: Partial<Record<McpClient, StandingAdminPresentation>> },
 ): Array<{ client: McpClient; path: string }> {
   const written: Array<{ client: McpClient; path: string }> = [];
   const root = path.resolve(workspaceRoot);
@@ -795,17 +1010,19 @@ export function writePerFolderMcpEntries(
     if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
       throw new Error(`Refusing to write MCP config outside the workspace: ${configPath}`);
     }
+    const standingAdmin = options?.standingAdmin?.[client];
+    const literalMode = standingAdmin?.kind === 'literal' ? { mode: 0o600 } : undefined;
     if (client === 'codex') {
       const section = formatCodexMcpSection(
-        buildCodexAgentDeckEntry(endpoint, { workspaceRoot: root }),
+        buildCodexAgentDeckEntry(endpoint, { workspaceRoot: root, standingAdmin }),
       );
-      writeTextFile(configPath, mergeCodexTomlConfig(readTextFile(configPath), section));
+      writeTextFile(configPath, mergeCodexTomlConfig(readTextFile(configPath), section), literalMode);
       written.push({ client, path: configPath });
       continue;
     }
-    const entry = buildAgentDeckEntry(client, endpoint, { workspaceRoot: root });
+    const entry = buildAgentDeckEntry(client, endpoint, { workspaceRoot: root, standingAdmin });
     const merged = mergeMcpServerConfig(readJsonFile(configPath), entry);
-    writeJsonFile(configPath, merged);
+    writeJsonFile(configPath, merged, literalMode);
     written.push({ client, path: configPath });
   }
   return written;

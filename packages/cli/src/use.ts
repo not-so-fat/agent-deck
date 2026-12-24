@@ -4,6 +4,7 @@ import path from 'node:path';
 import { ensureGitExcluded, gitLookupHitsCeiling } from '@agent-deck/shared';
 import { createCollectionAdmin } from './backend-runtime';
 import { parseCliMcpPort } from './defaults';
+import { resolveStandingAdminPresentation } from './admin-secret';
 import {
   buildMcpUrl,
   isMcpLaunchEntry,
@@ -12,6 +13,7 @@ import {
   writePerFolderMcpEntries,
   type McpClient,
   type McpEndpoint,
+  type StandingAdminPresentation,
 } from './mcp-config';
 import { formatCursorMcpInspection, inspectCursorMcpConfig } from './cursor-mcp-inspect';
 import {
@@ -175,20 +177,28 @@ function stubTargets(target: UseClientTarget): { cursor: boolean; claude: boolea
   };
 }
 
-function writeProjectMcpConfigs(
+async function writeProjectMcpConfigs(
   parsed: UseOptions,
   endpoint: McpEndpoint,
-): Array<{ client: McpClient; path: string }> {
+): Promise<Array<{ client: McpClient; path: string }>> {
   if (parsed.skipMcp) {
     return [];
   }
+  const targets = clientsToWrite(parsed.clients);
+  // NOT-1427: per-folder entries present the admin secret (literal
+  // header, mode-600 files via the shared writer) so the connection is
+  // a standing-admin session — including the shared Claude/Muse
+  // `.mcp.json`, which both clients read with the identical shape.
+  const standingAdmin: Partial<Record<McpClient, StandingAdminPresentation>> = {};
+  for (const client of targets) {
+    if (client === 'claude-desktop') {
+      continue;
+    }
+    standingAdmin[client] = await resolveStandingAdminPresentation(client, 'project');
+  }
   // NOT-597: shared writer (moved to @agent-deck/shared) so `use` and the
   // daemon approval path write identical per-folder entries.
-  return writePerFolderMcpEntries(
-    parsed.workspaceRoot,
-    endpoint,
-    clientsToWrite(parsed.clients),
-  );
+  return writePerFolderMcpEntries(parsed.workspaceRoot, endpoint, targets, { standingAdmin });
 }
 
 /**
@@ -242,7 +252,7 @@ function warnMuseProjectEntry(workspaceRoot: string): void {
       `Muse MCP: ${userSettingsPath} still holds Agent Deck's legacy launcher entry, which Muse rejects against the project HTTP entry (invalid_transport_combination) — agent-deck is omitted in this folder.`,
     );
     console.warn(
-      '  Re-run `agent-deck setup --client muse` to replace it with the headerless HTTP fallback, then reload MCP.',
+      '  Re-run `agent-deck setup --client muse` to replace it with the HTTP fallback presenting the standing-admin header, then reload MCP.',
     );
   }
 }
@@ -272,7 +282,7 @@ async function runUseWorkspaceOnlyRepair(
   });
   // NOT-567: `use` writes per-folder entries only. The global headerless
   // fallback is `setup`'s job and is never touched here.
-  const mcpWritten = writeProjectMcpConfigs(parsed, endpoint);
+  const mcpWritten = await writeProjectMcpConfigs(parsed, endpoint);
   ensureGitExcluded(parsed.workspaceRoot);
   const stubs = emptyStubSync(parsed.workspaceRoot);
   const cleanup = cleanupLegacyStubs(parsed.workspaceRoot, stubTargets(parsed.clients));
@@ -317,7 +327,7 @@ async function runUseFullPath(
     mcpUrl,
   });
 
-  const mcpWritten = writeProjectMcpConfigs(parsed, endpoint);
+  const mcpWritten = await writeProjectMcpConfigs(parsed, endpoint);
 
   const stubs = syncPlaybookStubs(parsed.workspaceRoot, playbooks, stubTargets(parsed.clients));
   const cleanup = cleanupLegacyStubs(parsed.workspaceRoot, stubTargets(parsed.clients));

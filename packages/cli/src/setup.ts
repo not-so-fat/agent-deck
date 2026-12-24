@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 
+import { resolveStandingAdminPresentation } from './admin-secret';
 import { installAgentHarness } from './agent-harness';
 import { setupCodexMarketplace, type CodexRunner } from './codex-plugin';
 import { getAgentDeckVersion } from './version';
@@ -21,6 +22,7 @@ import {
   type McpClient,
   type McpEndpoint,
   type SetupScope,
+  type StandingAdminPresentation,
 } from './mcp-config';
 import { formatLegacyStubCleanupMessage, removeLegacyPlaybookStubs } from './playbook-stubs';
 import { installStatusline, type StatuslineClient } from './statusline-setup';
@@ -232,9 +234,10 @@ Options:
 
 Setup installs host guidance, MCP config where the host owns it, and on macOS: SwiftBar plugin.
 Terminal status line only for Cursor CLI and Claude Code (--statusline/--no-statusline).
-Codex connects over pure MCP: setup writes the global headerless HTTP fallback and merges AGENTS.md (the plugin supplies skills, not transport).
-Cursor connects over pure MCP: setup writes the global headerless HTTP fallback and agent-deck use writes the per-folder entry (the plugin supplies skills, not transport).
-Muse connects over pure MCP: setup writes the global headerless HTTP fallback (no executable lookup); trust the folder and reload MCP so the entry loads.
+Codex connects over pure MCP: setup writes the global HTTP fallback presenting the admin secret (standing admin) and merges AGENTS.md (the plugin supplies skills, not transport).
+Cursor connects over pure MCP: setup writes the global HTTP fallback presenting the admin secret (standing admin) and agent-deck use writes the per-folder entry (the plugin supplies skills, not transport).
+Muse connects over pure MCP: setup writes the global HTTP fallback presenting the admin secret (standing admin) (no executable lookup); trust the folder and reload MCP so the entry loads.
+After the admin secret is replaced, re-run setup for literal-header clients (codex, cursor, muse, and per-folder entries); Claude Code's global entry reads the secret through its headersHelper at connect time and needs no re-run.
 Muse global setup installs native bootstrap skills; --scope project merges root AGENTS.md (trust the workspace so Muse loads it). No Muse status line or plugin install.
 (+ Homebrew SwiftBar install when run interactively in a terminal).`);
 }
@@ -327,12 +330,39 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
   };
   const scope = parsed.scope ?? 'global';
 
+  // NOT-1427: every entry written below presents the admin secret so the
+  // connection is a standing-admin session. Claude Code's global entry
+  // resolves it through a connect-time headersHelper; literal entries
+  // are written mode 600 by the shared writers. The secret value never
+  // reaches argv (the Claude CLI registration below carries no header)
+  // or any log line.
+  let standingAdmin: StandingAdminPresentation | undefined;
+  if (client !== 'claude-desktop') {
+    try {
+      standingAdmin = await resolveStandingAdminPresentation(client, scope);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
+  }
+  const literalMode =
+    standingAdmin?.kind === 'literal' ? { mode: 0o600 } : undefined;
+
   if (client === 'codex') {
     if (scope === 'global') {
       const codexConfigPath = resolveConfigPath('codex', 'global');
-      const section = formatCodexGlobalFallbackSection(endpoint);
-      writeTextFile(codexConfigPath, mergeCodexTomlConfig(readTextFile(codexConfigPath), section));
-      console.log(`Wrote global agent-deck fallback (headerless HTTP, no executable lookup) → ${codexConfigPath}`);
+      const section = formatCodexGlobalFallbackSection(endpoint, { standingAdmin });
+      try {
+        writeTextFile(
+          codexConfigPath,
+          mergeCodexTomlConfig(readTextFile(codexConfigPath), section),
+          literalMode,
+        );
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        return 1;
+      }
+      console.log(`Wrote global agent-deck fallback (standing-admin header, no executable lookup) → ${codexConfigPath}`);
       await setupCodexMarketplace(getAgentDeckVersion(), codexRunner);
       console.log('Unassigned folders land in the explain-only session; `agent-deck use <deck>` writes the per-folder entry.');
     } else {
@@ -345,22 +375,43 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
   if (client === 'claude') {
     // Project scope must keep the workspace header (same NOT-563 shape
     // `agent-deck use` writes); a headerless project entry would silently
-    // drop the folder into the unassigned session.
+    // drop the folder into the unassigned session. The `claude mcp add`
+    // registration below never carries the secret (never in argv); the
+    // deterministic file merge after it is authoritative and writes the
+    // standing-admin presentation (headersHelper globally, the literal
+    // header in the shared project file).
     const claudeWorkspaceRoot = scope === 'project' ? process.cwd() : undefined;
     const added = await tryClaudeCliAdd(scope, endpoint, { workspaceRoot: claudeWorkspaceRoot });
-    if (added.ok) {
-      const target = scope === 'project' ? '.mcp.json' : '~/.claude.json';
-      if (scope === 'project') {
-        console.log(`Configured Claude Code via \`claude mcp add\` → ${target} (per-folder HTTP entry with workspace header)`);
-        console.log('Approve the project agent-deck entry when prompted, then reload MCP.');
-      } else {
-        console.log(`Configured Claude Code via \`claude mcp add\` → ${target} (headerless HTTP fallback, no executable lookup)`);
-        console.log('Unassigned folders land in the explain-only session; `agent-deck use <deck>` writes the per-folder entry.');
-      }
-      console.log('Verify: claude mcp list');
-      return await finishSetup(client, scope, endpoint, parsed.start === true, parsed.statusline, parsed.menubar);
+    const claudeConfigPath = resolveConfigPath('claude', scope);
+    try {
+      writeJsonFile(
+        claudeConfigPath,
+        mergeMcpServerConfig(
+          readJsonFile(claudeConfigPath),
+          buildAgentDeckEntry('claude', endpoint, {
+            workspaceRoot: claudeWorkspaceRoot,
+            standingAdmin,
+          }),
+        ),
+        literalMode,
+      );
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
     }
-    console.warn(`Claude CLI failed (${added.error ?? 'unknown error'}) — writing ${resolveConfigPath('claude', scope)} instead`);
+    if (!added.ok) {
+      console.warn(`Claude CLI failed (${added.error ?? 'unknown error'}) — wrote ${claudeConfigPath} instead`);
+    }
+    const target = scope === 'project' ? '.mcp.json' : '~/.claude.json';
+    if (scope === 'project') {
+      console.log(`Configured Claude Code → ${target} (per-folder HTTP entry with workspace + standing-admin headers)`);
+      console.log('Approve the project agent-deck entry when prompted, then reload MCP.');
+    } else {
+      console.log(`Configured Claude Code → ${target} (standing-admin header via headersHelper, no executable lookup)`);
+      console.log('Unassigned folders land in the explain-only session; `agent-deck use <deck>` writes the per-folder entry.');
+    }
+    console.log('Verify: claude mcp list');
+    return await finishSetup(client, scope, endpoint, parsed.start === true, parsed.statusline, parsed.menubar);
   }
 
   if (client === 'cursor' && scope === 'global') {
@@ -388,12 +439,21 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
       );
       return await finishSetup(client, scope, endpoint, parsed.start === true, parsed.statusline, parsed.menubar);
     }
-    writeJsonFile(
-      cursorGlobalPath,
-      mergeMcpServerConfig(cursorGlobalConfig, buildAgentDeckEntry('cursor', endpoint)),
-    );
+    try {
+      writeJsonFile(
+        cursorGlobalPath,
+        mergeMcpServerConfig(
+          cursorGlobalConfig,
+          buildAgentDeckEntry('cursor', endpoint, { standingAdmin }),
+        ),
+        literalMode,
+      );
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
     console.log(
-      `Wrote global agent-deck fallback (headerless HTTP, no executable lookup) → ${cursorGlobalPath}`,
+      `Wrote global agent-deck fallback (standing-admin header, no executable lookup) → ${cursorGlobalPath}`,
     );
     console.log(
       'Unassigned folders land in the explain-only session; `agent-deck use <deck>` writes the per-folder entry.',
@@ -433,16 +493,21 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
     try {
       museMerged = mergeMuseServerConfig(
         museGlobalConfig,
-        buildGlobalFallbackHttpEntry(endpoint),
+        buildGlobalFallbackHttpEntry(endpoint, { standingAdmin }),
         museGlobalPath,
       );
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       return 1;
     }
-    writeJsonFile(museGlobalPath, museMerged);
+    try {
+      writeJsonFile(museGlobalPath, museMerged, literalMode);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
     console.log(
-      `Wrote global agent-deck fallback (headerless HTTP, no executable lookup) → ${museGlobalPath}`,
+      `Wrote global agent-deck fallback (standing-admin header, no executable lookup) → ${museGlobalPath}`,
     );
     console.log(
       'Unassigned folders land in the explain-only session; run `agent-deck use <deck>` in each folder that needs a persistent assignment, then reload MCP.',
@@ -488,12 +553,15 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
   // NOT-572: Muse project scope writes the same headed HTTP entry Claude
   // writes — no launcher remains on the Muse path.
   const workspaceRoot =
-    (client === 'cursor' || client === 'claude' || client === 'muse') && scope === 'project'
-      ? process.cwd()
-      : undefined;
-  const entry = buildAgentDeckEntry(client, endpoint, { workspaceRoot });
+    (client === 'cursor' || client === 'muse') && scope === 'project' ? process.cwd() : undefined;
+  const entry = buildAgentDeckEntry(client, endpoint, { workspaceRoot, standingAdmin });
   const merged = mergeMcpServerConfig(existingConfig, entry);
-  writeJsonFile(configPath, merged);
+  try {
+    writeJsonFile(configPath, merged, literalMode);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
 
   console.log(`Wrote agent-deck MCP config → ${configPath}`);
   if (client === 'claude-desktop') {
@@ -522,7 +590,7 @@ function printNextSteps(
   }
   step += 1;
   if (client === 'codex') {
-    console.log(`  ${step}. MCP endpoint → ${buildMcpUrl(endpoint)} (global headerless HTTP fallback; no executable lookup)`);
+    console.log(`  ${step}. MCP endpoint → ${buildMcpUrl(endpoint)} (global HTTP fallback presenting the standing-admin header; no executable lookup)`);
     step += 1;
     console.log(`  ${step}. Verify the Agent Deck Codex plugin (skills) with \`codex plugin list --marketplace agent-deck\``);
     step += 1;
@@ -530,7 +598,7 @@ function printNextSteps(
     step += 1;
     console.log(`  ${step}. Trust the folder, approve the project entry, then start a new Codex task so MCP + AGENTS.md guidance reload`);
   } else if (client === 'muse') {
-    console.log(`  ${step}. MCP endpoint → ${buildMcpUrl(endpoint)} (global headerless HTTP fallback; no executable lookup)`);
+    console.log(`  ${step}. MCP endpoint → ${buildMcpUrl(endpoint)} (global HTTP fallback presenting the standing-admin header; no executable lookup)`);
     step += 1;
     if (scope === 'project') {
       console.log(`  ${step}. Trust this workspace so Muse loads root AGENTS.md, then start a new Muse process so MCP + guidance reload`);
@@ -542,7 +610,7 @@ function printNextSteps(
     step += 1;
     console.log(`  ${step}. In Muse, \`/mcp\` should show agent-deck; unassigned folders land in the explain-only session (no Agent Deck status line for Muse)`);
   } else if (client === 'cursor') {
-    console.log(`  ${step}. MCP endpoint → ${buildMcpUrl(endpoint)} (global headerless HTTP fallback; no executable lookup)`);
+    console.log(`  ${step}. MCP endpoint → ${buildMcpUrl(endpoint)} (global HTTP fallback presenting the standing-admin header; no executable lookup)`);
     step += 1;
     console.log(`  ${step}. Verify the Agent Deck Cursor plugin (skills) is installed, enabled, and current`);
     step += 1;
