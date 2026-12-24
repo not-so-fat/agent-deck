@@ -1049,6 +1049,7 @@ describe('NOT-1427 per-folder standing-admin entries', () => {
     fs.writeFileSync(path.join(deckHome, 'admin-secret'), `${SECRET}\n`, { mode: 0o600 });
     const previousHome = process.env.AGENT_DECK_HOME;
     process.env.AGENT_DECK_HOME = deckHome;
+    createCollectionAdminMock.mockImplementation(defaultCollectionAdmin);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
