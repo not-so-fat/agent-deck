@@ -205,6 +205,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       homeDir: home,
       grantStore,
       auditStore: audit,
+      trustedSessionStore: store,
     });
     mcpServer = started.server;
 
@@ -508,9 +509,13 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const ctx = await setup();
     const admin = await open(ctx, standingHeaders(ctx.deckA.id));
 
+    // A deck name carrying URL-significant characters must still resolve
+    // through fetchDeck (the ref is URL-encoded into /api/decks/:id).
+    const weirdDeck = await ctx.db.createDeck({ name: 'gamma/delta?x#y' });
+
     const issued = await call(ctx, admin, 'issue_key', {
       label: 'worker-beta',
-      decks: ['beta'],
+      decks: ['beta', weirdDeck.name],
     });
     expect(issued.isError, JSON.stringify(issued.data)).toBe(false);
 
@@ -521,7 +526,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const entry = keys.find((candidate) => candidate.id === issued.data.id);
     expect(entry).toMatchObject({
       label: 'worker-beta',
-      decks: [ctx.deckB.id],
+      decks: [ctx.deckB.id, weirdDeck.id],
       revoked: false,
     });
     expect(typeof entry?.createdAt).toBe('string');
@@ -554,6 +559,12 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const bound = await callToolMcpResult(ctx.port, grantSessionId!, 'get_bound_deck', {}, rpcId, auth);
     expect(bound.isError, JSON.stringify(bound.data)).toBe(false);
 
+    // The key's live runtime session row (parity with the HTTP revoke
+    // route's revokeRuntimeSessionsByGrant second layer).
+    const runtimeRowId = ctx.store.findActiveRuntimeSessionByMcpSessionId(grantSessionId!)?.sessionId;
+    expect(runtimeRowId).toBeTruthy();
+    expect(ctx.store.getRuntimeSessionRow(runtimeRowId!)?.revoked_at).toBeNull();
+
     process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '0';
     const revoked = await call(ctx, admin, 'revoke_key', { id: issued.data.id });
     expect(revoked.isError, JSON.stringify(revoked.data)).toBe(false);
@@ -562,6 +573,8 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       label: 'worker-revoke',
       revoked: true,
     });
+    expect(revoked.data.sessionsRevoked).toBeGreaterThanOrEqual(1);
+    expect(ctx.store.getRuntimeSessionRow(runtimeRowId!)?.revoked_at).toBeTruthy();
     expect(ctx.audit.list({ limit: 50 })).toContainEqual(
       expect.objectContaining({
         actor: 'owner',

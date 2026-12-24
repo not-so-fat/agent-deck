@@ -146,6 +146,14 @@ export type McpToolHost = {
    * target = grant id only — never a key value or label-bearing payload).
    */
   recordGrantAudit?: (event: 'grant.created' | 'grant.revoked', targetId: string) => void;
+  /**
+   * NOT-1428 repair: revoke every live runtime session bound to a grant,
+   * mirroring `POST /api/agent-grants/:id/revoke`
+   * (`trustedSessionStore.revokeRuntimeSessionsByGrant`) as the second
+   * safety layer beside the MCP per-request revalidation. Returns the
+   * number of sessions newly revoked; absent on unit-test hosts.
+   */
+  revokeRuntimeSessionsByGrant?: (grantId: string) => number;
 };
 
 const cardTypeSchema = z.enum(['service', 'credential', 'playbook']);
@@ -1511,7 +1519,7 @@ function registerEditingTools(host: McpToolHost): void {
   r('revoke_key', {
     title: 'Revoke Key',
     description:
-      'Admin-only: revoke a key by id. The key fails closed at its next request; there is no un-revoke — issue a new key instead.',
+      'Admin-only: revoke a key by id. The key fails closed at its next request and its live runtime sessions are revoked too; there is no un-revoke — issue a new key instead.',
     inputSchema: {
       id: z.string().optional(),
       key_id: z.string().optional(),
@@ -1609,12 +1617,18 @@ async function handleRevokeKey(
     host.recordGrantAudit?.('grant.revoked', id);
     revokedAt = store.getGrant(id)?.revokedAt ?? null;
   }
+  // Parity with POST /api/agent-grants/:id/revoke: fail closed immediately
+  // by revoking the key's live runtime sessions too (the MCP per-request
+  // revalidation is the second layer, and backend routes authenticated by
+  // x-agent-deck-session only check runtime_sessions.revoked_at).
+  const sessionsRevoked = host.revokeRuntimeSessionsByGrant?.(id) ?? 0;
   return host.toolResult({
     id: existing.id,
     label: existing.label,
     decks: existing.allowedDecks,
     revoked: true,
     revokedAt,
+    sessionsRevoked,
   });
 }
 
