@@ -12,6 +12,12 @@ timer owns each half. Two clocks, two jobs — never mix them:
 The four native HTTP clients connect directly. The bridge behavior below applies
 to Claude Desktop and legacy launcher entries.
 
+## Standing-admin connections (NOT-1427)
+
+Entries written by `agent-deck setup --client codex|claude|cursor|muse` and `agent-deck use <deck>` present the box's admin secret in the `x-agent-deck-standing-admin` header, so the owner's own sessions are standing-admin sessions for their whole lifetime (standing `agent-admin` mode, no elevation request, no lease lapse — see `standing-admin.http.test.ts`). Claude Code's global entry obtains the header at connect time through a `headersHelper` that reads the admin-secret file; literal-header entries (the other clients, and every per-folder entry) hold the secret in a mode-600 config file. A headerless connection still connects as a normal session; nothing about what the daemon accepts changed.
+
+Replacing the admin secret: reload MCP for Claude Code global entries (the helper re-reads the file). For literal entries, re-run `agent-deck setup --client <client>` (and `agent-deck use <deck>` in pinned folders) to rewrite the header, then reload MCP. `agent-deck status`/`doctor` report per client whether the entry presents the header, without the value.
+
 ## Steady state
 
 A heartbeat-capable bridge (`x-agent-deck-bridge-liveness: 1` on every

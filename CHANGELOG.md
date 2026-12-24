@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Standing-admin client entries from setup (NOT-1427)
+
+- `agent-deck setup --client codex|claude|cursor|muse` and `agent-deck use <deck>` now write entries that present the admin secret in the `x-agent-deck-standing-admin` header, so the owner's own sessions connect as standing deck-admin. Claude Code's global entry uses a connect-time `headersHelper` that reads the admin-secret file (no literal copy, no re-run after the secret is replaced); the other clients and all per-folder entries hold the literal header in mode-600 config files, and setup stops naming the file if it cannot be made owner-only. Re-running setup is idempotent and repairs an existing headerless Deck entry without touching unrelated entries. `agent-deck status` and `agent-deck doctor` report per client whether the entry presents the header, without the value. After replacing the admin secret, re-run setup (and `use` in pinned folders) for the literal-header clients and reload MCP; Claude Code global entries need only the reload. Headerless connections still work unchanged.
+
 ## 4.0.0 — 2026-12-23
 
 Retire per-run grants and port 2211; worker-decks --json with deck IDs
