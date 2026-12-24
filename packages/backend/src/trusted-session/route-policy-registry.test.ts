@@ -49,6 +49,8 @@ describe('HTTP route policy registry', () => {
     expect(resolveRoutePolicy('POST', '/api/evaluation-scenarios')).toBe('requireDashboard');
     expect(resolveRoutePolicy('GET', '/api/evaluation-scenarios/es_123')).toBe('requireDashboard');
     expect(resolveRoutePolicy('PUT', '/api/evaluation-scenarios/es_123')).toBe('requireDashboard');
+    // NOT-1435: the grant capabilities route is gone — no policy row for it.
+    expect(resolveRoutePolicy('PUT', '/api/agent-grants/ag_123/capabilities')).toBeNull();
   });
 
   it('resolves collection reads to requireDeckAdmin (NOT-703)', () => {

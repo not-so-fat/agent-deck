@@ -26,6 +26,22 @@ declare module 'fastify' {
 
 export const registeredHttpRoutes: RegisteredRoute[] = [];
 
+/** True when a registered Fastify route pattern matches method + pathname. */
+function hasRegisteredRoute(method: string, pathname: string): boolean {
+  return registeredHttpRoutes.some((route) => {
+    if (route.method !== method) {
+      return false;
+    }
+    const pattern = route.url
+      .split('/')
+      .map((segment) =>
+        segment.startsWith(':') ? '[^/]+' : segment === '*' ? '.*' : segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      )
+      .join('/');
+    return new RegExp(`^${pattern}$`).test(pathname);
+  });
+}
+
 export function registerHttpPolicyHook(fastify: FastifyInstance): void {
   registeredHttpRoutes.length = 0;
 
@@ -52,10 +68,17 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
 
     const policy = resolveRoutePolicy(request.method, pathname);
     if (!policy) {
-      return sendTrustedAuthError(
-        reply,
-        new TrustedAuthError('DASHBOARD_REQUIRED', `No authorization policy for ${request.method} ${pathname}`),
-      );
+      // NOT-1435: a path with no policy row and no registered route is
+      // simply gone (e.g. the retired grant capabilities route) — fall
+      // through so Fastify answers its 404. A registered route that is
+      // missing its policy row stays fail-closed with a 403.
+      if (hasRegisteredRoute(request.method.toUpperCase(), pathname)) {
+        return sendTrustedAuthError(
+          reply,
+          new TrustedAuthError('DASHBOARD_REQUIRED', `No authorization policy for ${request.method} ${pathname}`),
+        );
+      }
+      return;
     }
 
     if (policy === 'allowPublic') {

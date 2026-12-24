@@ -55,15 +55,10 @@ export type ClientPrincipal =
     };
 
 /**
- * An authenticated bearer grant. `runsEnabled` is the explicit agent-run
- * capability (NOT-480): model spend and host filesystem authority are never
- * implied by MCP access, so it defaults off and only the owner turns it on.
+ * An authenticated bearer grant. NOT-1435: a key is a label and a deck
+ * list only — the retired agent-run capabilities are not carried here.
  */
-export type GrantPrincipal = Extract<ClientPrincipal, { kind: 'grant' }> & {
-  runsEnabled: boolean;
-  /** Run-finalization capability (NOT-486): separate from, and in addition to, `runsEnabled`. */
-  finalizationEnabled: boolean;
-};
+export type GrantPrincipal = Extract<ClientPrincipal, { kind: 'grant' }>;
 
 /** Persisted grant row (never carries the bearer secret). */
 export type ClientGrant = {
@@ -72,10 +67,6 @@ export type ClientGrant = {
   verifierVersion: string;
   defaultDeck: string;
   allowedDecks: string[];
-  /** Agent-run capability (NOT-480); false = MCP-only. */
-  runsEnabled: boolean;
-  /** Run-finalization capability (NOT-486); false = cannot finalize runs. */
-  finalizationEnabled: boolean;
   installationId: string;
   createdAt: string;
   expiresAt: string | null;
@@ -102,8 +93,6 @@ type GrantRow = {
   secret_hash: string;
   default_deck: string;
   allowed_decks: string;
-  runs_enabled: number;
-  finalization_enabled: number;
   installation_id: string;
   created_at: string;
   expires_at: string | null;
@@ -112,8 +101,8 @@ type GrantRow = {
   grant_kind: string | null;
 };
 
-const GRANT_COLUMNS = `id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
-  finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at, grant_kind`;
+const GRANT_COLUMNS = `id, label, verifier_version, secret_hash, default_deck, allowed_decks,
+  installation_id, created_at, expires_at, revoked_at, last_used_at, grant_kind`;
 
 function hashSecret(secret: string): string {
   return createHash('sha256').update(secret, 'utf8').digest('hex');
@@ -170,10 +159,6 @@ export type IssueGrantInput = {
   label: string;
   defaultDeck: string;
   allowedDecks?: string[];
-  /** Explicit agent-run capability (NOT-480). Omitted = MCP-only. */
-  runsEnabled?: boolean;
-  /** Explicit run-finalization capability (NOT-486). Omitted = cannot finalize. */
-  finalizationEnabled?: boolean;
   expiresAt?: string | null;
   installationId?: string;
 };
@@ -211,15 +196,11 @@ export class ClientGrantStore {
       CREATE INDEX IF NOT EXISTS agent_grants_installation_idx
         ON agent_grants (installation_id);
     `);
-    // NOT-480: grants issued before the run capability existed stay MCP-only.
+    // NOT-1435: the retired run-capability columns (`runs_enabled`,
+    // `finalization_enabled`) are no longer created or read. An existing
+    // database may still carry them; they stay in place unread (no
+    // destructive migration) and never surface on the grant shape.
     const columns = this.db.prepare(`PRAGMA table_info(agent_grants)`).all() as Array<{ name: string }>;
-    if (!columns.some((column) => column.name === 'runs_enabled')) {
-      this.db.exec(`ALTER TABLE agent_grants ADD COLUMN runs_enabled INTEGER NOT NULL DEFAULT 0`);
-    }
-    // NOT-486: no existing grant gains finalization authority.
-    if (!columns.some((column) => column.name === 'finalization_enabled')) {
-      this.db.exec(`ALTER TABLE agent_grants ADD COLUMN finalization_enabled INTEGER NOT NULL DEFAULT 0`);
-    }
     // NOT-1393: `grant_kind` survives only so rows an older version
     // persisted as per-run runner grants stay recognizable — and keep
     // failing authentication — after the upgrade. No new runner rows
@@ -250,10 +231,10 @@ export class ClientGrantStore {
     this.db
       .prepare(
         `INSERT INTO agent_grants
-         (id, label, verifier_version, secret_hash, default_deck, allowed_decks, runs_enabled,
-          finalization_enabled, installation_id, created_at, expires_at, revoked_at, last_used_at,
+         (id, label, verifier_version, secret_hash, default_deck, allowed_decks,
+          installation_id, created_at, expires_at, revoked_at, last_used_at,
           grant_kind)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
       )
       .run(
         id,
@@ -262,8 +243,6 @@ export class ClientGrantStore {
         hashSecret(secret),
         defaultDeck,
         JSON.stringify(allowed),
-        input.runsEnabled ? 1 : 0,
-        input.finalizationEnabled ? 1 : 0,
         input.installationId ?? this.installationId,
         this.nowIso(),
         input.expiresAt ?? null,
@@ -333,31 +312,7 @@ export class ClientGrantStore {
       label: row.label,
       defaultDeck: row.default_deck,
       allowedDecks: parseAllowedDecks(row.allowed_decks),
-      runsEnabled: row.runs_enabled === 1,
-      finalizationEnabled: row.finalization_enabled === 1,
     };
-  }
-
-  /**
-   * Owner toggle for the agent-run capability (NOT-480). Revoked grants stay
-   * revoked; returns false when the grant is unknown or revoked.
-   */
-  setRunsEnabled(id: string, enabled: boolean): boolean {
-    const result = this.db
-      .prepare(`UPDATE agent_grants SET runs_enabled = ? WHERE id = ? AND revoked_at IS NULL`)
-      .run(enabled ? 1 : 0, id);
-    return result.changes > 0;
-  }
-
-  /**
-   * Owner toggle for the run-finalization capability (NOT-486); same rules
-   * as runs.
-   */
-  setFinalizationEnabled(id: string, enabled: boolean): boolean {
-    const result = this.db
-      .prepare(`UPDATE agent_grants SET finalization_enabled = ? WHERE id = ? AND revoked_at IS NULL`)
-      .run(enabled ? 1 : 0, id);
-    return result.changes > 0;
   }
 
   /**
@@ -396,8 +351,6 @@ function toPublicGrant(row: GrantRow): ClientGrantPublic {
     label: row.label,
     defaultDeck: row.default_deck,
     allowedDecks: parseAllowedDecks(row.allowed_decks),
-    runsEnabled: row.runs_enabled === 1,
-    finalizationEnabled: row.finalization_enabled === 1,
     installationId: row.installation_id,
     createdAt: row.created_at,
     expiresAt: row.expires_at,

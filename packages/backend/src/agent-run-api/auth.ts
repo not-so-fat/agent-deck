@@ -25,11 +25,12 @@ export function auditRunTarget(pathname: string): string {
 
 /**
  * NOT-480: authenticate an agent-run route. The caller must present an
- * `adg_` grant bearer that is live (not revoked or expired) and explicitly
- * run-enabled; MCP-only grants never gain model-spend or filesystem
- * authority. Every unauthenticated case returns the same 401. Deck scope is
- * checked per run by the route, because the deck lives in the body or the
- * run record.
+ * `adg_` grant bearer that is live (not revoked or expired). NOT-1435
+ * removed the run capabilities from keys, so there is no capability left
+ * to check: every live grant passes this gate and the retired handlers
+ * answer their stable 404. Every unauthenticated case returns the same
+ * 401. Deck scope is checked per run by the route, because the deck
+ * lives in the body or the run record.
  */
 export function authenticateRunGrant(
   request: FastifyRequest,
@@ -50,10 +51,6 @@ export function authenticateRunGrant(
   if (!grant) {
     deny(UNAUTHENTICATED_RUN_ACTOR, 'invalid_credentials');
     return new TrustedAuthError('GRANT_REQUIRED', 'A valid agent grant bearer token is required');
-  }
-  if (!grant.runsEnabled) {
-    deny(grant.grantId as AuditActor, 'run_capability_required');
-    return new TrustedAuthError('RUN_CAPABILITY_REQUIRED', 'This grant is not enabled for agent runs');
   }
   return grant;
 }

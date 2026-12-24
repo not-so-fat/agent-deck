@@ -14,6 +14,7 @@ import { AuditStore } from '../audit/store';
 import { DatabaseManager } from '../models/database';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
+import { resolveRoutePolicy } from '../trusted-session/route-policy-registry';
 import { TrustedSessionStore } from '../trusted-session/store';
 import { registerAgentGrantRoutes } from './agent-grants';
 
@@ -204,9 +205,23 @@ describe('owner-only agent grants (NOT-318)', () => {
     expect(response.json().data.grant.defaultDeck).toBeTruthy();
   });
 
-  it('grants are MCP-only by default; only the owner enables runs (NOT-480)', async () => {
-    const { fastify, store, grants, audit, deckA } = await buildApp();
+  it('rejects run capability fields on create and carries none on a created key (NOT-1435)', async () => {
+    const { fastify, store, grants, deckA } = await buildApp();
     const auth = dashboardAuthHeaders(store);
+
+    // A key is a label and a deck list only: presenting either retired
+    // run capability field fails closed (400) and mints nothing.
+    for (const field of ['runsEnabled', 'finalizationEnabled'] as const) {
+      const rejected = await fastify.inject({
+        method: 'POST',
+        url: '/api/agent-grants',
+        headers: auth,
+        payload: { label: `legacy-${field}`, defaultDeck: deckA.id, [field]: true },
+      });
+      expect(rejected.statusCode, field).toBe(400);
+      expect(rejected.json().error).toMatch(/no longer supported/i);
+      expect(grants.listGrants().some((g) => g.label === `legacy-${field}`)).toBe(false);
+    }
 
     const created = await fastify.inject({
       method: 'POST',
@@ -215,63 +230,15 @@ describe('owner-only agent grants (NOT-318)', () => {
       payload: { label: 'coordinator', defaultDeck: deckA.id },
     });
     expect(created.statusCode).toBe(201);
-    const { grant, token } = created.json().data;
-    expect(grant.runsEnabled).toBe(false);
+    const { grant } = created.json().data;
+    expect(grant).not.toHaveProperty('runsEnabled');
+    expect(grant).not.toHaveProperty('finalizationEnabled');
 
-    const optedIn = await fastify.inject({
-      method: 'POST',
-      url: '/api/agent-grants',
-      headers: auth,
-      payload: { label: 'runner', defaultDeck: deckA.id, runsEnabled: true },
-    });
-    expect(optedIn.json().data.grant.runsEnabled).toBe(true);
-
-    // A remote grant cannot raise its own capability.
-    const selfServe = await fastify.inject({
-      method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
-      headers: { authorization: `Bearer ${token}` },
-      payload: { runsEnabled: true },
-    });
-    expect(selfServe.statusCode).toBe(401);
-    expect(grants.getGrant(grant.id)?.runsEnabled).toBe(false);
-
-    const invalid = await fastify.inject({
-      method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
-      headers: auth,
-      payload: { runsEnabled: 'yes' },
-    });
-    expect(invalid.statusCode).toBe(400);
-
-    const enabled = await fastify.inject({
-      method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
-      headers: auth,
-      payload: { runsEnabled: true },
-    });
-    expect(enabled.statusCode).toBe(200);
-    expect(enabled.json().data).toMatchObject({ id: grant.id, runsEnabled: true, allowedDecks: [deckA.id] });
-    expect(enabled.body).not.toContain(token);
-    expect(audit.list({ limit: 10 }).filter((row) => row.event === 'grant.runs_enabled')).toMatchObject([
-      { actor: 'owner', targetId: grant.id, outcome: 'succeeded', reasonCode: null },
-    ]);
-
-    grants.revokeGrant(grant.id);
-    const revoked = await fastify.inject({
-      method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
-      headers: auth,
-      payload: { runsEnabled: false },
-    });
-    expect(revoked.statusCode).toBe(409);
-    const unknown = await fastify.inject({
-      method: 'PUT',
-      url: '/api/agent-grants/ag_nope/capabilities',
-      headers: auth,
-      payload: { runsEnabled: true },
-    });
-    expect(unknown.statusCode).toBe(404);
+    const list = await fastify.inject({ method: 'GET', url: '/api/agent-grants', headers: auth });
+    expect(list.statusCode).toBe(200);
+    const listed = list.json().data.find((g: { id: string }) => g.id === grant.id);
+    expect(listed).not.toHaveProperty('runsEnabled');
+    expect(listed).not.toHaveProperty('finalizationEnabled');
 
     // NOT-1393: per-run runner grants are retired. Presenting runner
     // scope at issuance fails closed without minting anything, and the
@@ -301,57 +268,19 @@ describe('owner-only agent grants (NOT-318)', () => {
     expect(renew.statusCode).toBe(404);
   });
 
-  it('finalization is a separate opt-in capability toggled by the owner (NOT-486)', async () => {
-    const { fastify, store, grants, audit, deckA } = await buildApp();
+  it('the capabilities route is gone: PUT answers 404 with no policy row (NOT-1435)', async () => {
+    const { fastify, store, grants, deckA } = await buildApp();
     const auth = dashboardAuthHeaders(store);
-    const created = await fastify.inject({
-      method: 'POST',
-      url: '/api/agent-grants',
-      headers: auth,
-      payload: { label: 'coordinator', defaultDeck: deckA.id, runsEnabled: true },
-    });
-    const { grant } = created.json().data;
-    expect(grant).toMatchObject({ runsEnabled: true, finalizationEnabled: false });
+    const issued = grants.issueGrant({ label: 'coordinator', defaultDeck: deckA.id });
 
-    const invalid = await fastify.inject({
+    const response = await fastify.inject({
       method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
+      url: `/api/agent-grants/${issued.grant.id}/capabilities`,
       headers: auth,
-      payload: { finalizationEnabled: 'yes' },
+      payload: { runsEnabled: true },
     });
-    expect(invalid.statusCode).toBe(400);
-    const empty = await fastify.inject({
-      method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
-      headers: auth,
-      payload: {},
-    });
-    expect(empty.statusCode).toBe(400);
-
-    const enabled = await fastify.inject({
-      method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
-      headers: auth,
-      payload: { finalizationEnabled: true },
-    });
-    expect(enabled.statusCode).toBe(200);
-    // Toggling finalization leaves the run capability as it was.
-    expect(enabled.json().data).toMatchObject({ runsEnabled: true, finalizationEnabled: true });
-    expect(audit.list({ limit: 20 }).filter((row) => row.event === 'grant.finalization_enabled')).toMatchObject([
-      { actor: 'owner', targetId: grant.id, outcome: 'succeeded', reasonCode: null },
-    ]);
-
-    const runsOff = await fastify.inject({
-      method: 'PUT',
-      url: `/api/agent-grants/${grant.id}/capabilities`,
-      headers: auth,
-      payload: { runsEnabled: false },
-    });
-    expect(runsOff.json().data).toMatchObject({ runsEnabled: false, finalizationEnabled: true });
-    expect(grants.getGrant(grant.id)).toMatchObject({ runsEnabled: false, finalizationEnabled: true });
-
-    const legacy = grants.issueGrant({ label: 'legacy', defaultDeck: deckA.id, runsEnabled: true });
-    expect(legacy.grant.finalizationEnabled).toBe(false);
+    expect(response.statusCode).toBe(404);
+    expect(resolveRoutePolicy('PUT', `/api/agent-grants/${issued.grant.id}/capabilities`)).toBeNull();
   });
 
   it('agent session headers do not satisfy the dashboard policy', async () => {
