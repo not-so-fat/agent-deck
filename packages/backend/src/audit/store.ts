@@ -16,18 +16,15 @@ export const AUDIT_EVENTS = [
   'elevation.requested',
   'elevation.approved',
   'elevation.denied',
-  // NOT-480: agent-run capability and run lifecycle (identifiers only).
-  'grant.runs_enabled',
-  'grant.runs_disabled',
+  // NOT-480: agent-run lifecycle (identifiers only). The NOT-1435 grant
+  // run-capability toggle events are removed with the toggles themselves.
   'agent_run.created',
   'agent_run.denied',
   'agent_run.finished',
   // NOT-481: cancellation and restart reconciliation (identifiers only).
   'agent_run.canceled',
   'agent_run.reconciled',
-  // NOT-486: finalization capability, baseline capture, and finalization.
-  'grant.finalization_enabled',
-  'grant.finalization_disabled',
+  // NOT-486: baseline capture and finalization.
   'agent_run.finalization_prepared',
   'agent_run.changes_read',
   'agent_run.finalized',

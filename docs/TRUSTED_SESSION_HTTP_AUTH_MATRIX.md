@@ -61,6 +61,8 @@ Forged `x-agent-deck-client: dashboard` without a dashboard principal: **403** `
 
 MCP admin key tools (NOT-1428) are not HTTP routes: `issue_key`, `revoke_key`, and `list_keys` run inside the MCP server against the same grant store and write the same `grant.created` / `grant.revoked` audit events as `/api/agent-grants`, but they are gated by `requireMcpAdmin` (agent-admin mode) rather than the dashboard principal. A normal session and a session connected with a key both answer `ADMIN_REQUIRED` and change nothing; the HTTP `/api/agent-grants` routes above stay `requireDashboard` and unchanged.
 
+NOT-1435: a key (client grant, `adg_…`) carries a **label and a deck list only** — no run capabilities. `POST /api/agent-grants` takes `label`, `defaultDeck`, `allowedDecks` and `expiresAt` only; a body carrying `runsEnabled` or `finalizationEnabled` answers 400 (`… is no longer supported`) and mints nothing, and neither the create answer nor `GET /api/agent-grants` contains either field. `PUT /api/agent-grants/:id/capabilities` is gone: it answers 404 and the route-policy registry has no row for it. The store toggles and the `grant.runs_enabled` / `grant.runs_disabled` / `grant.finalization_enabled` / `grant.finalization_disabled` audit events are removed with it; any retired columns in an existing database stay in place unread. The dashboard Grants page shows no run capability controls in hosted or local mode.
+
 ## CSRF and hosted same-origin
 
 | Control | Applies to | Behavior | Tests |

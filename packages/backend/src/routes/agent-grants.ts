@@ -21,16 +21,24 @@ import { resolveDeckRef } from '../lib/deck-resolve';
  * fails closed with 400 and mints nothing, and the old renew endpoint
  * answers a stable retired 404. Deck provides playbooks, services,
  * credentials, and feedback; Runner owns execution.
+ *
+ * NOT-1435: a key is a label and a deck list only. The retired run
+ * capability fields (`runsEnabled`, `finalizationEnabled`) fail issuance
+ * closed with 400, and the old capabilities endpoint is gone (404, no
+ * route-policy row).
  */
 
 type CreateGrantBody = {
   label?: string;
   defaultDeck?: string;
   allowedDecks?: string[];
-  /** Explicit agent-run capability (NOT-480); omitted = MCP-only. */
-  runsEnabled?: boolean;
-  /** Explicit run-finalization capability (NOT-486); omitted = cannot finalize. */
-  finalizationEnabled?: boolean;
+  /**
+   * NOT-1435: retired run capabilities. A key is a label and a deck list
+   * only; presenting either field fails issuance closed (400) — they are
+   * never silently ignored into a standing grant.
+   */
+  runsEnabled?: unknown;
+  finalizationEnabled?: unknown;
   expiresAt?: string | null;
   /**
    * NOT-1393 retired per-run runner-grant scope. Any of these fields
@@ -70,7 +78,7 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
   });
 
   fastify.post<{ Body: CreateGrantBody }>('/agent-grants', async (request, reply) => {
-    const { label, defaultDeck, allowedDecks, runsEnabled, finalizationEnabled, expiresAt } = request.body ?? {};
+    const { label, defaultDeck, allowedDecks, expiresAt } = request.body ?? {};
 
     if (!label?.trim()) {
       return reply.status(400).send({ success: false, error: 'label required' });
@@ -84,6 +92,16 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
         error:
           'per-run runner grants are retired (NOT-1393); create a standing agent grant instead',
       });
+    }
+    // NOT-1435: run capabilities were removed from keys. Presenting either
+    // retired field is a 400 naming it, and mints nothing.
+    for (const field of ['runsEnabled', 'finalizationEnabled'] as const) {
+      if (request.body?.[field] !== undefined) {
+        return reply.status(400).send({
+          success: false,
+          error: `${field} is no longer supported: a key is a label and a deck list only`,
+        });
+      }
     }
 
     const resolvedDefault = await resolveDeckRef(fastify.db, defaultDeck.trim());
@@ -103,13 +121,6 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       resolvedAllowed.push(deck.id);
     }
 
-    if (runsEnabled !== undefined && typeof runsEnabled !== 'boolean') {
-      return reply.status(400).send({ success: false, error: 'runsEnabled must be a boolean' });
-    }
-    if (finalizationEnabled !== undefined && typeof finalizationEnabled !== 'boolean') {
-      return reply.status(400).send({ success: false, error: 'finalizationEnabled must be a boolean' });
-    }
-
     if (expiresAt !== undefined && expiresAt !== null) {
       if (typeof expiresAt !== 'string' || !Number.isFinite(Date.parse(expiresAt))) {
         return reply.status(400).send({ success: false, error: 'expiresAt must be an ISO timestamp' });
@@ -123,8 +134,6 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       label: label.trim(),
       defaultDeck: resolvedDefault.id,
       allowedDecks: resolvedAllowed.length > 0 ? resolvedAllowed : [resolvedDefault.id],
-      runsEnabled: runsEnabled === true,
-      finalizationEnabled: finalizationEnabled === true,
       ...(expiresAt ? { expiresAt } : {}),
     });
 
@@ -150,64 +159,6 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
       },
     });
   });
-
-  // NOT-480: the owner opts one grant into (or out of) agent runs. NOT-486:
-  // the same route toggles run finalization, a separate capability; a body
-  // may set either or both, and an omitted field is unchanged. Deck
-  // allowlists are unchanged and still constrain every run.
-  fastify.put<{ Params: { id: string }; Body: { runsEnabled?: unknown; finalizationEnabled?: unknown } }>(
-    '/agent-grants/:id/capabilities',
-    async (request, reply) => {
-      const id = request.params.id?.trim();
-      const runsEnabled = request.body?.runsEnabled;
-      const finalizationEnabled = request.body?.finalizationEnabled;
-      if (runsEnabled === undefined && finalizationEnabled === undefined) {
-        return reply.status(400).send({ success: false, error: 'runsEnabled must be a boolean' });
-      }
-      if (runsEnabled !== undefined && typeof runsEnabled !== 'boolean') {
-        return reply.status(400).send({ success: false, error: 'runsEnabled must be a boolean' });
-      }
-      if (finalizationEnabled !== undefined && typeof finalizationEnabled !== 'boolean') {
-        return reply.status(400).send({ success: false, error: 'finalizationEnabled must be a boolean' });
-      }
-      const existing = grants.getGrant(id);
-      if (!existing) {
-        return reply.status(404).send({ success: false, error: 'Grant not found' });
-      }
-      if (existing.revokedAt) {
-        return reply.status(409).send({ success: false, error: 'Grant is revoked' });
-      }
-      if (typeof runsEnabled === 'boolean') {
-        if (!grants.setRunsEnabled(id, runsEnabled)) {
-          return reply.status(409).send({ success: false, error: 'Grant is revoked' });
-        }
-        if (existing.runsEnabled !== runsEnabled) {
-          fastify.auditStore?.append({
-            actor: 'owner',
-            event: runsEnabled ? 'grant.runs_enabled' : 'grant.runs_disabled',
-            targetId: id,
-            outcome: 'succeeded',
-            reasonCode: null,
-          });
-        }
-      }
-      if (typeof finalizationEnabled === 'boolean') {
-        if (!grants.setFinalizationEnabled(id, finalizationEnabled)) {
-          return reply.status(409).send({ success: false, error: 'Grant is revoked' });
-        }
-        if (existing.finalizationEnabled !== finalizationEnabled) {
-          fastify.auditStore?.append({
-            actor: 'owner',
-            event: finalizationEnabled ? 'grant.finalization_enabled' : 'grant.finalization_disabled',
-            targetId: id,
-            outcome: 'succeeded',
-            reasonCode: null,
-          });
-        }
-      }
-      return reply.send({ success: true, data: grants.getGrant(id) });
-    },
-  );
 
   fastify.post<{ Params: { id: string } }>('/agent-grants/:id/revoke', async (request, reply) => {
     const id = request.params.id?.trim();

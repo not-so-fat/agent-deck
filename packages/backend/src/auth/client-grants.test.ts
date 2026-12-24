@@ -154,7 +154,7 @@ describe('ClientGrantStore issuance (NOT-318)', () => {
   });
 });
 
-describe('ClientGrantStore run capability (NOT-480)', () => {
+describe('ClientGrantStore run capabilities removed (NOT-1435)', () => {
   const dbs: Database.Database[] = [];
   afterEach(() => {
     while (dbs.length) {
@@ -162,19 +162,26 @@ describe('ClientGrantStore run capability (NOT-480)', () => {
     }
   });
 
-  it('issues MCP-only grants unless runs are explicitly enabled', () => {
+  it('issues and authenticates grants carrying no run capability fields', () => {
     const { db, store } = openStore();
     dbs.push(db);
-    const mcpOnly = store.issueGrant({ label: 'mcp', defaultDeck: 'deck-a' });
-    const runs = store.issueGrant({ label: 'runs', defaultDeck: 'deck-a', runsEnabled: true });
+    const issued = store.issueGrant({ label: 'plain', defaultDeck: 'deck-a' });
 
-    expect(mcpOnly.grant.runsEnabled).toBe(false);
-    expect(store.authenticateToken(mcpOnly.token)?.runsEnabled).toBe(false);
-    expect(runs.grant.runsEnabled).toBe(true);
-    expect(store.authenticateToken(runs.token)?.runsEnabled).toBe(true);
+    expect(issued.grant).not.toHaveProperty('runsEnabled');
+    expect(issued.grant).not.toHaveProperty('finalizationEnabled');
+    const principal = store.authenticateToken(issued.token);
+    expect(principal).not.toBeNull();
+    expect(principal).not.toHaveProperty('runsEnabled');
+    expect(principal).not.toHaveProperty('finalizationEnabled');
+    expect(store.getGrant(issued.grant.id)).not.toHaveProperty('runsEnabled');
+    expect(store.getGrant(issued.grant.id)).not.toHaveProperty('finalizationEnabled');
+    // The owner toggles are gone with the fields.
+    const storeShape = store as unknown as Record<string, unknown>;
+    expect(storeShape.setRunsEnabled).toBeUndefined();
+    expect(storeShape.setFinalizationEnabled).toBeUndefined();
   });
 
-  it('migrates a pre-capability table with existing grants left MCP-only', () => {
+  it('opens a pre-capability table and leaves legacy run columns unread', () => {
     const db = new Database(':memory:');
     dbs.push(db);
     db.exec(`
@@ -188,25 +195,23 @@ describe('ClientGrantStore run capability (NOT-480)', () => {
         ('ag_legacy', 'legacy', 'v1', 'x', 'deck-a', '["deck-a"]', 'owner', '2026-01-01T00:00:00.000Z', NULL, NULL, NULL);
     `);
     const store = new ClientGrantStore(db);
-    expect(store.getGrant('ag_legacy')?.runsEnabled).toBe(false);
-    // NOT-486: and no existing grant gains finalization.
-    expect(store.getGrant('ag_legacy')?.finalizationEnabled).toBe(false);
+    expect(store.getGrant('ag_legacy')?.label).toBe('legacy');
+    expect(store.getGrant('ag_legacy')).not.toHaveProperty('runsEnabled');
+    expect(store.getGrant('ag_legacy')).not.toHaveProperty('finalizationEnabled');
     // Reopening over the migrated table is a no-op.
-    expect(new ClientGrantStore(db).getGrant('ag_legacy')?.runsEnabled).toBe(false);
-  });
+    expect(new ClientGrantStore(db).getGrant('ag_legacy')?.label).toBe('legacy');
 
-  it('lets the owner toggle runs on a live grant but never on a revoked one', () => {
-    const { db, store } = openStore();
-    dbs.push(db);
-    const issued = store.issueGrant({ label: 'toggle', defaultDeck: 'deck-a' });
-    expect(store.setRunsEnabled(issued.grant.id, true)).toBe(true);
-    expect(store.authenticateToken(issued.token)?.runsEnabled).toBe(true);
-    expect(store.setRunsEnabled(issued.grant.id, false)).toBe(true);
-    expect(store.authenticateToken(issued.token)?.runsEnabled).toBe(false);
-
-    store.revokeGrant(issued.grant.id);
-    expect(store.setRunsEnabled(issued.grant.id, true)).toBe(false);
-    expect(store.setRunsEnabled('ag_unknown', true)).toBe(false);
+    // Existing databases may still carry the retired columns (even set):
+    // they stay in place unread and never surface on the grant shape.
+    db.exec(`
+      ALTER TABLE agent_grants ADD COLUMN runs_enabled INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE agent_grants ADD COLUMN finalization_enabled INTEGER NOT NULL DEFAULT 0;
+      UPDATE agent_grants SET runs_enabled = 1, finalization_enabled = 1 WHERE id = 'ag_legacy';
+    `);
+    const reopened = new ClientGrantStore(db).getGrant('ag_legacy');
+    expect(reopened?.label).toBe('legacy');
+    expect(reopened).not.toHaveProperty('runsEnabled');
+    expect(reopened).not.toHaveProperty('finalizationEnabled');
   });
 });
 

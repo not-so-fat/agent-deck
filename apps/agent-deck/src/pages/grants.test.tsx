@@ -98,6 +98,12 @@ describe("GrantsPage", () => {
       defaultDeck: "deck-a",
       allowedDecks: ["deck-a", "deck-b"],
     });
+    // NOT-1435: a key is a label and a deck list only — no run capability
+    // field is sent, and no run capability control is rendered.
+    expect(createPayload).not.toHaveProperty("runsEnabled");
+    expect(createPayload).not.toHaveProperty("finalizationEnabled");
+    expect(document.body.textContent).not.toMatch(/runsEnabled|finalizationEnabled|Run capability|Agent runs/);
+    expect(screen.queryByLabelText(/runs|finalization/i)).not.toBeInTheDocument();
 
     first.unmount();
     renderPage();
@@ -173,6 +179,9 @@ describe("GrantsPage", () => {
     expect(screen.getByRole("button", { name: "Create grant" })).toBeInTheDocument();
     expect(screen.queryByText(/hosted mode only/)).not.toBeInTheDocument();
     expect(document.body.textContent).not.toContain("hosted mode only");
+    // NOT-1435: no run capability control in local mode either.
+    expect(document.body.textContent).not.toMatch(/runsEnabled|finalizationEnabled|Run capability|Agent runs/);
+    expect(screen.queryByLabelText(/runs|finalization/i)).not.toBeInTheDocument();
   });
 
   it("creates and revokes a key in local mode (hosted: false)", async () => {

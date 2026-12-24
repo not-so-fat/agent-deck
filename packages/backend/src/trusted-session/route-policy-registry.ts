@@ -162,7 +162,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['POST'], pattern: /^\/api\/agent-grants$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/agent-grants\/[^/]+\/revoke$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/agent-grants\/[^/]+\/renew$/, policy: 'requireDashboard' },
-  { methods: ['PUT'], pattern: /^\/api\/agent-grants\/[^/]+\/capabilities$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/feedback-signals$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/feedback-signals\/count$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/feedback-signals\/discard$/, policy: 'requireDashboard' },
@@ -222,8 +221,7 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/agent-runs\/[^/]+$/, policy: 'requireRunGrantOrDashboard' },
   { methods: ['GET'], pattern: /^\/api\/agent-runs\/[^/]+\/events$/, policy: 'requireRunGrantOrDashboard' },
   { methods: ['POST'], pattern: /^\/api\/agent-runs\/[^/]+\/cancel$/, policy: 'requireRunGrantOrDashboard' },
-  // NOT-486: changes and finalization belong to the creating grant only; the
-  // route also requires `finalizationEnabled` to finalize.
+  // NOT-486: changes and finalization belong to the creating grant only.
   { methods: ['GET'], pattern: /^\/api\/agent-runs\/[^/]+\/changes$/, policy: 'requireRunGrant' },
   { methods: ['POST'], pattern: /^\/api\/agent-runs\/[^/]+\/finalize$/, policy: 'requireRunGrant' },
 
