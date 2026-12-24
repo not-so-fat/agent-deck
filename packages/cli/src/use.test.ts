@@ -43,6 +43,20 @@ afterEach(() => {
   }
 });
 
+
+const STANDING_ADMIN_HEADER = 'x-agent-deck-standing-admin';
+
+/** Suite admin secret setup/use ensured under $AGENT_DECK_HOME (NOT-1427). */
+function suiteAdminSecret(): string {
+  const secretPath = path.join(process.env.AGENT_DECK_HOME as string, 'admin-secret');
+  try {
+    fs.writeFileSync(secretPath, 'not1427-suite-admin-secret-0123456789abcdef\n', { flag: 'wx', mode: 0o600 });
+  } catch {
+    // another run created it first — read below
+  }
+  return fs.readFileSync(secretPath, 'utf8').trim();
+}
+
 function makeWorkspace(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-use-cmd-'));
   tmpDirs.push(dir);
@@ -116,7 +130,7 @@ describe('agent-deck use', () => {
     // NOT-567 per-folder pure-MCP entry — toEqual fails on any extra field.
     expect(mcp.mcpServers['agent-deck']).toEqual({
       url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-      headers: { 'x-agent-deck-workspace': workspace },
+      headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
     });
     expect(fs.readFileSync(path.join(workspace, '.cursor', 'mcp.json'), 'utf8')).not.toContain(
       'deck-1',
@@ -378,7 +392,7 @@ describe('agent-deck use', () => {
     };
     expect(mcp.mcpServers['agent-deck']).toEqual({
       url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-      headers: { 'x-agent-deck-workspace': workspace },
+      headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
     });
   });
 
@@ -447,7 +461,7 @@ describe('agent-deck use', () => {
     };
     expect(mcp.mcpServers['agent-deck']).toEqual({
       url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-      headers: { 'x-agent-deck-workspace': workspace },
+      headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
     });
     expect(fs.existsSync(path.join(fakeHome, '.cursor', 'mcp.json'))).toBe(false);
     expect(createCollectionAdminMock).toHaveBeenCalled();
@@ -495,7 +509,7 @@ describe('agent-deck use', () => {
       expect(mcp.mcpServers['agent-deck']).toEqual({
         type: 'http',
         url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-        headers: { 'x-agent-deck-workspace': workspace },
+        headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
       });
       expect(fs.readFileSync(mcpPath, 'utf8')).not.toContain('deck-1');
       expect(fs.readFileSync(mcpPath, 'utf8')).not.toContain('mcp-launch');
@@ -560,7 +574,7 @@ describe('agent-deck use', () => {
             'agent-deck': {
               type: 'http',
               url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-              headers: { 'x-agent-deck-workspace': workspace },
+              headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
             },
           },
         },
@@ -637,7 +651,7 @@ describe('agent-deck use', () => {
       expect(mcp.mcpServers['agent-deck']).toEqual({
         type: 'http',
         url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-        headers: { 'x-agent-deck-workspace': workspace },
+        headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
       });
       expect(mcp.mcpServers['agent-deck']).not.toHaveProperty('command');
       expect(fs.readFileSync(mcpPath, 'utf8')).not.toContain('mcp-launch');
@@ -796,7 +810,7 @@ describe('agent-deck use', () => {
     const codexPath = path.join(workspace, '.codex', 'config.toml');
     const codexText = fs.readFileSync(codexPath, 'utf8');
     expect(codexText).toBe(
-      `[mcp_servers.agent-deck]\nurl = "${mcpUrl}"\nhttp_headers = { "x-agent-deck-workspace" = "${workspace}" }\n`,
+      `[mcp_servers.agent-deck]\nurl = "${mcpUrl}"\nhttp_headers = { "x-agent-deck-workspace" = "${workspace}", "x-agent-deck-standing-admin" = "${suiteAdminSecret()}" }\n`,
     );
     expect(codexText).not.toContain('deck-1');
 
@@ -807,7 +821,7 @@ describe('agent-deck use', () => {
     expect(claude.mcpServers['agent-deck']).toEqual({
       type: 'http',
       url: mcpUrl,
-      headers: { 'x-agent-deck-workspace': workspace },
+      headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
     });
     expect(fs.readFileSync(claudePath, 'utf8')).not.toContain('deck-1');
 
@@ -870,7 +884,7 @@ describe('agent-deck use', () => {
     expect(claude.mcpServers['agent-deck']).toEqual({
       type: 'http',
       url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-      headers: { 'x-agent-deck-workspace': workspace },
+      headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
     });
 
     const codexPath = path.join(workspace, '.codex', 'config.toml');
@@ -921,7 +935,7 @@ describe('agent-deck use', () => {
     const codexPath = path.join(workspace, '.codex', 'config.toml');
     const codexText = fs.readFileSync(codexPath, 'utf8');
     expect(codexText).toBe(
-      `[mcp_servers.agent-deck]\nurl = "${mcpUrl}"\nhttp_headers = { "x-agent-deck-workspace" = "${workspace}" }\n`,
+      `[mcp_servers.agent-deck]\nurl = "${mcpUrl}"\nhttp_headers = { "x-agent-deck-workspace" = "${workspace}", "x-agent-deck-standing-admin" = "${suiteAdminSecret()}" }\n`,
     );
     expect(codexText).not.toContain('AGENT_DECK_WORKSPACE');
 
@@ -1014,7 +1028,7 @@ describe('agent-deck use', () => {
     // Exact per-folder shape — toEqual fails on any extra field.
     expect(cursor.mcpServers['agent-deck']).toEqual({
       url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
-      headers: { 'x-agent-deck-workspace': workspace },
+      headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: suiteAdminSecret() },
     });
     expect(fs.readFileSync(cursorPath, 'utf8')).not.toContain('deck-1');
     expect(first.mcp).toContainEqual({ client: 'cursor', path: cursorPath });
@@ -1023,5 +1037,68 @@ describe('agent-deck use', () => {
     const second = await runUse({ ...parsed, workspaceRoot: workspace });
     expect('error' in second).toBe(false);
     expect(fs.readFileSync(cursorPath, 'utf8')).toBe(before);
+  });
+});
+
+describe('NOT-1427 per-folder standing-admin entries', () => {
+  it('default use writes per-folder entries presenting the admin secret (mode 600, idempotent, secret never logged)', async () => {
+    const SECRET = 'not1427-use-admin-secret-0123456789abcdef00';
+    const workspace = makeWorkspace();
+    const deckHome = path.join(makeWorkspace(), '.agent-deck');
+    fs.mkdirSync(deckHome, { recursive: true });
+    fs.writeFileSync(path.join(deckHome, 'admin-secret'), `${SECRET}\n`, { mode: 0o600 });
+    const previousHome = process.env.AGENT_DECK_HOME;
+    process.env.AGENT_DECK_HOME = deckHome;
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const parsed = parseUseArgs(['dev']);
+      expect('error' in parsed).toBe(false);
+      if ('error' in parsed) {
+        return;
+      }
+      const first = await runUse({ ...parsed, workspaceRoot: workspace });
+      expect('error' in first).toBe(false);
+      if ('error' in first) {
+        return;
+      }
+      const cursorPath = path.join(workspace, '.cursor', 'mcp.json');
+      const cursor = JSON.parse(fs.readFileSync(cursorPath, 'utf8')) as {
+        mcpServers: Record<string, unknown>;
+      };
+      expect(cursor.mcpServers['agent-deck']).toEqual({
+        url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
+        headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: SECRET },
+      });
+      expect(fs.statSync(cursorPath).mode & 0o777).toBe(0o600);
+
+      const claudePath = path.join(workspace, '.mcp.json');
+      const claude = JSON.parse(fs.readFileSync(claudePath, 'utf8')) as {
+        mcpServers: Record<string, unknown>;
+      };
+      expect(claude.mcpServers['agent-deck']).toEqual({
+        type: 'http',
+        url: `http://${parsed.host}:${parsed.mcpPort}/mcp`,
+        headers: { 'x-agent-deck-workspace': workspace, [STANDING_ADMIN_HEADER]: SECRET },
+      });
+      expect(fs.statSync(claudePath).mode & 0o777).toBe(0o600);
+
+      const codexPath = path.join(workspace, '.codex', 'config.toml');
+      expect(fs.readFileSync(codexPath, 'utf8')).toContain(
+        `"x-agent-deck-standing-admin" = "${SECRET}"`,
+      );
+      expect(fs.statSync(codexPath).mode & 0o777).toBe(0o600);
+
+      const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
+      expect(shown).not.toContain(SECRET);
+
+      const before = [cursorPath, claudePath, codexPath].map((p) => fs.readFileSync(p, 'utf8'));
+      const second = await runUse({ ...parsed, workspaceRoot: workspace });
+      expect('error' in second).toBe(false);
+      expect([cursorPath, claudePath, codexPath].map((p) => fs.readFileSync(p, 'utf8'))).toEqual(before);
+    } finally {
+      if (previousHome === undefined) delete process.env.AGENT_DECK_HOME;
+      else process.env.AGENT_DECK_HOME = previousHome;
+    }
   });
 });
