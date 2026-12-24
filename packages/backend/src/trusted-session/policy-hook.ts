@@ -69,16 +69,20 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
     const policy = resolveRoutePolicy(request.method, pathname);
     if (!policy) {
       // NOT-1435: a path with no policy row and no registered route is
-      // simply gone (e.g. the retired grant capabilities route) — fall
-      // through so Fastify answers its 404. A registered route that is
-      // missing its policy row stays fail-closed with a 403.
+      // simply gone (e.g. the retired grant capabilities route). Answer
+      // the 404 here instead of falling through: the raw path may be an
+      // encoded variant (e.g. %61 for 'a') that matches no registered
+      // pattern here but decodes to a real route in Fastify's router,
+      // and falling through would run that handler unauthenticated.
+      // A registered route that is missing its policy row stays
+      // fail-closed with a 403.
       if (hasRegisteredRoute(request.method.toUpperCase(), pathname)) {
         return sendTrustedAuthError(
           reply,
           new TrustedAuthError('DASHBOARD_REQUIRED', `No authorization policy for ${request.method} ${pathname}`),
         );
       }
-      return;
+      return reply.status(404).send({ success: false, error: 'Not found' });
     }
 
     if (policy === 'allowPublic') {

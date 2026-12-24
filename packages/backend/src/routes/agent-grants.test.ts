@@ -283,6 +283,25 @@ describe('owner-only agent grants (NOT-318)', () => {
     expect(resolveRoutePolicy('PUT', `/api/agent-grants/${issued.grant.id}/capabilities`)).toBeNull();
   });
 
+  it('percent-encoded path variant does not reach the create handler (NOT-1435 repair)', async () => {
+    const { fastify, grants, deckA } = await buildApp();
+
+    // Fastify's router decodes non-reserved percent-escapes (%61 = 'a')
+    // before lookup, but the policy hook sees the raw path. An encoded
+    // variant of a protected path must never fall through to the handler
+    // unauthenticated — the hook answers 404 itself and mints nothing.
+    const encoded = await fastify.inject({
+      method: 'POST',
+      url: '/api/%61gent-grants',
+      headers: {},
+      payload: { label: 'encoded-probe', defaultDeck: deckA.id },
+    });
+    expect(encoded.statusCode).toBe(404);
+    expect(encoded.json()).toMatchObject({ success: false, error: 'Not found' });
+    expect(grants.listGrants().some((g) => g.label === 'encoded-probe')).toBe(false);
+    expect(encoded.body).not.toContain('token');
+  });
+
   it('agent session headers do not satisfy the dashboard policy', async () => {
     const { fastify, store, deckA } = await buildApp();
     const session = store.createRuntimeSession({ deckId: deckA.id });
