@@ -408,8 +408,13 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
           if (challengeId?.trim()) {
             store.consumeAdminChallenge(challengeId, runtimeSessionId);
           }
+          // NOT-1430 (audit): record the session's grant as actor, exactly
+          // like the request-time refusal above — not 'owner'. Both key-session
+          // refusals then share actor+event+reasonCode, so one filter catches
+          // both. (The 'owner' actor remains for elevation.approved and the
+          // owner_denied path, where the owner actually made the decision.)
           fastify.auditStore?.append({
-            actor: 'owner',
+            actor: sessionRow.grant_id as AuditActor,
             event: 'elevation.denied',
             targetId: runtimeSessionId,
             outcome: 'denied',

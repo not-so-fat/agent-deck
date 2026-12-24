@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { AGENT_DECK_SESSION_HEADER } from '@agent-deck/shared';
 
+import { AuditStore } from '../audit/store';
 import { ClientGrantStore } from '../auth/client-grants';
 import { DatabaseManager } from '../models/database';
 import { dashboardAuthHeaders } from '../test/auth-fixtures';
@@ -31,17 +32,19 @@ describe('grant-scoped deck switching (NOT-318)', () => {
     const deckC = await db.createDeck({ name: 'scope-outside' });
     const store = new TrustedSessionStore(db.getSqliteDatabase());
     const grants = new ClientGrantStore(db.getSqliteDatabase());
+    const audit = new AuditStore(db.getSqliteDatabase());
 
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
     fastify.decorate('grantStore', grants);
+    fastify.decorate('auditStore', audit);
     registerHttpPolicyHook(fastify);
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.ready();
     servers.push(fastify);
 
-    return { fastify, store, grants, deckA, deckB, deckC };
+    return { fastify, store, grants, audit, deckA, deckB, deckC };
   }
 
   function sessionHeaders(sessionId: string): Record<string, string> {
@@ -150,7 +153,7 @@ describe('grant-scoped deck switching (NOT-318)', () => {
   });
 
   it('NOT-1430: a session with a key is refused admin elevation at request time', async () => {
-    const { fastify, store, grants, deckA } = await buildApp();
+    const { fastify, store, grants, audit, deckA } = await buildApp();
     const issued = grants.issueGrant({
       label: 'key-elevation-request',
       defaultDeck: deckA.id,
@@ -168,10 +171,19 @@ describe('grant-scoped deck switching (NOT-318)', () => {
     expect(refused.json()).toMatchObject({ success: false, error_code: 'ADMIN_REQUIRED' });
     expect(store.listPendingAdminChallenges()).toHaveLength(0);
     expect(store.getRuntimeSessionRow(session.sessionId)?.mode).toBe('normal');
+    // Both NOT-1430 refusals must be findable by one actor+event+reason filter.
+    expect(audit.list({ limit: 10 }).filter((row) => row.event === 'elevation.denied')).toMatchObject([
+      {
+        actor: issued.grant.id,
+        targetId: session.sessionId,
+        outcome: 'denied',
+        reasonCode: 'admin_required',
+      },
+    ]);
   });
 
   it('NOT-1430: approving a pre-existing challenge for a session with a key is refused', async () => {
-    const { fastify, store, grants, deckA } = await buildApp();
+    const { fastify, store, grants, audit, deckA } = await buildApp();
     const issued = grants.issueGrant({
       label: 'key-elevation-approve',
       defaultDeck: deckA.id,
@@ -190,6 +202,16 @@ describe('grant-scoped deck switching (NOT-318)', () => {
     expect(refused.statusCode).toBe(403);
     expect(refused.json()).toMatchObject({ success: false, error_code: 'ADMIN_REQUIRED' });
     expect(store.getRuntimeSessionRow(session.sessionId)?.mode).toBe('normal');
+    // Same actor as the request-time refusal (the session's grant), not
+    // 'owner': one actor+event+reason filter catches both key refusals.
+    expect(audit.list({ limit: 10 }).filter((row) => row.event === 'elevation.denied')).toMatchObject([
+      {
+        actor: issued.grant.id,
+        targetId: session.sessionId,
+        outcome: 'denied',
+        reasonCode: 'admin_required',
+      },
+    ]);
   });
 
   it('an elevated grant session cannot bind-workspace outside its allowlist', async () => {
