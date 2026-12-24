@@ -113,6 +113,14 @@ export async function resolveStandingAdminPresentation(
   scope: 'global' | 'project',
 ): Promise<StandingAdminPresentation> {
   if (client === 'claude' && scope === 'global' && process.platform !== 'win32') {
+    // Fresh homes have no secret file yet: ensure it exists BEFORE the
+    // helper is installed/returned, or the helper would emit an empty
+    // standing-admin header and the connection would not be admin.
+    // (readAdminSecret honours the env override the helper also checks
+    // first; ensureAdminSecret creates the file only when neither is set.)
+    if (!(await readAdminSecret())) {
+      await ensureAdminSecret();
+    }
     await ensureClaudeHeadersHelper();
     return { kind: 'headersHelper', helperPath: getClaudeHeadersHelperPath() };
   }

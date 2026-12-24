@@ -4,6 +4,7 @@
  * per-folder MCP entries. The CLI re-exports this module; new code
  * imports from `@agent-deck/shared`.
  */
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -451,16 +452,91 @@ export function mergeMcpServerConfig(
   };
 }
 
+function windowsRefusalError(filePath: string): Error {
+  return new Error(
+    `Refusing to write the agent-deck admin secret into ${filePath}: it must be readable only by its owner. ` +
+      `Fix: restrict the ACL to your user only (for example: icacls "${filePath}" /inheritance:r /grant:r %USERNAME%:F), then re-run setup.`,
+  );
+}
+
+function currentWindowsUsername(): string | undefined {
+  const fromEnv = process.env.USERNAME?.trim();
+  if (fromEnv) {
+    return fromEnv;
+  }
+  try {
+    return os.userInfo().username?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Windows ACL equivalent of mode 600: remove inherited/group ACEs and
+ * grant the current user full control, then verify via `icacls` that no
+ * broad principal (Everyone, BUILTIN\Users, Authenticated Users) retains
+ * access. Returns false when icacls is unavailable, fails, or the verify
+ * output cannot prove the file is owner-only — callers must then refuse
+ * the literal write (see {@link prepareUserOnlyConfigFile}).
+ */
+function tightenWindowsAclToOwner(filePath: string): boolean {
+  const username = currentWindowsUsername();
+  if (!username || !fs.existsSync(filePath)) {
+    return false;
+  }
+  const grant = spawnSync(
+    'icacls',
+    [filePath, '/inheritance:r', '/grant:r', `${username}:F`],
+    { encoding: 'utf8' },
+  );
+  if (grant.error || grant.status !== 0) {
+    return false;
+  }
+  const listed = spawnSync('icacls', [filePath], { encoding: 'utf8' });
+  if (listed.error || listed.status !== 0 || typeof listed.stdout !== 'string') {
+    return false;
+  }
+  const aclLines = listed.stdout
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '' && !line.startsWith('Successfully processed'));
+  const broadPrincipals = [
+    'everyone',
+    'builtin\\users',
+    'nt authority\\authenticated users',
+    'authenticated users',
+  ];
+  const hasBroadAccess = aclLines.some((line) =>
+    broadPrincipals.some((principal) => line.toLowerCase().includes(principal)),
+  );
+  if (hasBroadAccess) {
+    return false;
+  }
+  const bareName = username.split('\\').pop() ?? username;
+  return aclLines.some((line) => line.toLowerCase().includes(username.toLowerCase())) ||
+    aclLines.some((line) => line.toLowerCase().includes(bareName.toLowerCase()));
+}
+
 /**
  * NOT-1427: a config file holding a literal admin-secret copy must be
  * readable by its owner alone. Tightens an existing file to mode 600
  * before the write and verifies after; when the mode cannot be made
  * owner-only the write stops with an error naming the file and the fix
- * (the secret value is never in the message). Windows has no POSIX mode
- * bits, so there is nothing to tighten or verify.
+ * (the secret value is never in the message). On Windows there are no
+ * POSIX mode bits, so the equivalent ACL check/tightening runs through
+ * `icacls` (see {@link tightenWindowsAclToOwner}); when that cannot
+ * prove the file is owner-only the literal write is refused with the
+ * same file-and-fix message — a literal secret is never written on the
+ * strength of an unverified ACL. `platform` is injectable for tests.
  */
-export function prepareUserOnlyConfigFile(filePath: string, mode = 0o600): void {
-  if (process.platform === 'win32') {
+export function prepareUserOnlyConfigFile(
+  filePath: string,
+  mode = 0o600,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === 'win32') {
+    if (!fs.existsSync(filePath) || !tightenWindowsAclToOwner(filePath)) {
+      throw windowsRefusalError(filePath);
+    }
     return;
   }
   try {
@@ -485,16 +561,401 @@ function enforceUserOnlyMode(filePath: string, mode: number): void {
   prepareUserOnlyConfigFile(filePath, mode);
 }
 
+/**
+ * Pre-write gate for a file that will hold a literal admin secret: the
+ * file is made owner-only (mode 600 / Windows ACL) BEFORE any secret
+ * bytes land. A not-yet-existing file starts as an empty placeholder so
+ * its permissions/ACL can be tightened first; when tightening fails the
+ * placeholder is removed again and the error names the file and fix.
+ * No secret is ever written into a file whose owner-only access was not
+ * proven first.
+ */
+function prepareFileBeforeSecretWrite(filePath: string, mode: number): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  let createdEmpty = false;
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(filePath, '', { encoding: 'utf8', mode });
+    createdEmpty = true;
+  }
+  try {
+    prepareUserOnlyConfigFile(filePath, mode);
+  } catch (error) {
+    if (createdEmpty) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // best effort: the placeholder holds no secret
+      }
+    }
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-preserving JSON writes for MCP configs (NOT-1427 repair): setup/use
+// rewrite only the managed `agent-deck` entry (and Muse's top-level
+// `schema_version`). Everything else in the file — formatting, whitespace,
+// escapes, unrelated entries and keys — stays byte-identical. A small
+// span-tracking JSON scanner locates the managed values in the existing
+// text; when the new document differs anywhere else, or the text cannot
+// be scanned, callers fall back to the legacy full serialization.
+// ---------------------------------------------------------------------------
+
+interface JsonSpanProp {
+  key: string;
+  keyStart: number;
+  valueStart: number;
+  valueEnd: number;
+  commaAfter: number | undefined;
+}
+
+interface JsonObjectSpan {
+  start: number;
+  end: number;
+  props: JsonSpanProp[];
+}
+
+function skipJsonWs(text: string, pos: number): number {
+  let i = pos;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')) {
+    i += 1;
+  }
+  return i;
+}
+
+function scanJsonString(text: string, pos: number): number {
+  let i = pos + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return i + 1;
+    }
+    i += 1;
+  }
+  throw new Error('unterminated JSON string');
+}
+
+function scanJsonValue(text: string, pos: number): number {
+  const start = skipJsonWs(text, pos);
+  const ch = text[start];
+  if (ch === '"') {
+    return scanJsonString(text, start);
+  }
+  if (ch === '{') {
+    return scanJsonObject(text, start).end;
+  }
+  if (ch === '[') {
+    let i = skipJsonWs(text, start + 1);
+    if (text[i] === ']') {
+      return i + 1;
+    }
+    for (;;) {
+      i = scanJsonValue(text, i);
+      i = skipJsonWs(text, i);
+      if (text[i] === ']') {
+        return i + 1;
+      }
+      if (text[i] !== ',') {
+        throw new Error('expected , or ] in JSON array');
+      }
+      i += 1;
+    }
+  }
+  let i = start;
+  while (i < text.length && !' \t\n\r,}]'.includes(text[i])) {
+    i += 1;
+  }
+  if (i === start) {
+    throw new Error('invalid JSON value');
+  }
+  return i;
+}
+
+function scanJsonObject(text: string, start: number): JsonObjectSpan {
+  const props: JsonSpanProp[] = [];
+  let i = skipJsonWs(text, start + 1);
+  if (text[i] === '}') {
+    return { start, end: i + 1, props };
+  }
+  for (;;) {
+    i = skipJsonWs(text, i);
+    const keyStart = i;
+    const keyEnd = scanJsonString(text, i);
+    const key = JSON.parse(text.slice(keyStart, keyEnd)) as string;
+    i = skipJsonWs(text, keyEnd);
+    if (text[i] !== ':') {
+      throw new Error('expected : in JSON object');
+    }
+    const valueStart = skipJsonWs(text, i + 1);
+    const valueEnd = scanJsonValue(text, valueStart);
+    i = skipJsonWs(text, valueEnd);
+    let commaAfter: number | undefined;
+    if (text[i] === ',') {
+      commaAfter = i;
+      i += 1;
+    }
+    props.push({ key, keyStart, valueStart, valueEnd, commaAfter });
+    i = skipJsonWs(text, i);
+    if (text[i] === '}') {
+      return { start, end: i + 1, props };
+    }
+    if (commaAfter === undefined) {
+      throw new Error('expected , or } in JSON object');
+    }
+  }
+}
+
+function findLastSpanProp(obj: JsonObjectSpan, key: string): JsonSpanProp | undefined {
+  for (let i = obj.props.length - 1; i >= 0; i -= 1) {
+    if (obj.props[i].key === key) {
+      return obj.props[i];
+    }
+  }
+  return undefined;
+}
+
+function jsonLineIndentAt(text: string, pos: number): string {
+  const lineStart = text.lastIndexOf('\n', pos - 1) + 1;
+  const prefix = text.slice(lineStart, pos);
+  return prefix.trim() === '' ? prefix : '';
+}
+
+function prettyJsonWithIndent(value: unknown, indent: string): string {
+  return JSON.stringify(value, null, 2).split('\n').join(`\n${indent}`);
+}
+
+function spliceSpan(text: string, start: number, end: number, replacement: string): string {
+  return `${text.slice(0, start)}${replacement}${text.slice(end)}`;
+}
+
+function childIndentOf(text: string, obj: JsonObjectSpan, parentIndent: string): string {
+  if (obj.props.length > 0) {
+    const detected = jsonLineIndentAt(text, obj.props[0].keyStart);
+    if (detected) {
+      return detected;
+    }
+  }
+  return `${parentIndent}  `;
+}
+
+function insertSpanProp(
+  text: string,
+  obj: JsonObjectSpan,
+  key: string,
+  value: unknown,
+  parentIndent: string,
+): string {
+  const childIndent = childIndentOf(text, obj, parentIndent);
+  if (obj.props.length === 0) {
+    const whole = prettyJsonWithIndent({ [key]: value }, parentIndent);
+    return spliceSpan(text, obj.start, obj.end, whole);
+  }
+  const last = obj.props[obj.props.length - 1];
+  const entryText = `${JSON.stringify(key)}: ${prettyJsonWithIndent(value, childIndent)}`;
+  return spliceSpan(text, last.valueEnd, last.valueEnd, `,\n${childIndent}${entryText}`);
+}
+
+function removeSpanProp(text: string, obj: JsonObjectSpan, prop: JsonSpanProp): string {
+  const index = obj.props.indexOf(prop);
+  if (obj.props.length === 1) {
+    return spliceSpan(text, prop.keyStart, prop.valueEnd, '');
+  }
+  if (index < obj.props.length - 1) {
+    const end = (prop.commaAfter ?? prop.valueEnd - 1) + 1;
+    return spliceSpan(text, prop.keyStart, end, '');
+  }
+  const previous = obj.props[index - 1];
+  const start = previous.commaAfter ?? previous.valueEnd;
+  return spliceSpan(text, start, prop.valueEnd, '');
+}
+
+function setObjectPropSpan(
+  text: string,
+  obj: JsonObjectSpan,
+  key: string,
+  value: unknown,
+  parentIndent: string,
+  present: boolean,
+): string {
+  const prop = findLastSpanProp(obj, key);
+  if (!present) {
+    return prop ? removeSpanProp(text, obj, prop) : text;
+  }
+  if (!prop) {
+    return insertSpanProp(text, obj, key, value, parentIndent);
+  }
+  const indent = jsonLineIndentAt(text, prop.keyStart);
+  return spliceSpan(text, prop.valueStart, prop.valueEnd, prettyJsonWithIndent(value, indent));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stableJsonStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => stableJsonStringify(entry)).join(',')}]`;
+  }
+  if (isPlainRecord(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJsonStringify(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'undefined';
+}
+
+/** The document with the managed keys removed, for difference detection. */
+function withoutManagedJsonKeys(data: Record<string, unknown>): Record<string, unknown> {
+  const clone = JSON.parse(JSON.stringify(data)) as Record<string, unknown>;
+  // Managed top-level keys setup may set in the same file: Muse's
+  // schema_version and the terminal statusLine (Claude Code's
+  // ~/.claude.json holds both mcpServers and statusLine, and setup's
+  // statusline install runs right after the MCP entry write).
+  delete clone.schema_version;
+  delete clone.statusLine;
+  if (isPlainRecord(clone.mcpServers)) {
+    delete clone.mcpServers['agent-deck'];
+    // An mcpServers block that held only the managed entry normalizes to
+    // absent, so "no block yet" and "block with just agent-deck" compare
+    // equal on both sides.
+    if (Object.keys(clone.mcpServers).length === 0) {
+      delete clone.mcpServers;
+    }
+  }
+  return clone;
+}
+
+/**
+ * Splice only the managed changes (`schema_version`, `statusLine`,
+ * `mcpServers.agent-deck`) from `next` into the existing JSON text,
+ * preserving every other byte.
+ * Returns null when `next` differs anywhere else, the existing text does
+ * not scan as a JSON object, or the spliced result would not parse to
+ * exactly `next` — callers then fall back to full serialization.
+ */
+export function spliceManagedJsonEntry(
+  existingText: string,
+  next: Record<string, unknown>,
+): string | null {
+  let text = existingText;
+  let root: JsonObjectSpan;
+  try {
+    const rootStart = skipJsonWs(text, 0);
+    if (text[rootStart] !== '{') {
+      return null;
+    }
+    root = scanJsonObject(text, rootStart);
+  } catch {
+    return null;
+  }
+  const existingParsed = (() => {
+    try {
+      return JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  })();
+  if (!existingParsed || !isPlainRecord(existingParsed)) {
+    return null;
+  }
+  if (
+    stableJsonStringify(withoutManagedJsonKeys(existingParsed)) !==
+    stableJsonStringify(withoutManagedJsonKeys(next))
+  ) {
+    return null;
+  }
+
+  // Managed top-level keys (Muse schema_version, statusLine): set or
+  // remove each by splicing only its value span. Re-scan between edits
+  // because each splice may shift offsets.
+  for (const managedKey of ['schema_version', 'statusLine'] as const) {
+    const present = Object.prototype.hasOwnProperty.call(next, managedKey);
+    const currentRoot = scanJsonObject(text, skipJsonWs(text, 0));
+    text = setObjectPropSpan(text, currentRoot, managedKey, next[managedKey], '', present);
+  }
+
+  // mcpServers.agent-deck. Re-scan after the schema_version splice,
+  // which may have shifted offsets.
+  root = scanJsonObject(text, skipJsonWs(text, 0));
+  const nextServers = next.mcpServers;
+  const existingServersProp = findLastSpanProp(root, 'mcpServers');
+  if (nextServers !== undefined && !isPlainRecord(nextServers)) {
+    return null;
+  }
+  if (existingServersProp && text[existingServersProp.valueStart] !== '{') {
+    return null;
+  }
+  const nextHasEntry =
+    isPlainRecord(nextServers) &&
+    Object.prototype.hasOwnProperty.call(nextServers, 'agent-deck');
+  if (!existingServersProp) {
+    if (nextServers === undefined) {
+      // No mcpServers on either side (schema_version splice above stands).
+    } else if (!nextHasEntry) {
+      return null;
+    } else {
+      text = insertSpanProp(text, root, 'mcpServers', nextServers, '');
+    }
+  } else {
+    const serversProp = findLastSpanProp(root, 'mcpServers');
+    if (!serversProp) {
+      return null;
+    }
+    const serversObj = scanJsonObject(text, serversProp.valueStart);
+    const serversIndent = jsonLineIndentAt(text, serversProp.keyStart);
+    if (nextServers === undefined) {
+      // Existing servers would be dropped wholesale — only splice-safe
+      // when removing the entry leaves them otherwise identical, which
+      // the difference check above already guarantees for next present;
+      // an absent next mcpServers with surviving servers is a managed
+      // removal of the whole block, handled by the fallback instead.
+      return null;
+    }
+    const nextEntry = isPlainRecord(nextServers) ? nextServers['agent-deck'] : undefined;
+    text = setObjectPropSpan(
+      text,
+      serversObj,
+      'agent-deck',
+      nextEntry,
+      serversIndent,
+      nextHasEntry,
+    );
+  }
+
+  try {
+    const reparsed = JSON.parse(text) as Record<string, unknown>;
+    if (stableJsonStringify(reparsed) !== stableJsonStringify(next)) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return text;
+}
+
 export function writeJsonFile(
   filePath: string,
   data: Record<string, unknown>,
   options?: { mode?: number },
 ): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (options?.mode !== undefined && fs.existsSync(filePath)) {
-    prepareUserOnlyConfigFile(filePath, options.mode);
+  // Compute the bytes before the owner-only gate may create an empty
+  // placeholder file. When only the managed MCP entry changes, splice
+  // it into the existing text so unrelated bytes stay byte-identical.
+  let content = `${JSON.stringify(data, null, 2)}\n`;
+  if (fs.existsSync(filePath)) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (raw.trim()) {
+      content = spliceManagedJsonEntry(raw, data) ?? content;
+    }
   }
-  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, {
+  if (options?.mode !== undefined) {
+    prepareFileBeforeSecretWrite(filePath, options.mode);
+  }
+  fs.writeFileSync(filePath, content, {
     encoding: 'utf8',
     ...(options?.mode !== undefined ? { mode: options.mode } : {}),
   });
@@ -512,8 +973,8 @@ export function readTextFile(filePath: string): string {
 
 export function writeTextFile(filePath: string, text: string, options?: { mode?: number }): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  if (options?.mode !== undefined && fs.existsSync(filePath)) {
-    prepareUserOnlyConfigFile(filePath, options.mode);
+  if (options?.mode !== undefined) {
+    prepareFileBeforeSecretWrite(filePath, options.mode);
   }
   fs.writeFileSync(filePath, text, {
     encoding: 'utf8',

@@ -19,8 +19,11 @@ import {
   mergeCodexTomlConfig,
   mergeMcpServerConfig,
   mergeMuseServerConfig,
+  prepareUserOnlyConfigFile,
   readHttpWorkspaceHeader,
   resolveConfigPath,
+  spliceManagedJsonEntry,
+  writeJsonFile,
 } from './mcp-config';
 import { compareSemver } from './upgrade';
 
@@ -913,4 +916,131 @@ describe('NOT-566 codexTomlHasLauncherEntry', () => {
     ).toBe(false);
     expect(codexTomlHasLauncherEntry('')).toBe(false);
   });
+});
+
+describe('NOT-1427 repair: byte-preserving managed JSON splice', () => {
+  const entry = { type: 'http', url: 'http://127.0.0.1:1110/mcp', headers: { 'x-agent-deck-standing-admin': 's'.repeat(40) } };
+
+  it('replaces only the agent-deck value; compact unrelated bytes survive exactly', () => {
+    const original =
+      '{"theme":"dark","mcpServers":{"memory":{"command":"npx","args":["-y","caf\\u00e9"]},"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}}}\n';
+    const next = mergeMcpServerConfig(JSON.parse(original) as Record<string, unknown>, entry);
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(spliced).not.toBeNull();
+    expect(spliced!.slice(0, spliced!.indexOf('"agent-deck"'))).toBe(
+      original.slice(0, original.indexOf('"agent-deck"')),
+    );
+    expect(JSON.parse(spliced!)).toEqual(next);
+    // Idempotent: splicing the same entry again changes nothing.
+    expect(spliceManagedJsonEntry(spliced!, next)).toBe(spliced);
+  });
+
+  it('inserts agent-deck into existing servers and schema_version at the root', () => {
+    const original = '{\n  "theme": "dark",\n  "mcpServers": {\n    "memory": {"command": "npx"}\n  }\n}\n';
+    const next = {
+      theme: 'dark',
+      schema_version: 1,
+      mcpServers: { memory: { command: 'npx' }, 'agent-deck': entry },
+    };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(spliced).not.toBeNull();
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced).toContain('"memory": {"command": "npx"}');
+    expect(spliceManagedJsonEntry(spliced!, next)).toBe(spliced);
+  });
+
+  it('inserts mcpServers into a root without one', () => {
+    const original = '{"theme":"dark"}\n';
+    const next = { theme: 'dark', mcpServers: { 'agent-deck': entry } };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced!.startsWith('{"theme":"dark"')).toBe(true);
+  });
+
+  it('removes only the agent-deck entry', () => {
+    const original =
+      '{"mcpServers":{"memory":{"command":"npx"},"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}}}\n';
+    const next = { mcpServers: { memory: { command: 'npx' } } };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced).toContain('{"command":"npx"}');
+  });
+
+  it('falls back (null) when anything unmanaged differs', () => {
+    const original = '{"theme":"dark","mcpServers":{"agent-deck":{"url":"http://x/mcp"}}}';
+    const next = { theme: 'light', mcpServers: { 'agent-deck': entry } };
+    expect(spliceManagedJsonEntry(original, next)).toBeNull();
+  });
+
+  it('splices a statusLine change (setup installs it in the same file) without reformatting', () => {
+    const original =
+      '{"mcpServers":{"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}},"other":[1,2,  3]}\n';
+    const next = {
+      mcpServers: { 'agent-deck': entry },
+      other: [1, 2, 3],
+      statusLine: { type: 'command', command: '/bin/agent-deck statusline' },
+    };
+    const spliced = spliceManagedJsonEntry(original, next);
+    expect(spliced).not.toBeNull();
+    expect(JSON.parse(spliced!)).toEqual(next);
+    expect(spliced).toContain('"other":[1,2,  3]');
+    expect(spliceManagedJsonEntry(spliced!, next)).toBe(spliced);
+  });
+
+  it('writeJsonFile preserves unrelated bytes through the public writer', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-splice-'));
+    try {
+      const filePath = path.join(dir, 'mcp.json');
+      const original =
+        '{"mcpServers":{"memory":{"command":"npx","args":["-y","caf\\u00e9"]},"agent-deck":{"url":"http://127.0.0.1:1110/mcp"}}}\n';
+      fs.writeFileSync(filePath, original);
+      writeJsonFile(filePath, mergeMcpServerConfig(JSON.parse(original), entry));
+      const written = fs.readFileSync(filePath, 'utf8');
+      expect(written.slice(0, written.indexOf('"agent-deck"'))).toBe(
+        original.slice(0, original.indexOf('"agent-deck"')),
+      );
+      const before = written;
+      writeJsonFile(filePath, mergeMcpServerConfig(JSON.parse(written), entry));
+      expect(fs.readFileSync(filePath, 'utf8')).toBe(before);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('NOT-1427 repair: Windows literal-secret gate', () => {
+  it('refuses a win32 literal write it cannot prove owner-only, naming file and icacls fix, writing nothing', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-win32-'));
+    try {
+      const filePath = path.join(dir, 'settings.json');
+      let thrown: unknown;
+      try {
+        prepareUserOnlyConfigFile(filePath, 0o600, 'win32');
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message).toContain(filePath);
+      expect((thrown as Error).message).toContain('icacls');
+      // The gate runs before any secret write: no file was created.
+      expect(fs.existsSync(filePath)).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses an existing win32 file when icacls cannot tighten it (unavailable on POSIX)',
+    () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-win32-'));
+      try {
+        const filePath = path.join(dir, 'settings.json');
+        fs.writeFileSync(filePath, '{}');
+        expect(() => prepareUserOnlyConfigFile(filePath, 0o600, 'win32')).toThrow(filePath);
+        expect(() => prepareUserOnlyConfigFile(filePath, 0o600, 'win32')).toThrow(/icacls/);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

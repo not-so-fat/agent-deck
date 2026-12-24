@@ -1344,6 +1344,7 @@ describe('NOT-1427 standing-admin setup entries', () => {
       codexHome: process.env.CODEX_HOME,
       xdg: process.env.XDG_CONFIG_HOME,
       path: process.env.PATH,
+      adminSecret: process.env.AGENT_DECK_ADMIN_SECRET,
     };
     return fn().finally(() => {
       for (const [key, value] of [
@@ -1351,6 +1352,7 @@ describe('NOT-1427 standing-admin setup entries', () => {
         ['CODEX_HOME', saved.codexHome],
         ['XDG_CONFIG_HOME', saved.xdg],
         ['PATH', saved.path],
+        ['AGENT_DECK_ADMIN_SECRET', saved.adminSecret],
       ] as const) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
@@ -1364,25 +1366,39 @@ describe('NOT-1427 standing-admin setup entries', () => {
       const { tmpHome, home } = tempHomeWithSecret('agent-deck-not1427-cursor-');
       const cursorMcp = path.join(home, '.cursor', 'mcp.json');
       fs.mkdirSync(path.dirname(cursorMcp), { recursive: true });
-      fs.writeFileSync(
-        cursorMcp,
-        `${JSON.stringify(
-          {
-            mcpServers: {
-              memory: { command: 'npx', args: ['-y', 'memory'] },
-              'agent-deck': { url: 'http://127.0.0.1:1110/mcp' },
-            },
-          },
-          null,
-          2,
-        )}\n`,
-      );
+      // Compact, non-canonical formatting on purpose: setup must splice
+      // only the agent-deck entry and leave every unrelated byte (the
+      // memory entry, its \u00e9 escape, the spacing) untouched.
+      const original =
+        '{"mcpServers": {"memory": {"command":"npx","args":["-y","memory","caf\\u00e9"]}, "agent-deck": {"url":"http://127.0.0.1:1110/mcp"}}}\n';
+      fs.writeFileSync(cursorMcp, original);
+      fs.chmodSync(cursorMcp, 0o644);
       const args = ['--client', 'cursor', '--scope', 'global', '--host', '127.0.0.1', '--mcp-port', '1110', '--no-statusline', '--no-menubar'];
       const log = vi.spyOn(console, 'log').mockImplementation(() => {});
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
       try {
         expect(await runSetup(args)).toBe(0);
-        const written = JSON.parse(fs.readFileSync(cursorMcp, 'utf8')) as {
+        // Secrecy/permission invariant FIRST (focused red-first proof): a
+        // literal-secret config starts mode 644 and must end mode 600,
+        // and the secret value must appear in no output. On the pre-fix
+        // code this fails on the mode assertion itself (420 != 384),
+        // before any header assertion is reached.
+        expect(fs.statSync(cursorMcp).mode & 0o777).toBe(0o600);
+        const shown = [
+          ...log.mock.calls.flat(),
+          ...warn.mock.calls.flat(),
+          ...error.mock.calls.flat(),
+        ].join('\n');
+        expect(shown).not.toContain(SECRET);
+        // Byte preservation: everything before the agent-deck key and the
+        // unrelated memory entry are exactly as they were.
+        const writtenText = fs.readFileSync(cursorMcp, 'utf8');
+        expect(writtenText.slice(0, writtenText.indexOf('"agent-deck"'))).toBe(
+          original.slice(0, original.indexOf('"agent-deck"')),
+        );
+        expect(writtenText).toContain('{"command":"npx","args":["-y","memory","caf\\u00e9"]}');
+        const written = JSON.parse(writtenText) as {
           mcpServers: Record<string, unknown>;
         };
         // The headers object is exactly what Cursor sends on connect.
@@ -1390,10 +1406,7 @@ describe('NOT-1427 standing-admin setup entries', () => {
           url: 'http://127.0.0.1:1110/mcp',
           headers: { [STANDING_ADMIN_HEADER]: SECRET },
         });
-        expect(written.mcpServers.memory).toEqual({ command: 'npx', args: ['-y', 'memory'] });
-        expect(fs.statSync(cursorMcp).mode & 0o777).toBe(0o600);
-        const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
-        expect(shown).not.toContain(SECRET);
+        expect(written.mcpServers.memory).toEqual({ command: 'npx', args: ['-y', 'memory', 'café'] });
         const before = fs.readFileSync(cursorMcp, 'utf8');
         expect(await runSetup(args)).toBe(0);
         expect(fs.readFileSync(cursorMcp, 'utf8')).toBe(before);
@@ -1441,23 +1454,19 @@ describe('NOT-1427 standing-admin setup entries', () => {
     });
   });
 
-  it('claude: global entry presents the secret via a connect-time headersHelper — no literal, no argv, idempotent, repairs headerless', async () => {
+  it('claude: global entry presents the secret via a connect-time headersHelper — no literal, no argv, idempotent, repairs headerless, fresh home creates the secret', async () => {
     await withSavedEnv(async () => {
       const { tmpHome, home, deckHome } = tempHomeWithSecret('agent-deck-not1427-claude-');
+      // Genuinely fresh home: no admin-secret file and no env override.
+      // Setup alone must create the secret before installing the helper,
+      // or the helper would emit an empty standing-admin header.
+      fs.rmSync(path.join(deckHome, 'admin-secret'));
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
       const claudeJson = path.join(home, '.claude.json');
-      fs.writeFileSync(
-        claudeJson,
-        `${JSON.stringify(
-          {
-            mcpServers: {
-              memory: { command: 'npx', args: ['-y', 'memory'] },
-              'agent-deck': { type: 'http', url: 'http://127.0.0.1:1110/mcp' },
-            },
-          },
-          null,
-          2,
-        )}\n`,
-      );
+      // Compact formatting: only the agent-deck entry may change bytes.
+      const claudeOriginal =
+        '{"mcpServers":{"memory":{"command":"npx","args":["-y","memory"]},"agent-deck":{"type":"http","url":"http://127.0.0.1:1110/mcp"}}}\n';
+      fs.writeFileSync(claudeJson, claudeOriginal);
       const realPath = process.env.PATH;
       process.env.PATH = path.join(home, 'empty-bin');
       const args = ['--client', 'claude', '--scope', 'global', '--host', '127.0.0.1', '--mcp-port', '1110', '--no-statusline', '--no-menubar'];
@@ -1475,10 +1484,22 @@ describe('NOT-1427 standing-admin setup entries', () => {
           headersHelper: helperPath,
         });
         expect(written.mcpServers.memory).toEqual({ command: 'npx', args: ['-y', 'memory'] });
+        const claudeWrittenText = fs.readFileSync(claudeJson, 'utf8');
+        expect(claudeWrittenText.slice(0, claudeWrittenText.indexOf('"agent-deck"'))).toBe(
+          claudeOriginal.slice(0, claudeOriginal.indexOf('"agent-deck"')),
+        );
+        // Fresh-home proof: setup created the admin secret file (mode
+        // 600) before installing the helper; the helper must emit
+        // exactly that secret, never an empty header.
+        const generatedSecretPath = path.join(deckHome, 'admin-secret');
+        const generatedSecret = fs.readFileSync(generatedSecretPath, 'utf8').trim();
+        expect(generatedSecret.length).toBeGreaterThanOrEqual(32);
+        expect(generatedSecret).not.toBe(SECRET);
+        expect(fs.statSync(generatedSecretPath).mode & 0o777).toBe(0o600);
         // No literal copy anywhere in the client config or the helper.
-        expect(fs.readFileSync(claudeJson, 'utf8')).not.toContain(SECRET);
+        expect(fs.readFileSync(claudeJson, 'utf8')).not.toContain(generatedSecret);
         const helper = fs.readFileSync(helperPath, 'utf8');
-        expect(helper).not.toContain(SECRET);
+        expect(helper).not.toContain(generatedSecret);
         expect(fs.statSync(helperPath).mode & 0o100).toBeTruthy();
         // Building the request the way Claude Code does — run the helper
         // (with node's own PATH restored for its shebang).
@@ -1488,9 +1509,9 @@ describe('NOT-1427 standing-admin setup entries', () => {
             env: { ...process.env, PATH: realPath },
           }),
         ) as Record<string, string>;
-        expect(helperHeaders).toEqual({ [STANDING_ADMIN_HEADER]: SECRET });
+        expect(helperHeaders).toEqual({ [STANDING_ADMIN_HEADER]: generatedSecret });
         const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
-        expect(shown).not.toContain(SECRET);
+        expect(shown).not.toContain(generatedSecret);
         const before = fs.readFileSync(claudeJson, 'utf8');
         expect(await runSetup(args)).toBe(0);
         expect(fs.readFileSync(claudeJson, 'utf8')).toBe(before);
@@ -1508,21 +1529,10 @@ describe('NOT-1427 standing-admin setup entries', () => {
       const settingsPath = path.join(xdg, 'muse', 'settings.json');
       process.env.XDG_CONFIG_HOME = xdg;
       fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-      fs.writeFileSync(
-        settingsPath,
-        `${JSON.stringify(
-          {
-            theme: 'dark',
-            schema_version: 1,
-            mcpServers: {
-              memory: { command: 'npx', args: ['-y', 'memory'] },
-              'agent-deck': { type: 'http', url: 'http://127.0.0.1:1110/mcp' },
-            },
-          },
-          null,
-          2,
-        )}\n`,
-      );
+      // Tab-indented, non-canonical: unrelated bytes must survive setup.
+      const museOriginal =
+        '{\n\t"theme": "dark",\n\t"schema_version": 1,\n\t"mcpServers": {\n\t\t"memory": {"command":"npx","args":["-y","memory"]},\n\t\t"agent-deck": {"type":"http","url":"http://127.0.0.1:1110/mcp"}\n\t}\n}\n';
+      fs.writeFileSync(settingsPath, museOriginal);
       const args = ['--client', 'muse', '--scope', 'global', '--host', '127.0.0.1', '--mcp-port', '1110', '--no-statusline', '--no-menubar'];
       const log = vi.spyOn(console, 'log').mockImplementation(() => {});
       const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -1538,6 +1548,10 @@ describe('NOT-1427 standing-admin setup entries', () => {
         expect(servers.memory).toEqual({ command: 'npx', args: ['-y', 'memory'] });
         expect(written.theme).toBe('dark');
         expect(written.schema_version).toBe(1);
+        const museWrittenText = fs.readFileSync(settingsPath, 'utf8');
+        expect(museWrittenText.slice(0, museWrittenText.indexOf('"agent-deck"'))).toBe(
+          museOriginal.slice(0, museOriginal.indexOf('"agent-deck"')),
+        );
         expect(fs.statSync(settingsPath).mode & 0o777).toBe(0o600);
         const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
         expect(shown).not.toContain(SECRET);

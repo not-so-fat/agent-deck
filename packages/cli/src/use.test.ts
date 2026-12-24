@@ -842,24 +842,10 @@ describe('agent-deck use', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
 
     const memoryServer = { command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] };
-    fs.writeFileSync(
-      path.join(workspace, '.mcp.json'),
-      `${JSON.stringify(
-        {
-          mcpServers: {
-            memory: memoryServer,
-            'agent-deck': {
-              type: 'stdio',
-              command: 'agent-deck',
-              args: ['mcp-launch'],
-              env: { AGENT_DECK_MCP_PORT: '9999', AGENT_DECK_HOST: '127.0.0.1' },
-            },
-          },
-        },
-        null,
-        2,
-      )}\n`,
-    );
+    // Compact formatting: use must splice only the agent-deck entry.
+    const mcpOriginal =
+      '{"mcpServers":{"memory":{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"]},"agent-deck":{"type":"stdio","command":"agent-deck","args":["mcp-launch"],"env":{"AGENT_DECK_MCP_PORT":"9999","AGENT_DECK_HOST":"127.0.0.1"}}}}\n';
+    fs.writeFileSync(path.join(workspace, '.mcp.json'), mcpOriginal);
     const codexPrefix = '[model]\nname = "gpt-5"\n\n[mcp_servers.other]\nurl = "http://example.com/mcp"\n';
     fs.mkdirSync(path.join(workspace, '.codex'), { recursive: true });
     fs.writeFileSync(path.join(workspace, '.codex', 'config.toml'), codexPrefix);
@@ -877,7 +863,11 @@ describe('agent-deck use', () => {
     }
 
     const claudePath = path.join(workspace, '.mcp.json');
-    const claude = JSON.parse(fs.readFileSync(claudePath, 'utf8')) as {
+    const claudeText = fs.readFileSync(claudePath, 'utf8');
+    expect(claudeText.slice(0, claudeText.indexOf('"agent-deck"'))).toBe(
+      mcpOriginal.slice(0, mcpOriginal.indexOf('"agent-deck"')),
+    );
+    const claude = JSON.parse(claudeText) as {
       mcpServers: Record<string, unknown>;
     };
     expect(claude.mcpServers.memory).toEqual(memoryServer);
