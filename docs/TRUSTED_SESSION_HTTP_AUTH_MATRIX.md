@@ -55,6 +55,8 @@ The tables below use the same **transport credential** columns as the representa
 | Trusted writer routes (e.g. `POST /api/dashboard-auth/bootstrap/nonce`) | `requireTrustedWriter` | 403 `DASHBOARD_REQUIRED` | 200 | 403 `DASHBOARD_REQUIRED` | 403 `DASHBOARD_REQUIRED` |
 | Elevation approval (`POST /api/trusted-session/admin/approve`) | `requireDashboard` + handler dual auth | 200 | 200 | 401 / 403 without dashboard credentials | 401 / 403 without dashboard credentials |
 
+Admin elevation comes only from the admin secret (dashboard approval or standing admin). A session that connected with a key (a client grant, `adg_…`) is a normal session on the decks its key lists and is **refused elevation**: `POST /api/trusted-session/admin/request-elevation` answers 403 `ADMIN_REQUIRED` and creates no challenge row, and `POST /api/trusted-session/admin/approve` refuses (403 `ADMIN_REQUIRED`, burning the challenge) any pre-existing challenge whose session carries a key, so the session mode stays `normal`. `request_admin_elevation` called from a key session surfaces that same refusal. Sessions without a key are unchanged.
+
 Forged `x-agent-deck-client: dashboard` without a dashboard principal: **403** `DASHBOARD_REQUIRED` (`auth-matrix.test.ts` §8).
 
 MCP admin key tools (NOT-1428) are not HTTP routes: `issue_key`, `revoke_key`, and `list_keys` run inside the MCP server against the same grant store and write the same `grant.created` / `grant.revoked` audit events as `/api/agent-grants`, but they are gated by `requireMcpAdmin` (agent-admin mode) rather than the dashboard principal. A normal session and a session connected with a key both answer `ADMIN_REQUIRED` and change nothing; the HTTP `/api/agent-grants` routes above stay `requireDashboard` and unchanged.
@@ -83,6 +85,7 @@ MCP admin key tools (NOT-1428) are not HTTP routes: `issue_key`, `revoke_key`, a
 | Legacy execution routes | `agent-runs.test.ts` covers the retirement response and authorization boundaries. |
 | Elevation approve cookie path | `auth-matrix.test.ts` — `elevation request → dashboard approve → deck creation succeeds` |
 | Elevation approve without dashboard | `trusted-session.launch.test.ts` — `approval fails explicitly without a dashboard session` |
+| Key (grant) session refused elevation at request and at approve | `trusted-session.grant-scope.test.ts` — NOT-1430 |
 | Launch scoped deck access | `auth-matrix.test.ts` — launch session / out-of-scope deck |
 | §8 elevation / forged-header cells | `auth-matrix.test.ts` (existing describe) |
 | Hosted cross-site cookie mutation | `hosted-mode.test.ts` — cross-site rejection |
