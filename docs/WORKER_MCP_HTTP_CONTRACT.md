@@ -108,6 +108,7 @@ existing session:
 | Another run's valid bearer on a follow-up to an existing session (`mcp-session-id` of a different run) | `401`, same envelope as above — credentials are not interchangeable across sessions |
 | Another run's valid bearer on a fresh `initialize` (no session id) | `200` with a fresh `mcp-session-id`: the new session is scoped to *that* bearer's grant. Initialize alone does not reject a merely other-run token, and this creates no access to the other run's session or data |
 | Deck or workspace outside the grant scope | `403`, body `{"jsonrpc":"2.0","error":{"code":-32001,"message":"RESOURCE_OUT_OF_SCOPE"},"id":null}` |
+| Unknown launch deck on the owner MCP launch endpoint (`x-agent-deck-deck-id` naming no deck; NOT-1411) | `404`, no `WWW-Authenticate` challenge, body `{"jsonrpc":"2.0","error":{"code":-32001,"message":"LAUNCH_DECK_INVALID: Deck not found"},"id":null}` — consumers must not start OAuth on this answer. On this worker listener a deck header outside the grant scope still answers `403` above. Resolve names to UUIDs with `agent-deck worker-decks <deck> --json` (prints `[{id, name}]` including the deck itself). |
 | Tool outside the grant profile/allowlist (e.g. credential or admin tools) | `403` before the call reaches any handler; error message contains `PROFILE_DENIED`. Denied tools are also absent from `tools/list`. |
 | Unknown or stale `mcp-session-id` | `404`. Stale ids are never resurrected from headers on this surface; initialize a fresh session. |
 | Any non-MCP path (`/`, `/api/…`, `/backend-status`) | `404` |

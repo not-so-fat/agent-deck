@@ -223,6 +223,7 @@ Stable machine-readable errors:
 | Code | HTTP | Meaning |
 | --- | ---: | --- |
 | `GRANT_REQUIRED` | 401 | No deck selected for this connection (MCP / API agent path — fix: `agent-deck use <deck>` so the launcher can send `x-agent-deck-deck-id`). Distinct from the dashboard SPA cookie miss, which renders **Dashboard Access Expired** with `agent-deck open` recovery. Code name kept for compatibility. |
+| `LAUNCH_DECK_INVALID` | 404 | The launch deck named by `x-agent-deck-deck-id` does not exist (NOT-1411; message `LAUNCH_DECK_INVALID: Deck not found`, no OAuth challenge header — a 401 here would send MCP clients into OAuth registration). Other launch-auth failures keep 401; missing/invalid credentials keep the uniform 401. |
 | `SESSION_INVALID` | 401 | Runtime session absent or expired |
 | `SESSION_REVOKED` | 401 | Runtime session was explicitly revoked or ended by session lifecycle (not assignment rewrite) |
 | `RESOURCE_OUT_OF_SCOPE` | 403 | Resource is outside the bound deck |
@@ -313,7 +314,7 @@ Primary touchpoints (1.7.0 baseline; later tickets called out per bullet):
 - SQLite schema + migrations — trusted **runtime** sessions
 - `packages/backend/src/trusted-session/` — runtime sessions, elevation
 - `packages/backend/src/lib/http-route-policies.ts` — centralized policy registry + Fastify hook
-- MCP transport session establishment (**NOT-53**, **NOT-105**, **NOT-108**) — launch `x-agent-deck-deck-id` **before** advertising `mcp-session-id`; precedence: deck header → `GRANT_REQUIRED`; follow-up POST/GET/DELETE re-validate the same deck credential (401 without destroying transport); `/mcp/connect-deck` creates launch sessions; failed initialize after connect revokes via `mcp/disconnect-deck`; elevated assignment switch may call `setRuntimeSessionDeck`
+- MCP transport session establishment (**NOT-53**, **NOT-105**, **NOT-108**) — launch `x-agent-deck-deck-id` **before** advertising `mcp-session-id`; precedence: deck header → `GRANT_REQUIRED`; follow-up POST/GET/DELETE re-validate the same deck credential (fail-closed without destroying transport: 401, except NOT-1411 unknown launch deck → 404 `LAUNCH_DECK_INVALID` with no OAuth challenge); `/mcp/connect-deck` creates launch sessions; failed initialize after connect revokes via `mcp/disconnect-deck`; elevated assignment switch may call `setRuntimeSessionDeck`
 - CLI `use` / `use --refresh` / `mcp-launch` (**NOT-108**) — assignment writer + launcher (`packages/cli/src/assignment.ts`); explicit Cursor `use` creates or repairs the user-level `mcp-launch` entry with `AGENT_DECK_WORKSPACE` (last explicit workspace wins), while `status` / `use --refresh` run the read-only `inspectCursorMcpConfig` report and never write; custom wrappers are not overwritten. Contract: [docs/decisions/cursor-mcp-config-resolution.md](./decisions/cursor-mcp-config-resolution.md)
 
 - Dashboard `/admin/approve` + menubar challenge links
