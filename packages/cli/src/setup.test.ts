@@ -518,8 +518,13 @@ describe('setup statusline defaults', () => {
       expect(fs.readFileSync(claudeJson, 'utf8')).not.toContain('mcp-launch');
 
       const beforeSecond = fs.readFileSync(claudeJson, 'utf8');
+      warn.mockClear();
       expect(await runSetup(args)).toBe(0);
       expect(fs.readFileSync(claudeJson, 'utf8')).toBe(beforeSecond);
+      // NOT-1427 repair round 3: an idempotent re-run over an existing
+      // entry must not warn 'Claude CLI failed' — the file merge is
+      // authoritative and the CLI registration is skipped.
+      expect(warn.mock.calls.flat().join('\n')).not.toContain('Claude CLI failed');
     } finally {
       log.mockRestore();
       warn.mockRestore();

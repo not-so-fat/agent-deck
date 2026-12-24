@@ -10,6 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { AGENT_DECK_STANDING_ADMIN_HEADER } from '../constants/trusted-session';
+import { ensureGitExcluded } from './git-exclude';
+import { gitChildEnv } from './git-scope';
 import { sanitizeJsonText } from './strip-ansi';
 
 /** Shared recovery sentence for Cursor MCP diagnostics and docs (NOT-50, pure-MCP form NOT-567). */
@@ -499,21 +501,27 @@ function tightenWindowsAclToOwner(filePath: string): boolean {
   const aclLines = listed.stdout
     .split(/\r?\n/)
     .filter((line) => line.trim() !== '' && !line.startsWith('Successfully processed'));
+  // ACE lines only: they carry `:(...)`. The first output line echoes the
+  // file path itself (e.g. C:\Users\alice\...), which contains the username
+  // but grants nothing — scanning it would make the owner check vacuous.
+  const aceLines = aclLines.filter((line) => line.includes(':('));
   const broadPrincipals = [
     'everyone',
     'builtin\\users',
     'nt authority\\authenticated users',
     'authenticated users',
   ];
-  const hasBroadAccess = aclLines.some((line) =>
+  const hasBroadAccess = aceLines.some((line) =>
     broadPrincipals.some((principal) => line.toLowerCase().includes(principal)),
   );
   if (hasBroadAccess) {
     return false;
   }
   const bareName = username.split('\\').pop() ?? username;
-  return aclLines.some((line) => line.toLowerCase().includes(username.toLowerCase())) ||
-    aclLines.some((line) => line.toLowerCase().includes(bareName.toLowerCase()));
+  return (
+    aceLines.some((line) => line.toLowerCase().includes(username.toLowerCase())) ||
+    aceLines.some((line) => line.toLowerCase().includes(bareName.toLowerCase()))
+  );
 }
 
 /**
@@ -1441,6 +1449,107 @@ export function mergeCodexTomlConfig(existingText: string, section: string): str
   return merged.endsWith('\n') ? merged : `${merged}\n`;
 }
 
+/** Resolve symlinks (e.g. macOS /var → /private/var) for prefix compares. */
+function canonicalizePath(filePath: string): string {
+  const absolute = path.resolve(filePath);
+  try {
+    return fs.realpathSync(absolute);
+  } catch {
+    let ancestor = absolute;
+    const rest: string[] = [];
+    while (!fs.existsSync(ancestor)) {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        return absolute;
+      }
+      rest.unshift(path.basename(ancestor));
+      ancestor = parent;
+    }
+    try {
+      return path.join(fs.realpathSync(ancestor), ...rest);
+    } catch {
+      return absolute;
+    }
+  }
+}
+
+function gitToplevelFor(dir: string): string | undefined {
+  let probe = canonicalizePath(dir);
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) {
+      break;
+    }
+    probe = parent;
+  }
+  try {
+    const result = spawnSync('git', ['-C', probe, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      env: gitChildEnv(),
+    });
+    if (result.status !== 0 || typeof result.stdout !== 'string') {
+      return undefined;
+    }
+    const top = result.stdout.trim();
+    return top ? canonicalizePath(top) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * NOT-1427 repair round 3: a literal standing-admin header in a per-folder
+ * config inside a git work tree must never become committable. When the
+ * file is untracked, its repo-relative path is added to `.git/info/exclude`
+ * (local-only, via {@link ensureGitExcluded}) before the caller writes the
+ * literal. When the file is already tracked (`git ls-files`), the literal
+ * is refused: the presentation downgrades to the headerless shape with a
+ * warning naming the file and the fix (`git rm --cached <path>`, then
+ * re-run). Outside a git work tree — or for non-literal presentations —
+ * the presentation is returned unchanged. The secret value is never in
+ * the warning.
+ */
+export function guardLiteralStandingAdminAgainstGit(
+  presentation: StandingAdminPresentation | undefined,
+  filePath: string,
+  workspaceRoot: string,
+): StandingAdminPresentation | undefined {
+  if (!presentation || presentation.kind !== 'literal' || !presentation.secret) {
+    return presentation;
+  }
+  const toplevel = gitToplevelFor(workspaceRoot);
+  if (!toplevel) {
+    return presentation;
+  }
+  const displayPath = path.resolve(filePath);
+  const absolute = canonicalizePath(filePath);
+  const rel = path.relative(toplevel, absolute);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return presentation;
+  }
+  const relPosix = rel.split(path.sep).join('/');
+  let tracked = false;
+  try {
+    const result = spawnSync(
+      'git',
+      ['-C', toplevel, 'ls-files', '--error-unmatch', '--', relPosix],
+      { encoding: 'utf8', env: gitChildEnv() },
+    );
+    tracked = result.status === 0;
+  } catch {
+    tracked = false;
+  }
+  if (tracked) {
+    console.warn(
+      `Refusing to write the agent-deck admin secret into tracked file ${displayPath}: a literal standing-admin header there could be committed and published. Wrote the headerless entry instead. ` +
+        `Fix: untrack it (git rm --cached ${relPosix}), then re-run setup/use so the entry is excluded via .git/info/exclude.`,
+    );
+    return undefined;
+  }
+  ensureGitExcluded(toplevel, [`/${relPosix}`]);
+  return presentation;
+}
+
 /**
  * NOT-597: shared per-folder writer used by `agent-deck use` and by the
  * daemon's human-approved assignment path. Writes only inside
@@ -1471,7 +1580,15 @@ export function writePerFolderMcpEntries(
     if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) {
       throw new Error(`Refusing to write MCP config outside the workspace: ${configPath}`);
     }
-    const standingAdmin = options?.standingAdmin?.[client];
+    // NOT-1427 repair round 3: inside a git work tree, untracked managed
+    // configs are excluded before the literal lands, and a tracked config
+    // downgrades to the headerless shape with a warning (never publish
+    // the admin secret via `git add -A`).
+    const standingAdmin = guardLiteralStandingAdminAgainstGit(
+      options?.standingAdmin?.[client],
+      configPath,
+      root,
+    );
     const literalMode = standingAdmin?.kind === 'literal' ? { mode: 0o600 } : undefined;
     if (client === 'codex') {
       const section = formatCodexMcpSection(

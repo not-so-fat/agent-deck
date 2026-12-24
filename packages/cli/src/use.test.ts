@@ -161,13 +161,10 @@ describe('agent-deck use', () => {
     expect(exclude).toContain('/.cursor/rules/agent-deck-stubs/');
     expect(exclude).toContain('/.claude/skills/agent-deck-*/');
 
-    // Trackable launcher config may be committed by the user; local assignment + stubs must not.
-    execFileSync('git', ['add', '.cursor/mcp.json'], { cwd: workspace, stdio: 'ignore' });
-    execFileSync(
-      'git',
-      ['-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-m', 'mcp'],
-      { cwd: workspace, stdio: 'ignore' },
-    );
+    // NOT-1427 repair round 3: the per-folder entry now holds the literal
+    // admin secret, so `use` excludes it locally — assignment, stubs, and
+    // the secret-bearing config must all stay out of `git status`.
+    expect(exclude).toContain('/.cursor/mcp.json');
     const porcelain = execFileSync('git', ['status', '--porcelain'], {
       cwd: workspace,
       encoding: 'utf8',
@@ -1034,6 +1031,7 @@ describe('NOT-1427 per-folder standing-admin entries', () => {
   it('default use writes per-folder entries presenting the admin secret (mode 600, idempotent, secret never logged)', async () => {
     const SECRET = 'not1427-use-admin-secret-0123456789abcdef00';
     const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const deckHome = path.join(makeWorkspace(), '.agent-deck');
     fs.mkdirSync(deckHome, { recursive: true });
     fs.writeFileSync(path.join(deckHome, 'admin-secret'), `${SECRET}\n`, { mode: 0o600 });
@@ -1080,6 +1078,19 @@ describe('NOT-1427 per-folder standing-admin entries', () => {
       );
       expect(fs.statSync(codexPath).mode & 0o777).toBe(0o600);
 
+      // NOT-1427 repair round 3: inside a git work tree the literal-secret
+      // config paths are added to .git/info/exclude before the write, so
+      // `git add -A` cannot publish the admin secret.
+      const exclude = fs.readFileSync(path.join(workspace, '.git', 'info', 'exclude'), 'utf8');
+      expect(exclude).toContain('/.mcp.json');
+      expect(exclude).toContain('/.cursor/mcp.json');
+      expect(exclude).toContain('/.codex/config.toml');
+      const status = execFileSync('git', ['-C', workspace, 'status', '--porcelain'], {
+        encoding: 'utf8',
+      });
+      expect(status).not.toContain('.mcp.json');
+      expect(status).not.toContain('config.toml');
+
       const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
       expect(shown).not.toContain(SECRET);
 
@@ -1087,6 +1098,48 @@ describe('NOT-1427 per-folder standing-admin entries', () => {
       const second = await runUse({ ...parsed, workspaceRoot: workspace });
       expect('error' in second).toBe(false);
       expect([cursorPath, claudePath, codexPath].map((p) => fs.readFileSync(p, 'utf8'))).toEqual(before);
+    } finally {
+      if (previousHome === undefined) delete process.env.AGENT_DECK_HOME;
+      else process.env.AGENT_DECK_HOME = previousHome;
+    }
+  });
+
+  it('NOT-1427 repair round 3: a git-tracked per-folder config keeps the headerless entry and warns, naming the file', async () => {
+    const SECRET = 'not1427-use-tracked-secret-0123456789abcdef';
+    const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
+    const claudePath = path.join(workspace, '.mcp.json');
+    fs.writeFileSync(
+      claudePath,
+      `${JSON.stringify({ mcpServers: { memory: { command: 'npx' } } }, null, 2)}\n`,
+    );
+    execFileSync('git', ['-C', workspace, 'add', '.mcp.json'], { stdio: 'ignore' });
+    const deckHome = path.join(makeWorkspace(), '.agent-deck');
+    fs.mkdirSync(deckHome, { recursive: true });
+    fs.writeFileSync(path.join(deckHome, 'admin-secret'), `${SECRET}\n`, { mode: 0o600 });
+    const previousHome = process.env.AGENT_DECK_HOME;
+    process.env.AGENT_DECK_HOME = deckHome;
+    createCollectionAdminMock.mockImplementation(defaultCollectionAdmin);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const parsed = parseUseArgs(['dev', '--client', 'claude']);
+      expect('error' in parsed).toBe(false);
+      if ('error' in parsed) {
+        return;
+      }
+      const result = await runUse({ ...parsed, workspaceRoot: workspace });
+      expect('error' in result).toBe(false);
+      const text = fs.readFileSync(claudePath, 'utf8');
+      expect(text).not.toContain(SECRET);
+      const written = JSON.parse(text) as { mcpServers: Record<string, { headers?: unknown }> };
+      expect(written.mcpServers['agent-deck']?.headers).toEqual({
+        'x-agent-deck-workspace': workspace,
+      });
+      const shown = [...log.mock.calls.flat(), ...warn.mock.calls.flat()].join('\n');
+      expect(shown).toContain(claudePath);
+      expect(shown).toContain('git rm --cached');
+      expect(shown).not.toContain(SECRET);
     } finally {
       if (previousHome === undefined) delete process.env.AGENT_DECK_HOME;
       else process.env.AGENT_DECK_HOME = previousHome;

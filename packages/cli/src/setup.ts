@@ -9,6 +9,7 @@ import {
   buildGlobalFallbackHttpEntry,
   buildMcpUrl,
   formatCodexGlobalFallbackSection,
+  guardLiteralStandingAdminAgainstGit,
   isHttpAgentDeckEntry,
   isMcpLaunchEntry,
   mergeCodexTomlConfig,
@@ -381,8 +382,35 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
     // standing-admin presentation (headersHelper globally, the literal
     // header in the shared project file).
     const claudeWorkspaceRoot = scope === 'project' ? process.cwd() : undefined;
-    const added = await tryClaudeCliAdd(scope, endpoint, { workspaceRoot: claudeWorkspaceRoot });
     const claudeConfigPath = resolveConfigPath('claude', scope);
+    // NOT-1427 repair round 3: on a re-run the file merge below is
+    // authoritative, so when an agent-deck entry already exists in the
+    // target file the `claude mcp add` registration is skipped entirely —
+    // its expected 'already exists' failure was warning 'Claude CLI
+    // failed' on every idempotent re-run even though nothing was wrong.
+    let hasExistingClaudeEntry = false;
+    try {
+      const existingServers = readJsonFile(claudeConfigPath).mcpServers;
+      hasExistingClaudeEntry =
+        !!existingServers &&
+        typeof existingServers === 'object' &&
+        !Array.isArray(existingServers) &&
+        (existingServers as Record<string, unknown>)['agent-deck'] !== undefined;
+    } catch {
+      hasExistingClaudeEntry = false;
+    }
+    const added = hasExistingClaudeEntry
+      ? { ok: true as const }
+      : await tryClaudeCliAdd(scope, endpoint, { workspaceRoot: claudeWorkspaceRoot });
+    // Project scope writes the shared `.mcp.json` inside the folder: apply
+    // the same git guard as `agent-deck use` (exclude untracked, refuse
+    // the literal into a tracked file with a headerless downgrade).
+    const effectiveStandingAdmin =
+      scope === 'project'
+        ? guardLiteralStandingAdminAgainstGit(standingAdmin, claudeConfigPath, process.cwd())
+        : standingAdmin;
+    const effectiveLiteralMode =
+      effectiveStandingAdmin?.kind === 'literal' ? { mode: 0o600 } : undefined;
     try {
       writeJsonFile(
         claudeConfigPath,
@@ -390,10 +418,10 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
           readJsonFile(claudeConfigPath),
           buildAgentDeckEntry('claude', endpoint, {
             workspaceRoot: claudeWorkspaceRoot,
-            standingAdmin,
+            standingAdmin: effectiveStandingAdmin,
           }),
         ),
-        literalMode,
+        effectiveLiteralMode,
       );
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
@@ -554,10 +582,18 @@ export async function runSetup(args: string[], codexRunner?: CodexRunner): Promi
   // writes — no launcher remains on the Muse path.
   const workspaceRoot =
     (client === 'cursor' || client === 'muse') && scope === 'project' ? process.cwd() : undefined;
-  const entry = buildAgentDeckEntry(client, endpoint, { workspaceRoot, standingAdmin });
+  // NOT-1427 repair round 3: project-scope literal writes inside the
+  // folder get the same git guard as `agent-deck use`.
+  const effectiveStandingAdmin =
+    workspaceRoot !== undefined
+      ? guardLiteralStandingAdminAgainstGit(standingAdmin, configPath, workspaceRoot)
+      : standingAdmin;
+  const effectiveLiteralMode =
+    effectiveStandingAdmin?.kind === 'literal' ? { mode: 0o600 } : undefined;
+  const entry = buildAgentDeckEntry(client, endpoint, { workspaceRoot, standingAdmin: effectiveStandingAdmin });
   const merged = mergeMcpServerConfig(existingConfig, entry);
   try {
-    writeJsonFile(configPath, merged, literalMode);
+    writeJsonFile(configPath, merged, effectiveLiteralMode);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;

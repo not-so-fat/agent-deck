@@ -67,5 +67,9 @@ export function ensureGitExcluded(
   }
 
   const prefix = existing.length === 0 || existing.endsWith('\n') ? '' : '\n';
-  fs.writeFileSync(excludePath, `${prefix}${toAppend.join('\n')}\n`, 'utf8');
+  // Append to the existing content — rewriting with only the new patterns
+  // would wipe patterns added by earlier calls (NOT-1427 repair round 3:
+  // the per-folder literal-secret excludes are added before `use`'s own
+  // `ensureGitExcluded` call adds the agent-deck defaults).
+  fs.writeFileSync(excludePath, `${existing}${prefix}${toAppend.join('\n')}\n`, 'utf8');
 }
