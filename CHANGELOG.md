@@ -3,6 +3,7 @@
 ## Unreleased
 
 - NOT-1430: a session that connected with a key (a client grant) is refused admin elevation. `POST /api/trusted-session/admin/request-elevation` answers 403 `ADMIN_REQUIRED` and creates no challenge, and approving a pre-existing challenge for a key session is refused the same way, so a key session can never reach `agent-admin` by approval (admin comes only from the admin secret). Sessions without a key are unchanged.
+- NOT-1429: Show the Grants page in every mode. The dashboard Grants page (`/grants`) and its home-page link are now available in local mode as well as hosted mode: list keys (agent grants), create a key with a one-time bearer display, and revoke a key. Hosted mode renders exactly as before.
 
 ## 4.0.0 — 2026-12-23
 
