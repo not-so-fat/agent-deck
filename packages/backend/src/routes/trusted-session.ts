@@ -336,6 +336,25 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
           throw new TrustedAuthError('SESSION_INVALID', 'Runtime session absent or expired');
         }
 
+        // NOT-1430: admin elevation comes only from the admin secret (the
+        // dashboard/standing-admin path). A session that connected with a
+        // key (grant_id set) is a normal session on its grant's decks and
+        // can never reach agent-admin by approval — refuse before any
+        // challenge row is created.
+        if (row.grant_id) {
+          fastify.auditStore?.append({
+            actor: row.grant_id as AuditActor,
+            event: 'elevation.denied',
+            targetId: runtimeSessionId,
+            outcome: 'denied',
+            reasonCode: 'admin_required',
+          });
+          throw new TrustedAuthError(
+            'ADMIN_REQUIRED',
+            'Admin elevation is not available to a session connected with a key',
+          );
+        }
+
         const challenge = store.createAdminChallenge(runtimeSessionId);
         fastify.auditStore?.append({
           actor: (row.grant_id ?? 'local-launch') as AuditActor,
@@ -377,6 +396,31 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
         }
 
         const { challengeId, runtimeSessionId } = request.body;
+
+        // NOT-1430: a stale challenge minted before the request-time
+        // refusal must not elevate a key session either. Burn the
+        // challenge (so it cannot be retried into a standing pending row)
+        // and refuse with the same code as the request path.
+        const sessionRow = runtimeSessionId?.trim()
+          ? store.getRuntimeSessionRow(runtimeSessionId)
+          : null;
+        if (sessionRow?.grant_id) {
+          if (challengeId?.trim()) {
+            store.consumeAdminChallenge(challengeId, runtimeSessionId);
+          }
+          fastify.auditStore?.append({
+            actor: 'owner',
+            event: 'elevation.denied',
+            targetId: runtimeSessionId,
+            outcome: 'denied',
+            reasonCode: 'admin_required',
+          });
+          throw new TrustedAuthError(
+            'ADMIN_REQUIRED',
+            'Admin elevation is not available to a session connected with a key',
+          );
+        }
+
         const consumed = store.consumeAdminChallenge(challengeId, runtimeSessionId);
         if (!consumed) {
           throw new TrustedAuthError('ADMIN_CHALLENGE_EXPIRED', 'Approval challenge expired or was already consumed');

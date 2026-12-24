@@ -149,6 +149,49 @@ describe('grant-scoped deck switching (NOT-318)', () => {
     expect(created.json().data.requestedDeckId).toBe(deckC.id);
   });
 
+  it('NOT-1430: a session with a key is refused admin elevation at request time', async () => {
+    const { fastify, store, grants, deckA } = await buildApp();
+    const issued = grants.issueGrant({
+      label: 'key-elevation-request',
+      defaultDeck: deckA.id,
+      allowedDecks: [deckA.id],
+    });
+    const session = store.createRuntimeSession({ deckId: deckA.id, grantId: issued.grant.id });
+
+    const refused = await fastify.inject({
+      method: 'POST',
+      url: '/api/trusted-session/admin/request-elevation',
+      headers: sessionHeaders(session.sessionId),
+      payload: { runtimeSessionId: session.sessionId },
+    });
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json()).toMatchObject({ success: false, error_code: 'ADMIN_REQUIRED' });
+    expect(store.listPendingAdminChallenges()).toHaveLength(0);
+    expect(store.getRuntimeSessionRow(session.sessionId)?.mode).toBe('normal');
+  });
+
+  it('NOT-1430: approving a pre-existing challenge for a session with a key is refused', async () => {
+    const { fastify, store, grants, deckA } = await buildApp();
+    const issued = grants.issueGrant({
+      label: 'key-elevation-approve',
+      defaultDeck: deckA.id,
+      allowedDecks: [deckA.id],
+    });
+    const session = store.createRuntimeSession({ deckId: deckA.id, grantId: issued.grant.id });
+    // An old pending challenge minted before NOT-1430 must not elevate.
+    const challenge = store.createAdminChallenge(session.sessionId);
+
+    const refused = await fastify.inject({
+      method: 'POST',
+      url: '/api/trusted-session/admin/approve',
+      headers: dashboardAuthHeaders(store),
+      payload: { challengeId: challenge.id, runtimeSessionId: session.sessionId },
+    });
+    expect(refused.statusCode).toBe(403);
+    expect(refused.json()).toMatchObject({ success: false, error_code: 'ADMIN_REQUIRED' });
+    expect(store.getRuntimeSessionRow(session.sessionId)?.mode).toBe('normal');
+  });
+
   it('an elevated grant session cannot bind-workspace outside its allowlist', async () => {
     const { fastify, store, grants, deckA, deckB, deckC } = await buildApp();
     const issued = grants.issueGrant({
