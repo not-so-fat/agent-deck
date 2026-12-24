@@ -511,13 +511,25 @@ export function windowsAclProvesOwnerOnly(aclOutput: string, username: string): 
       continue;
     }
     const candidates = [before, before.split(/\s+/).pop() ?? before];
-    if (candidates.some((principal) => broadPrincipals.has(principal))) {
+    // Broad principals may contain a space (`NT AUTHORITY\Authenticated
+    // Users`) and, on a path-prefixed single-line listing, sit after the
+    // echoed file path — match them as the whole text, the last token,
+    // or a trailing suffix, never as a bare substring (a principal like
+    // `not-everyone` must not match `everyone`).
+    const isBroad = [...broadPrincipals].some(
+      (principal) => candidates.includes(principal) || before.endsWith(` ${principal}`),
+    );
+    if (isBroad) {
       return false;
     }
-    const ownerPresentForLine = candidates.some((principal) => {
-      const principalBare = principal.split('\\').pop() ?? principal;
-      return ownerNames.has(principal) || ownerNames.has(principalBare);
-    });
+    const ownerPresentForLine =
+      candidates.some((principal) => {
+        const principalBare = principal.split('\\').pop() ?? principal;
+        return ownerNames.has(principal) || ownerNames.has(principalBare);
+      }) ||
+      // Spaced usernames (`DOMAIN\Alice Smith`) on a path-prefixed line:
+      // the owner name trails the echoed path as a suffix.
+      [...ownerNames].some((name) => name && before.endsWith(` ${name}`));
     if (ownerPresentForLine) {
       ownerPresent = true;
     }
@@ -1538,9 +1550,17 @@ function gitToplevelFor(dir: string): string | undefined {
  * `git ls-files` cannot prove the file untracked (any exit other than
  * 0/1), or the exclude pattern cannot be added and verified in
  * `.git/info/exclude`, the literal is likewise refused with a warning.
- * Outside a git work tree — or for non-literal presentations —
- * the presentation is returned unchanged. The secret value is never in
- * the warning.
+ * Repair round 5 closes the remaining fail-open paths: the repo is
+ * resolved from the file's own directory (a nested repo is protected by
+ * its own exclude, not an outer repo's), a `.git` marker in any
+ * ancestor whose repo cannot be resolved (corrupt HEAD, dubious
+ * ownership, missing git) fails closed instead of reading as "outside
+ * a repo", and the exclude is verified with `git check-ignore` — a
+ * pattern merely present in `.git/info/exclude` loses to a `.gitignore`
+ * negation by precedence, so presence alone does not prove the file
+ * uncommittable. Outside a git work tree — or for non-literal
+ * presentations — the presentation is returned unchanged. The secret
+ * value is never in the warning.
  */
 export function guardLiteralStandingAdminAgainstGit(
   presentation: StandingAdminPresentation | undefined,
@@ -1550,14 +1570,39 @@ export function guardLiteralStandingAdminAgainstGit(
   if (!presentation || presentation.kind !== 'literal' || !presentation.secret) {
     return presentation;
   }
-  const toplevel = gitToplevelFor(workspaceRoot);
+  const displayPath = path.resolve(filePath);
+  const fileDir = path.dirname(canonicalizePath(filePath));
+  // Resolve the repo that could actually commit this file: the nearest
+  // one above the file's directory, not the workspace root (a nested
+  // repo's `git add -A` ignores an outer repo's info/exclude).
+  const toplevel = gitToplevelFor(fileDir) ?? gitToplevelFor(workspaceRoot);
   if (!toplevel) {
+    // No repo resolved. A `.git` marker in any ancestor means we are
+    // inside a repo git merely cannot read right now (corrupt HEAD,
+    // safe.directory/dubious ownership, git binary missing) — fail
+    // closed rather than write a committable literal (round 5).
+    if (hasGitMarkerInAncestors(fileDir) || hasGitMarkerInAncestors(canonicalizePath(workspaceRoot))) {
+      console.warn(
+        `Refusing to write the agent-deck admin secret into ${displayPath}: it is inside a git work tree, but the repository could not be resolved (git rev-parse failed), so the file cannot be excluded from commits. Wrote the headerless entry instead. ` +
+          `Fix: repair the repository state (or install git), then re-run setup/use.`,
+      );
+      return undefined;
+    }
     return presentation;
   }
-  const displayPath = path.resolve(filePath);
   const absolute = canonicalizePath(filePath);
   const rel = path.relative(toplevel, absolute);
   if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    // The file is outside the resolved repo. If its own ancestors carry
+    // a `.git` marker, its repo merely failed to resolve — fail closed;
+    // with no marker anywhere it is genuinely outside any work tree.
+    if (hasGitMarkerInAncestors(fileDir)) {
+      console.warn(
+        `Refusing to write the agent-deck admin secret into ${displayPath}: it is inside a git work tree, but that repository could not be resolved, so the file cannot be excluded from commits. Wrote the headerless entry instead. ` +
+          `Fix: repair the repository state (or install git), then re-run setup/use.`,
+      );
+      return undefined;
+    }
     return presentation;
   }
   const relPosix = rel.split(path.sep).join('/');
@@ -1618,6 +1663,18 @@ export function guardLiteralStandingAdminAgainstGit(
     );
     return undefined;
   }
+  // Verify git itself ignores the file (round 5): a `.gitignore`
+  // negation outranks `.git/info/exclude` by precedence, so a present
+  // pattern does not prove the file uncommittable. `git check-ignore
+  // --no-index` exits 0 only when some ignore source actually covers
+  // the path; anything else (not ignored, git error) fails closed.
+  if (!gitPathIsIgnored(toplevel, relPosix)) {
+    console.warn(
+      `Refusing to write the agent-deck admin secret into ${displayPath}: git does not actually ignore it (git check-ignore disagrees with .git/info/exclude — a .gitignore negation outranks the exclude), so the literal could be committed. Wrote the headerless entry instead. ` +
+        `Fix: remove the .gitignore negation for ${relPosix} (or untrack the file), then re-run setup/use.`,
+    );
+    return undefined;
+  }
   return presentation;
 }
 
@@ -1635,6 +1692,51 @@ function gitExcludeContains(toplevel: string, pattern: string): boolean {
     const excludePath = path.isAbsolute(excludeRel) ? excludeRel : path.resolve(toplevel, excludeRel);
     const existing = fs.readFileSync(excludePath, 'utf8');
     return existing.split(/\r?\n/).some((line) => line.trim() === pattern);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Filesystem-only `.git` marker probe (round 5): true when any ancestor
+ * of `dir` carries a `.git` entry (directory for a normal repo, file for
+ * a worktree/submodule). Used to tell "outside any repo" apart from
+ * "inside a repo git cannot currently resolve" when rev-parse fails.
+ */
+function hasGitMarkerInAncestors(dir: string): boolean {
+  let current = canonicalizePath(dir);
+  for (;;) {
+    try {
+      if (fs.existsSync(path.join(current, '.git'))) {
+        return true;
+      }
+    } catch {
+      // unreadable level — keep climbing; the verdict stays fail-closed
+      // only on a positive marker, and an unreadable ancestor of a real
+      // repo still has its marker found at or below the repo root level
+      // checked on the way up.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return false;
+    }
+    current = parent;
+  }
+}
+
+/**
+ * True only when `git check-ignore --no-index` proves `relPosix` is
+ * actually ignored in `toplevel` (exit 0). Any other outcome — not
+ * ignored (1), git error (128), spawn failure — is false, so callers
+ * fail closed.
+ */
+function gitPathIsIgnored(toplevel: string, relPosix: string): boolean {
+  try {
+    const result = spawnSync('git', ['-C', toplevel, 'check-ignore', '-q', '--no-index', '--', relPosix], {
+      encoding: 'utf8',
+      env: gitChildEnv(),
+    });
+    return !result.error && result.status === 0;
   } catch {
     return false;
   }

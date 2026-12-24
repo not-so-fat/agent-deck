@@ -196,8 +196,14 @@ async function tryClaudeCliAdd(
     );
 
     let stderr = '';
+    let stdout = '';
     child.stderr?.on('data', (chunk) => {
       stderr += chunk.toString();
+    });
+    // The CLI may report "already exists" on stdout instead of stderr;
+    // capture both so the re-run suppression below sees either stream.
+    child.stdout?.on('data', (chunk) => {
+      stdout += chunk.toString();
     });
 
     child.on('error', (error) => resolve({ ok: false, error: error.message }));
@@ -206,7 +212,8 @@ async function tryClaudeCliAdd(
         resolve({ ok: true });
         return;
       }
-      resolve({ ok: false, error: stderr.trim() || `claude mcp add exited with code ${code}` });
+      const combined = [stderr.trim(), stdout.trim()].filter(Boolean).join('\n');
+      resolve({ ok: false, error: combined || `claude mcp add exited with code ${code}` });
     });
   });
 }
