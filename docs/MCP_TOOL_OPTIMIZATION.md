@@ -263,6 +263,7 @@ flowchart TB
 | `update_service_tool_settings` | Enable/disable proxied tools | Keep — not expressible as generic link |
 | `register_playbook` | Create playbook + auto-link | Keep |
 | `create_deck` | New deck | MCP standard — agents need this for setup |
+| `issue_key` / `revoke_key` / `list_keys` | Admin-only standing agent keys (NOT-1428) | MCP standard tier, agent-admin at call time; shown-once key on issue, metadata-only list/revoke |
 
 ### Tier 3 — Not MCP (CLI / dashboard)
 

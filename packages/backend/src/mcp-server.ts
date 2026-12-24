@@ -57,6 +57,7 @@ import {
 } from './playbooks/stub-sync';
 import { RequestLimiter } from './auth/request-limiter';
 import { AuditStore, auditDeckTarget, type AuditActor } from './audit/store';
+import { TrustedSessionStore } from './trusted-session/store';
 import { validateAssignmentWorkspace } from './deck-assignment-validation';
 
 function readWorkspaceRootHeader(req: Request): string | undefined {
@@ -548,6 +549,9 @@ export class AgentDeckMCPServer {
   private grantStoreCache: ClientGrantStore | null = null;
   private auditStoreOverride: AuditStore | null | undefined;
   private auditStoreCache: AuditStore | null = null;
+  /** Injected trusted-session store (tests) for revoke_key's runtime-session revocation. */
+  private trustedSessionStoreOverride: TrustedSessionStore | null | undefined;
+  private trustedSessionStoreCache: TrustedSessionStore | null = null;
   private sharedSecurityDb: Database.Database | null = null;
   private readonly initializeLimiter: RequestLimiter;
 
@@ -559,6 +563,7 @@ export class AgentDeckMCPServer {
     options?: {
       grantStore?: ClientGrantStore | null;
       auditStore?: AuditStore | null;
+      trustedSessionStore?: TrustedSessionStore | null;
       now?: () => number;
       /** NOT-191: idle bound for transport retention (`0` disables TTL expiry). */
       transportIdleTtlMs?: number;
@@ -590,6 +595,7 @@ export class AgentDeckMCPServer {
     this.homeDirOverride = options?.homeDir;
     this.grantStoreOverride = options?.grantStore;
     this.auditStoreOverride = options?.auditStore;
+    this.trustedSessionStoreOverride = options?.trustedSessionStore;
     this.initializeLimiter = new RequestLimiter(MCP_INITIALIZE_RATE_WINDOW_MS, options?.now);
     this.nowFn = options?.now ?? Date.now;
     this.transportIdleTtlMs = options?.transportIdleTtlMs ?? DEFAULT_TRANSPORT_IDLE_TTL_MS;
@@ -653,6 +659,30 @@ export class AgentDeckMCPServer {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * NOT-1428 repair: trusted-session store for `revoke_key`'s runtime-session
+   * revocation. An injected store (tests) wins; otherwise the shared
+   * backend database file is opened lazily, exactly like the grant/audit
+   * stores above, so the MCP process revokes through `sharedSecurityDb`.
+   */
+  private getTrustedSessionStore(): TrustedSessionStore | null {
+    if (this.trustedSessionStoreOverride !== undefined) return this.trustedSessionStoreOverride;
+    if (this.trustedSessionStoreCache) return this.trustedSessionStoreCache;
+    try {
+      const dbPath = resolveDatabasePath();
+      this.sharedSecurityDb ??= new Database(dbPath);
+      this.trustedSessionStoreCache = new TrustedSessionStore(this.sharedSecurityDb);
+      return this.trustedSessionStoreCache;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Revoke every live runtime session bound to a grant (HTTP revoke parity). */
+  private revokeRuntimeSessionsByGrant(grantId: string): number {
+    return this.getTrustedSessionStore()?.revokeRuntimeSessionsByGrant(grantId) ?? 0;
   }
 
   /**
@@ -738,7 +768,7 @@ export class AgentDeckMCPServer {
     deckId: string,
     sessionId: string,
   ): Promise<{ id: string; name: string }> {
-    const deck = await fetch(`${this.backendUrl}/api/decks/${deckId}`, {
+    const deck = await fetch(`${this.backendUrl}/api/decks/${encodeURIComponent(deckId)}`, {
       headers: this.sessionBinding.getAgentHeaders(sessionId),
     });
     const body = (await deck.json()) as {
@@ -1585,6 +1615,20 @@ export class AgentDeckMCPServer {
       backendUrl: this.backendUrl,
       toolResult: (data) => this.toolResult(data),
       toolError: (error) => this.toolError(error),
+      // NOT-1428: admin key tools share the MCP server's grant store (the
+      // injected one in tests; the shared backend database file otherwise)
+      // and write the same audit events as `/api/agent-grants`.
+      getGrantStore: () => this.getGrantStore(),
+      revokeRuntimeSessionsByGrant: (grantId) => this.revokeRuntimeSessionsByGrant(grantId),
+      recordGrantAudit: (event, targetId) => {
+        this.getAuditStore()?.append({
+          actor: 'owner',
+          event,
+          targetId,
+          outcome: 'succeeded',
+          reasonCode: null,
+        });
+      },
       tryPromoteUnassignedSession: (id) => this.tryPromoteUnassignedSession(id),
       // NOT-213: host-native approval form for this session. Capability
       // detection reads the capabilities the client reported at initialize;
@@ -3931,6 +3975,7 @@ export class AgentDeckMCPServer {
       this.sharedSecurityDb = null;
       this.grantStoreCache = null;
       this.auditStoreCache = null;
+      this.trustedSessionStoreCache = null;
       console.log(`🛑 MCP server stopped`);
     } catch (error) {
       console.error(`❌ Error stopping MCP server:`, error);
