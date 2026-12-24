@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Retire per-run grants, the worker listener, and run-bound tool profiles (NOT-1393)
+
+- **Breaking (NOT-1393): the scoped worker MCP on port 2211 described in 3.1.0 below is retired.** Startup no longer exposes a worker listener or any per-run grant lifecycle (issuance, renewal, or revocation), and no worker profile is required or bound to a run; the `AGENT_DECK_MCP_WORKER_*` config is ignored. Deck provides playbooks, services, credentials, and feedback while Runner owns execution. Normal name and UUID deck bindings and standing agent grants are unchanged and need no admin elevation.
+
 ## 3.1.0 — 2026-12-22
 
 Expose the scoped worker MCP on the VPS tailnet at port 2211

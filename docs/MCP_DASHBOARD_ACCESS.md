@@ -51,8 +51,7 @@ access. Both of these must hold at call time:
    owner-equivalent. Never enable it on shared, multi-user, or hosted
    deployments. Restart the MCP server after changing it.
 2. **The calling session is an eligible local session**: bound (has a
-   runtime session), assigned, and neither a remote-grant nor a worker
-   session.
+   runtime session), assigned, and not a remote-grant session.
 3. **The session's runtime lease is live at call time.** The handler
    re-validates the lease against the backend before minting, so an
    expired or revoked lease cannot mint even though the MCP binding
@@ -69,9 +68,6 @@ the tool is hidden from `tools/list`:
   unchanged and stays the hosted path.
 - Remote-grant sessions, even with a valid bearer and even with an
   agent-admin lease.
-- Worker sessions (`readonly` and `edit`): the tool is in both
-  profiles' deny sets, so the worker enforcement gate answers
-  `PROFILE_DENIED` before the handler runs.
 - Unassigned sessions (the tool is not registered there at all) and
   sessions with no runtime binding.
 
@@ -146,8 +142,7 @@ the backend.
 ## Implementation
 
 Tool: `packages/backend/src/mcp-tools/dashboard-access.ts`, registered
-in `packages/backend/src/mcp-tools/register.ts`, denied in both worker
-profiles in `packages/backend/src/agent-run/profiles.ts`. Mount
+in `packages/backend/src/mcp-tools/register.ts`. Mount
 awareness: `apps/agent-deck/src/lib/dashboard-mount.ts` (prefix
 detection plus API prefixing), wired into `App.tsx` (router base),
 `queryClient.ts`, `dashboard-bootstrap.ts`, `mcp-endpoint.ts`, and

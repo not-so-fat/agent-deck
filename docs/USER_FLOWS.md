@@ -133,7 +133,7 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 
 ## F7. Delegate a task to another agent
 
-Use the launcher to submit work and follow its status. Deck maintains approved worker decks and provides scoped access through the [worker listener](./WORKER_MCP_HTTP_CONTRACT.md). See [Deck responsibility now](./RESPONSIBILITY.md).
+Use the launcher to submit work and follow its status. Deck maintains approved worker decks and provides playbooks, services, credentials, and feedback through the normal session binding or standing agent grants — there is no per-run worker grant or worker listener. See [Deck responsibility now](./RESPONSIBILITY.md).
 
 ## F8. Carry decks to another machine
 

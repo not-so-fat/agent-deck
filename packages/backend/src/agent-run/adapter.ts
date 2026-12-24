@@ -1,5 +1,4 @@
-/** Tool profiles live in the shared definition (NOT-669); re-exported here. */
-export { RUN_TOOL_PROFILES, type RunToolsProfile } from './profiles';
+/** NOT-1393: run-bound tool profiles were removed with per-run grants. */
 
 /**
  * Env var `mcp-launch` reads and turns into the playbook-pin header
