@@ -28,20 +28,12 @@ import { resolveDatabasePath } from './lib/paths';
 import { resolveLiveDisplayStaleMs } from './scope/live-display-registry';
 import {
   ClientGrantStore,
-  RUNNER_GRANT_CREDENTIAL_TOOLS,
-  RUNNER_GRANT_KIND,
-  RUNNER_GRANT_WORKSPACE_TOOLS,
   parseGrantToken,
   principalAllowsDeck,
   resolveGrantDeck,
 } from './auth/client-grants';
 import { BackendApiError, parseBackendErrorBody } from './lib/backend-api-error';
 import { formatMcpToolError } from './mcp-tools/policy';
-import {
-  mcpToolDenialReason,
-  WORKER_PROFILES,
-  type RunToolsProfile,
-} from './agent-run';
 import {
   McpSessionBindingStore,
   resolveDeckBindingSource,
@@ -288,86 +280,6 @@ export function isBearerGrantRequired(raw: string | undefined = process.env[MCP_
   return raw === '1' || raw?.trim().toLowerCase() === 'true';
 }
 
-/**
- * NOT-1284: listener modes. `owner` is the existing loopback surface
- * (launcher sessions and grants). With
- * AGENT_DECK_MCP_REQUIRE_BEARER, every session requires a grant.
- * The worker surface accepts only scoped runner grants.
- * every request must present a valid scoped runner-grant bearer
- * (NOT-1268) and nothing else — no bearer-free launch bind, no legacy
- * agent grant, no deck-ID-only header, and no standing-admin header —
- * enforced before any session is created.
- */
-export type McpListenerMode = 'owner' | 'worker';
-
-/** NOT-1284: explicit tailnet bind for the worker listener (default off). */
-export const MCP_WORKER_HOST_ENV_VAR = 'AGENT_DECK_MCP_WORKER_HOST';
-export const MCP_WORKER_PORT_ENV_VAR = 'AGENT_DECK_MCP_WORKER_PORT';
-/**
- * Published contract port for the tailnet worker listener consumed by
- * agent-runner HTTP skills (docs/WORKER_MCP_HTTP_CONTRACT.md): when an
- * operator sets only `AGENT_DECK_MCP_WORKER_HOST` to the VPS tailnet
- * address, the surface listens on TCP 2211 at path `/mcp`.
- */
-export const MCP_WORKER_DEFAULT_PORT = 2211;
-
-export type McpWorkerListenerConfig = { host: string; port: number };
-
-/**
- * NOT-1284: the worker surface binds tailnet addresses only — an
- * allowlist, so loopback, wildcard, LAN, public, and arbitrary DNS
- * names all fail closed. Supported literals: Tailscale CGNAT IPv4
- * (100.64.0.0/10), Tailscale ULA IPv6 (fd7a:115c:a1e0::/48, brackets
- * optional), and MagicDNS names under `*.ts.net`.
- */
-function isTailnetHost(host: string): boolean {
-  const value = host.trim().toLowerCase();
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
-  if (ipv4) {
-    const octets = ipv4.slice(1).map(Number);
-    return (
-      octets.every((octet) => octet <= 255) &&
-      octets[0] === 100 &&
-      octets[1] >= 64 &&
-      octets[1] <= 127
-    );
-  }
-  const ipv6 = value.startsWith('[') && value.endsWith(']') ? value.slice(1, -1) : value;
-  if (ipv6 === 'fd7a:115c:a1e0' || ipv6.startsWith('fd7a:115c:a1e0:')) {
-    return true;
-  }
-  return (
-    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(value) &&
-    value.endsWith('.ts.net')
-  );
-}
-
-/**
- * NOT-1284: resolve the optional worker-listener bind. Default off:
- * without an explicit `AGENT_DECK_MCP_WORKER_HOST` there is no worker
- * surface at all. A non-tailnet host or an invalid port also resolves
- * to null (fail closed — the owner loopback keeps serving).
- */
-export function resolveMcpWorkerListenerConfig(
-  env: NodeJS.ProcessEnv = process.env,
-): McpWorkerListenerConfig | null {
-  const host = env[MCP_WORKER_HOST_ENV_VAR]?.trim();
-  if (!host || !isTailnetHost(host)) {
-    return null;
-  }
-  // Bracketed IPv6 literals bind unbracketed.
-  const boundHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  const rawPort = env[MCP_WORKER_PORT_ENV_VAR]?.trim();
-  if (!rawPort) {
-    return { host: boundHost, port: MCP_WORKER_DEFAULT_PORT };
-  }
-  const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-    return null;
-  }
-  return { host: boundHost, port };
-}
-
 /** Extract the bearer secret without ever logging or echoing it. */
 function readBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
@@ -379,67 +291,6 @@ function readBearerToken(req: Request): string | null {
   return token || null;
 }
 
-/**
- * NOT-1268: why `toolName` is outside a runner grant's scope, or null when
- * the grant may call it. Fail closed in layers: credential tools are
- * denied for every runner grant (an explicit allowlist cannot re-enable
- * them), then workspace-rebinding tools — `bind_workspace` accepts an
- * arbitrary `workspaceRoot` and rewrites the live session binding (with
- * stub synchronization), so it is denied for every runner grant even
- * though the base `edit` profile permits it;
- * the grant's workspace is bound immutably at issuance. Then the grant's
- * own allowlist when present, then the bound worker profile. Legacy
- * agent grants carry no profile and are untouched.
- */
-function runnerGrantToolDenial(
-  scope: { profile?: RunToolsProfile | string | null; allowedTools?: string[] | null },
-  toolName: string,
-): string | null {
-  const profile = scope.profile;
-  if (!profile) {
-    return null;
-  }
-  if (RUNNER_GRANT_CREDENTIAL_TOOLS.includes(toolName)) {
-    return `Tool "${toolName}" is a credential tool and is never available to a runner grant`;
-  }
-  if (RUNNER_GRANT_WORKSPACE_TOOLS.includes(toolName)) {
-    return `Tool "${toolName}" rebinds a session workspace and is never available to a runner grant`;
-  }
-  if (scope.allowedTools && !scope.allowedTools.includes(toolName)) {
-    return `Tool "${toolName}" is not in this runner grant's allowlist`;
-  }
-  return mcpToolDenialReason(profile as RunToolsProfile, toolName);
-}
-
-/** NOT-1268: tool names across a single or batched JSON-RPC `tools/call` body. */
-function readToolsCallNames(body: unknown): string[] {
-  const messages = Array.isArray(body) ? body : [body];
-  const names: string[] = [];
-  for (const message of messages) {
-    if (!message || typeof message !== 'object') {
-      continue;
-    }
-    const record = message as { method?: unknown; params?: { name?: unknown } };
-    if (record.method === 'tools/call' && typeof record.params?.name === 'string') {
-      names.push(record.params.name);
-    }
-  }
-  return names;
-}
-
-/** NOT-1268: scalar JSON-RPC id of a single (non-batched) request, else null. */
-function readJsonRpcId(body: unknown): string | number | null {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return null;
-  }
-  const id = (body as { id?: unknown }).id;
-  return typeof id === 'string' || typeof id === 'number' ? id : null;
-}
-
-/** Audit/log-safe tool name: registered names only, never raw request text. */
-function auditToolTarget(toolName: string): string {
-  return /^[a-z][a-z0-9_]*$/.test(toolName) ? toolName : 'invalid-tool-name';
-}
 
 /**
  * NOT-309: keep-alive touch cadence for idle-but-connected MCP sessions.
@@ -691,9 +542,6 @@ export class AgentDeckMCPServer {
     return this.mcpServerForRegistration;
   }
 
-  /** NOT-1284: owner loopback surface vs separate runner-only worker surface. */
-  private readonly listenerMode: McpListenerMode;
-
   /** Injected grant store (tests). `undefined` means "resolve lazily". */
   private grantStoreOverride: ClientGrantStore | null | undefined;
   /** Lazily opened grant store for hosted mode (shared backend database file). */
@@ -709,12 +557,6 @@ export class AgentDeckMCPServer {
     toolProfile?: McpToolProfile,
     host: string = '127.0.0.1',
     options?: {
-      /**
-       * NOT-1284: `owner` (default) is the existing loopback surface;
-       * `worker` accepts only scoped runner-grant bearers — see
-       * {@link McpListenerMode}.
-       */
-      listenerMode?: McpListenerMode;
       grantStore?: ClientGrantStore | null;
       auditStore?: AuditStore | null;
       now?: () => number;
@@ -745,7 +587,6 @@ export class AgentDeckMCPServer {
     this.backendUrl = backendUrl;
     this.toolProfile = toolProfile ?? resolveMcpToolProfile();
     this.host = host;
-    this.listenerMode = options?.listenerMode ?? 'owner';
     this.homeDirOverride = options?.homeDir;
     this.grantStoreOverride = options?.grantStore;
     this.auditStoreOverride = options?.auditStore;
@@ -836,41 +677,6 @@ export class AgentDeckMCPServer {
   /** Actual listening port (resolves OS-assigned `port: 0` after `start()`). */
   getPort(): number {
     return this.port;
-  }
-
-  /** NOT-1284: true on the separate runner-only worker surface. */
-  private get isWorkerListener(): boolean {
-    return this.listenerMode === 'worker';
-  }
-
-  /**
-   * NOT-1284: authenticate the request's bearer as a scoped runner grant
-   * (worker surface). Missing, malformed, forged, expired, revoked, and
-   * legacy agent grants all return null — one uniform 401, no oracle.
-   */
-  private authenticateWorkerPrincipal(req: Request): GrantPrincipal | null {
-    const principal = this.authenticateGrant(readBearerToken(req));
-    return principal && principal.grantKind === RUNNER_GRANT_KIND ? principal : null;
-  }
-
-  /**
-   * NOT-1284: the worker surface never accepts standing-admin elevation,
-   * even alongside a valid runner bearer — the header is a launch-bind
-   * credential for the owner loopback only and must never be forwarded
-   * or honored here. Answers the uniform 401 before any session work.
-   * Returns whether the request was rejected.
-   */
-  private rejectWorkerStandingAdmin(req: Request, res: Response): boolean {
-    if (!this.isWorkerListener || !readStandingAdminSecretHeader(req)) {
-      return false;
-    }
-    const presented = parseGrantToken(readBearerToken(req) ?? '');
-    console.warn(
-      '[agent-deck] Worker listener rejected standing-admin header (request denied):',
-      `grantId=${presented?.grantId ?? 'none'}`,
-    );
-    this.sendGrantRequired(res);
-    return true;
   }
 
   /**
@@ -964,7 +770,7 @@ export class AgentDeckMCPServer {
       deck_source: resolveDeckBindingSource(snapshot),
       session_deck_override: this.sessionBinding.hasSessionDeckOverride(sessionId),
       mode: snapshot.mode ?? 'normal',
-      ...(this.sessionBinding.getGrantScope(sessionId)?.profile ? {} : { runtime_session_id: snapshot.runtimeSessionId }),
+      runtime_session_id: snapshot.runtimeSessionId,
       badge,
       display_summary: formatDisplayLine(deck?.name ?? null, cardCounts, { badge }),
     };
@@ -1059,46 +865,7 @@ export class AgentDeckMCPServer {
     return this.homeDirOverride ?? resolveAgentDeckHome();
   }
 
-  /**
-   * NOT-669/NOT-1268: the `readonly` profile's per-call gate for
-   * `call_service_tool` — only a target service tool annotated
-   * readOnlyHint may run.
-   */
-  private async checkReadOnlyAnnotatedServiceTool(
-    sessionId: string,
-    profile: RunToolsProfile,
-    args: readonly unknown[],
-  ): Promise<{ ok: true } | { ok: false; reason: string }> {
-    const input = (args[0] ?? {}) as { serviceId?: unknown; toolName?: unknown };
-    const serviceId = typeof input.serviceId === 'string' ? input.serviceId : '';
-    const toolName = typeof input.toolName === 'string' ? input.toolName : '';
-    if (!serviceId || !toolName) {
-      return { ok: false, reason: `Tool "call_service_tool" needs a serviceId and toolName under worker profile "${profile}"` };
-    }
-    let tools: Array<{ name?: unknown; annotations?: { readOnlyHint?: unknown } | null }>;
-    try {
-      tools = (await this.callBackendAPI(
-        `/api/services/${encodeURIComponent(serviceId)}/tools`,
-        {},
-        sessionId,
-      )) as Array<{ name?: unknown; annotations?: { readOnlyHint?: unknown } | null }>;
-    } catch {
-      return {
-        ok: false,
-        reason: `Tool "call_service_tool" for "${toolName}" is not allowed for worker profile "${profile}": the service tool list is unavailable`,
-      };
-    }
-    const target = (Array.isArray(tools) ? tools : []).find((tool) => tool?.name === toolName);
-    if (target?.annotations?.readOnlyHint !== true) {
-      return {
-        ok: false,
-        reason: `Tool "call_service_tool" for "${toolName}" is not allowed for worker profile "${profile}": the target service tool is not annotated readOnlyHint`,
-      };
-    }
-    return { ok: true };
-  }
-
-  private async invokeToolWithWorkerEnforcement(
+  private async invokeTool(
     sessionId: string,
     name: string,
     handler: (...args: any[]) => Promise<any>,
@@ -1108,38 +875,6 @@ export class AgentDeckMCPServer {
     // returns, so the attempt alone moves the session out of the short sweep.
     if (SHORT_TTL_PROTECTING_TOOLS.has(name) && this.sessions.has(sessionId)) {
       this.shortTtlProtectedSessions.add(sessionId);
-    }
-    // NOT-1268 defense in depth: a runner-grant session is profile-gated
-    // here too, so no registration path can bypass the transport-level
-    // follow-up check. Denials are audited by grant id + tool name only.
-    const runnerScope = this.sessionBinding.getGrantScope(sessionId);
-    if (runnerScope?.profile) {
-      const profile = runnerScope.profile;
-      let denial = runnerGrantToolDenial(runnerScope, name);
-      if (!denial && name === 'call_service_tool' && WORKER_PROFILES[profile].mcpCallServiceTool === 'read-only-annotated') {
-        const verdict = await this.checkReadOnlyAnnotatedServiceTool(sessionId, profile, args);
-        if (!verdict.ok) {
-          denial = verdict.reason;
-        }
-      }
-      if (denial) {
-        this.getAuditStore()?.append({
-          actor: runnerScope.grantId as AuditActor,
-          event: 'grant.tool_denied',
-          targetId: auditToolTarget(name),
-          outcome: 'denied',
-          reasonCode: 'profile_denied',
-        });
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify({ code: 'PROFILE_DENIED', profile, tool: name, reason: denial }),
-            },
-          ],
-          isError: true,
-        };
-      }
     }
     return handler(...args);
   }
@@ -1806,31 +1541,13 @@ export class AgentDeckMCPServer {
     sessionId: string,
     opts: { unassigned: boolean; skipExisting: boolean },
   ): void {
-    // NOT-1284: a runner-grant session must not ADVERTISE the tools its
-    // grant denies. Filtering here — at registration, with the same
-    // `runnerGrantToolDenial` predicate the transport and invoke-time
-    // checks enforce — keeps admin, credential, workspace-rebinding, and
-    // otherwise out-of-profile/out-of-allowlist tools out of `tools/list`,
-    // not merely rejected when called. The grant scope is bound before
-    // the session server is created on every runner path (fresh grant
-    // initialize and recovered-grant initialize alike). Legacy agent
-    // grants carry no profile and owner/local sessions are untouched, so
-    // loopback behavior is unchanged; the call-time checks remain as
-    // defense in depth for denied names that are never registered.
-    const runnerScope = this.sessionBinding.getGrantScope(sessionId);
     const registerTool = (
       name: string,
       config: { title: string; description: string; inputSchema: McpToolInputSchema },
       handler: (...args: any[]) => Promise<any>,
     ): void => {
-      if (runnerScope?.profile && runnerGrantToolDenial(runnerScope, name)) {
-        return;
-      }
-      // NOT-669: every tool — runtime, editing, legacy, unassigned —
-      // flows through the worker enforcement choke point, so a tool added
-      // on any registration path is still gated on worker sessions.
       const enforced = (...args: any[]): Promise<any> =>
-        this.invokeToolWithWorkerEnforcement(sessionId, name, handler, args);
+        this.invokeTool(sessionId, name, handler, args);
       try {
         (elicitingServer as { registerTool: (...args: unknown[]) => unknown }).registerTool(
           name,
@@ -2165,15 +1882,13 @@ export class AgentDeckMCPServer {
 
   private setupRoutes() {
     // Fail closed even on follow-ups. A stale client must never inherit owner access.
-    if (!this.isWorkerListener) {
-      this.app.use('/mcp', (req, res, next) => {
-        if (req.headers['x-agent-deck-run-token'] !== undefined) {
-          res.sendStatus(401);
-          return;
-        }
-        next();
-      });
-    }
+    this.app.use('/mcp', (req, res, next) => {
+      if (req.headers['x-agent-deck-run-token'] !== undefined) {
+        res.sendStatus(401);
+        return;
+      }
+      next();
+    });
     this.app.post('/mcp', async (req: Request, res: Response) => {
       await this.handleMcpPost(req, res);
     });
@@ -2186,15 +1901,12 @@ export class AgentDeckMCPServer {
       await this.handleMcpSessionRequest(req, res);
     });
 
-    // Health check endpoint. The worker surface is reachable from remote
-    // tailnet peers without authentication, so it must not disclose the
-    // loopback backend URL (dashboard/control API origin) — owner only.
     this.app.get('/health', (req: Request, res: Response) => {
       res.json({
         status: 'ok',
         service: 'agent-deck-mcp-server',
-        listener: this.listenerMode,
-        ...(this.isWorkerListener ? {} : { backendUrl: this.backendUrl }),
+        listener: 'owner',
+        backendUrl: this.backendUrl,
         toolProfile: this.toolProfile,
         instanceId: this.instanceId,
         startedAt: this.startedAt,
@@ -2203,29 +1915,24 @@ export class AgentDeckMCPServer {
       });
     });
 
-    // Backend connectivity check — owner loopback only. The worker
-    // (tailnet) surface serves MCP + /health exclusively; it never acts
-    // as a proxy to, or oracle for, the dashboard/control backend.
-    if (!this.isWorkerListener) {
-      this.app.get('/backend-status', async (req: Request, res: Response) => {
-        try {
-          const response = await fetch(`${this.backendUrl}/health`);
-          const backendStatus = await response.json();
-          res.json({
-            mcpServer: 'ok',
-            backend: backendStatus,
-            connected: response.ok
-          });
-        } catch (error) {
-          res.json({
-            mcpServer: 'ok',
-            backend: 'unreachable',
-            connected: false,
-            error: error instanceof Error ? error.message : String(error)
-          });
-        }
-      });
-    }
+    this.app.get('/backend-status', async (req: Request, res: Response) => {
+      try {
+        const response = await fetch(`${this.backendUrl}/health`);
+        const backendStatus = await response.json();
+        res.json({
+          mcpServer: 'ok',
+          backend: backendStatus,
+          connected: response.ok
+        });
+      } catch (error) {
+        res.json({
+          mcpServer: 'ok',
+          backend: 'unreachable',
+          connected: false,
+          error: error instanceof Error ? error.message : String(error)
+        });
+      }
+    });
   }
 
   private getSessionIdHeader(req: Request): string | undefined {
@@ -2413,10 +2120,6 @@ export class AgentDeckMCPServer {
    * a dead alias of this principal is dropped so the caller re-recovers.
    */
   private lookupRecoveryAlias(req: Request, staleSessionId: string): string | undefined {
-    // NOT-1284: the worker surface never serves a stale id through an alias.
-    if (this.isWorkerListener) {
-      return undefined;
-    }
     // NOT-959: an idle-expired id serves only requests presenting the exact
     // header binding it expired with — on every request, not just the one
     // that rebuilt it. Another local client holding the same stale id (all
@@ -2570,17 +2273,13 @@ export class AgentDeckMCPServer {
     data: NonNullable<LaunchConnectResponseBody['data']>,
   ): void {
     const existing = this.sessionBinding.getBinding(sessionId);
-    // NOT-1268: a runner grant's bound workspace wins over anything the
-    // request presents — the session can only ever serve that workspace.
     const workspaceRoot =
-      principal.workspaceRoot ??
       readWorkspaceRootHeader(req) ??
       existing.workspaceRoot ??
       (process.env.AGENT_DECK_WORKSPACE?.trim() || undefined);
 
     this.sessionBinding.setGrantSession(sessionId, {
       grantId: principal.grantId,
-      grantKind: principal.grantKind,
       label: principal.label,
       defaultDeck: principal.defaultDeck,
       allowedDecks: principal.allowedDecks,
@@ -2588,9 +2287,6 @@ export class AgentDeckMCPServer {
       deckId: data.deckId,
       workspaceRoot,
       mode: data.mode,
-      runId: principal.runId ?? null,
-      profile: principal.profile ?? null,
-      allowedTools: principal.allowedTools ?? null,
     });
 
     const correlationId = readCorrelationIdHeader(req);
@@ -2618,16 +2314,6 @@ export class AgentDeckMCPServer {
       return false;
     }
     const principal = this.authenticateGrant(readBearerToken(req));
-    // NOT-1284: on the worker surface only a runner grant may follow up —
-    // a legacy agent bearer bound to the same session id never serves.
-    if (this.isWorkerListener && principal && principal.grantKind !== RUNNER_GRANT_KIND) {
-      console.warn(
-        '[agent-deck] Worker listener rejected non-runner grant follow-up (transport kept):',
-        `grantId=${principal.grantId}`,
-      );
-      this.sendGrantRequired(res);
-      return false;
-    }
     if (!principal || principal.grantId !== scope.grantId) {
       const presented = parseGrantToken(readBearerToken(req) ?? '');
       console.warn(
@@ -2670,91 +2356,9 @@ export class AgentDeckMCPServer {
       this.sendOutOfScope(res);
       return false;
     }
-    // NOT-1268: a runner grant serves only its bound workspace. A presented
-    // workspace outside the binding is denied like an out-of-scope deck,
-    // and the session binding is left untouched.
-    const presentedWorkspace = readWorkspaceRootHeader(req);
-    if (principal.workspaceRoot && presentedWorkspace && presentedWorkspace !== principal.workspaceRoot) {
-      this.getAuditStore()?.append({
-        actor: principal.grantId as AuditActor,
-        event: 'deck.selection_denied',
-        targetId: auditDeckTarget(boundDeck ?? ''),
-        outcome: 'denied',
-        reasonCode: 'workspace_mismatch',
-      });
-      console.warn(
-        '[agent-deck] Grant follow-up workspace denied (transport kept):',
-        `grantId=${principal.grantId}`,
-      );
-      this.sendOutOfScope(res);
-      return false;
-    }
-    // NOT-1268: the live session binding itself must still sit on the
-    // grant-bound workspace — a presented-header check alone is not
-    // enough, because a call that rewrote the binding (e.g. a prior
-    // `bind_workspace`) would then pass headerless follow-ups forever.
-    // A moved binding is restored to the bound workspace and the request
-    // denied; `bind_workspace` is additionally denied outright above.
-    if (principal.workspaceRoot) {
-      const liveWorkspace = this.sessionBinding.getBinding(sessionId).workspaceRoot;
-      if (liveWorkspace && path.resolve(liveWorkspace) !== path.resolve(principal.workspaceRoot)) {
-        this.sessionBinding.setWorkspace(sessionId, principal.workspaceRoot);
-        this.getAuditStore()?.append({
-          actor: principal.grantId as AuditActor,
-          event: 'deck.selection_denied',
-          targetId: auditDeckTarget(boundDeck ?? ''),
-          outcome: 'denied',
-          reasonCode: 'workspace_mismatch',
-        });
-        console.warn(
-          '[agent-deck] Grant follow-up workspace binding denied (transport kept):',
-          `grantId=${principal.grantId}`,
-        );
-        this.sendOutOfScope(res);
-        return false;
-      }
-    }
-    // NOT-1268: runner-grant tool scope is enforced here, before the
-    // transport sees the call — a denied credential or out-of-profile tool
-    // is never delivered, elicited, or recorded as a payload. Allowed
-    // calls (e.g. `get_playbook` on the bound deck, with no local Deck
-    // process/pid behind the session) proceed untouched.
-    if (principal.profile) {
-      for (const toolName of readToolsCallNames(req.body)) {
-        const denial = runnerGrantToolDenial(principal, toolName);
-        if (!denial) {
-          continue;
-        }
-        this.getAuditStore()?.append({
-          actor: principal.grantId as AuditActor,
-          event: 'grant.tool_denied',
-          targetId: auditToolTarget(toolName),
-          outcome: 'denied',
-          reasonCode: 'profile_denied',
-        });
-        console.warn(
-          '[agent-deck] Runner grant tool denied (transport kept):',
-          `grantId=${principal.grantId}`,
-          `tool=${auditToolTarget(toolName)}`,
-        );
-        res.status(403).json({
-          jsonrpc: '2.0',
-          error: { code: -32001, message: 'PROFILE_DENIED' },
-          id: readJsonRpcId(req.body),
-        });
-        return false;
-      }
-    }
-    // NOT-1268: a runner session's workspace is the grant-bound one —
-    // force it on every follow-up instead of adopting the presented
-    // header, so no headerless or tool-driven drift can stick.
-    if (principal.workspaceRoot) {
-      this.sessionBinding.setWorkspace(sessionId, principal.workspaceRoot);
-    } else {
-      const workspaceRoot = readWorkspaceRootHeader(req);
-      if (workspaceRoot) {
-        this.sessionBinding.setWorkspace(sessionId, workspaceRoot);
-      }
+    const workspaceRoot = readWorkspaceRootHeader(req);
+    if (workspaceRoot) {
+      this.sessionBinding.setWorkspace(sessionId, workspaceRoot);
     }
     const followUpCorrelation = readCorrelationIdHeader(req);
     if (followUpCorrelation) {
@@ -3225,27 +2829,7 @@ export class AgentDeckMCPServer {
       this.sendGrantRequired(res);
       return;
     }
-    // NOT-1284: the worker surface is runner-grants only. A legacy agent
-    // grant authenticates fine on the owner loopback but is wrong-scope
-    // here — same uniform 401, no session, no backend deck connect.
-    if (this.isWorkerListener && principal.grantKind !== RUNNER_GRANT_KIND) {
-      console.warn(
-        '[agent-deck] Worker listener rejected non-runner grant (no session created):',
-        `grantId=${principal.grantId}`,
-      );
-      this.sendGrantRequired(res);
-      return;
-    }
-    // NOT-1284: the worker surface never recovers a presented pre-restart
-    // id — no override lookup, no lineage aliasing. The stale id is
-    // ignored and the session below is minted fresh from the grant.
-    const effectivePresentedSessionId = this.isWorkerListener ? undefined : presentedSessionId;
-    if (this.isWorkerListener && presentedSessionId) {
-      console.warn(
-        '[agent-deck] Worker listener ignored presented pre-restart session id (no recovery):',
-        `grantId=${principal.grantId}`,
-      );
-    }
+    const effectivePresentedSessionId = presentedSessionId;
     // NOT-634: only after the bearer authenticated, a presented pre-restart
     // id owned by this same grant recovers its approved session deck ahead
     // of the deck header / grant default. The backend re-checks the grant's
@@ -3296,24 +2880,6 @@ export class AgentDeckMCPServer {
       });
       console.warn(
         '[agent-deck] Grant initialize deck denied (no session created):',
-        `grantId=${principal.grantId}`,
-      );
-      this.sendOutOfScope(res);
-      return;
-    }
-    // NOT-1268: a runner grant presented with a workspace outside its
-    // binding never reaches deck connect — no backend session is created.
-    const presentedWorkspace = readWorkspaceRootHeader(req);
-    if (principal.workspaceRoot && presentedWorkspace && presentedWorkspace !== principal.workspaceRoot) {
-      this.getAuditStore()?.append({
-        actor: principal.grantId as AuditActor,
-        event: 'deck.selection_denied',
-        targetId: auditDeckTarget(deckId),
-        outcome: 'denied',
-        reasonCode: 'workspace_mismatch',
-      });
-      console.warn(
-        '[agent-deck] Grant initialize workspace denied (no session created):',
         `grantId=${principal.grantId}`,
       );
       this.sendOutOfScope(res);
@@ -3492,21 +3058,14 @@ export class AgentDeckMCPServer {
     const sessionIdHeader = this.getSessionIdHeader(req);
     const bearerRequired = isBearerGrantRequired();
 
-    // NOT-1284: the worker surface rejects standing-admin headers before
-    // any session lookup, creation, or backend call.
-    if (this.rejectWorkerStandingAdmin(req, res)) {
-      return;
-    }
-
     // Direct hit, or a NOT-569 recovery alias from a stale pre-restart id.
     // An alias pointing at a dead session is dropped so the request below
-    // re-recovers from headers instead of sticking to it. NOT-1284: the
-    // worker surface never serves stale ids through an alias.
+    // re-recovers from headers instead of sticking to it.
     if (sessionIdHeader && this.sessions.has(sessionIdHeader)) {
       await this.serveFollowUp(sessionIdHeader, req, res);
       return;
     }
-    if (sessionIdHeader && !this.isWorkerListener) {
+    if (sessionIdHeader) {
       // NOT-634: only an alias the request's own principal installed.
       const aliased = this.lookupRecoveryAlias(req, sessionIdHeader);
       if (aliased) {
@@ -3522,7 +3081,7 @@ export class AgentDeckMCPServer {
       (isInitializeRequest(body) ||
         (Array.isArray(body) && body.some((message) => isInitializeRequest(message))));
 
-    if (isInit && (process.env.AGENT_DECK_HOSTED_MODE === '1' || this.isWorkerListener)) {
+    if (isInit && process.env.AGENT_DECK_HOSTED_MODE === '1') {
       const principal = this.authenticateGrant(readBearerToken(req));
       const clientKey = principal
         ? `grant:${principal.grantId}`
@@ -3540,13 +3099,6 @@ export class AgentDeckMCPServer {
     }
 
     if (!isInit) {
-      // NOT-1284: the worker surface runs its runner-grant gate before
-      // session existence too — bearerless, legacy, expired, revoked, and
-      // forged presentations get the uniform 401, never a 404 oracle.
-      if (this.isWorkerListener && !this.authenticateWorkerPrincipal(req)) {
-        this.sendGrantRequired(res);
-        return;
-      }
       // Hosted endpoints run the bearer-grant gate before session
       // existence: an unauthenticated prober gets 401, never the NOT-101
       // 404 body (which echoes the session id plus instance metadata).
@@ -3580,23 +3132,13 @@ export class AgentDeckMCPServer {
     // A presented bearer always resolves as a remote grant — even in local
     // mode — while loopback launcher connections without one keep the
     // existing deck-header path with zero config change.
-    // NOT-1284: the worker surface ignores any presented session id on
-    // initialize — it never reaches grant recovery or lineage aliasing;
-    // a valid runner grant mints a fresh session instead.
     const presentedSessionIdForInit =
-      sessionIdHeader && !this.isWorkerListener && !this.genericRecoveryBlocked(sessionIdHeader)
+      sessionIdHeader && !this.genericRecoveryBlocked(sessionIdHeader)
         ? sessionIdHeader
         : undefined;
     const presentedBearer = readBearerToken(req);
     if (presentedBearer) {
       await this.handleGrantInitialize(req, res, presentedBearer, presentedSessionIdForInit);
-      return;
-    }
-    // NOT-1284: the worker surface has no bearer-free initialize — a
-    // deck-ID-only, workspace-only, or legacy header presentation is
-    // denied here before any session record exists.
-    if (this.isWorkerListener) {
-      this.sendGrantRequired(res);
       return;
     }
     if (bearerRequired) {
@@ -3792,12 +3334,6 @@ export class AgentDeckMCPServer {
     res: Response,
     staleSessionId: string,
   ): Promise<boolean> {
-    // NOT-1284: the worker surface never resurrects a stale session from
-    // headers — an unknown id keeps the restart 404 and the runner
-    // re-initializes with its bearer to mint a fresh session.
-    if (this.isWorkerListener) {
-      return false;
-    }
     // NOT-959: an id this process idle-expired is rebuilt only onto the
     // exact header binding it had. Any other id this process closed stays
     // closed, so a client DELETE is never resurrected.
@@ -4232,16 +3768,6 @@ export class AgentDeckMCPServer {
     const sessionIdHeader = this.getSessionIdHeader(req);
     const bearerRequired = isBearerGrantRequired();
 
-    // NOT-1284: the worker surface (stream/close included) requires a
-    // runner-grant bearer and never accepts standing-admin headers.
-    if (this.rejectWorkerStandingAdmin(req, res)) {
-      return;
-    }
-    if (this.isWorkerListener && !this.authenticateWorkerPrincipal(req)) {
-      this.sendGrantRequired(res);
-      return;
-    }
-
     // Hosted endpoints run the Bearer [REDACTED] before session existence
     // (same no-oracle order as POST): 401 before any 404 metadata.
     if (bearerRequired && !this.authenticateGrant(readBearerToken(req))) {
@@ -4329,16 +3855,6 @@ export class AgentDeckMCPServer {
     }
 
     try {
-      // Defense in depth behind env resolution (mcp-index): a worker-mode
-      // server refuses to listen anywhere but an explicit tailnet address,
-      // even when constructed directly. Fail closed — no wildcard or
-      // loopback fallback — before any socket is opened.
-      if (this.isWorkerListener && !isTailnetHost(this.host)) {
-        throw new Error(
-          `Worker MCP listener refuses non-tailnet bind host "${this.host}"; ` +
-            'set AGENT_DECK_MCP_WORKER_HOST to a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48, or *.ts.net)',
-        );
-      }
       console.log(
         `🚀 Starting Agent Deck MCP Server on port ${this.port === 0 ? '(OS-assigned)' : this.port}...`,
       );

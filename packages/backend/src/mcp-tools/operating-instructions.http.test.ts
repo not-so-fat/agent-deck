@@ -21,11 +21,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_STANDING_ADMIN_HEADER,
-  AGENT_DECK_WORKSPACE_HEADER,
   OPERATING_INSTRUCTIONS_MAX_LENGTH,
 } from '@agent-deck/shared';
 
-import { isMcpToolDeniedByProfile } from '../agent-run/profiles';
 import { AuditStore } from '../audit/store';
 import { ClientGrantStore } from '../auth/client-grants';
 import { MCP_REQUIRE_BEARER_ENV_VAR, type AgentDeckMCPServer } from '../mcp-server';
@@ -39,7 +37,7 @@ import { FileStoreWriter } from '../store/writer';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import { PlaybookManager } from '../playbooks/playbook-manager';
-import { callToolMcpResult, listTools, MCP_ACCEPT, openSession, startMcpServer } from './test-harness';
+import { callToolMcpResult, openSession, startMcpServer } from './test-harness';
 
 const PREFLIGHT_SCRIPT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -287,7 +285,7 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
     expect((await ctx.db.getDeck(ctx.otherDeck.id))?.operatingInstructions).toBe('# Other deck\n');
   });
 
-  it('denies unprivileged and worker sessions without changing stored instructions', async () => {
+  it('denies unprivileged normal sessions without changing stored instructions', async () => {
     const ctx = await setup();
     const agentBox = makeDir('ad-opinstr-agent-box-');
     writeFixture(agentBox, FIXTURE_V1);
@@ -307,55 +305,13 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
     expect(denied.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
     expect((await ctx.db.getDeck(ctx.leaderDeck.id))?.operatingInstructions).toBe(FIXTURE_V1);
 
-    // Worker profiles deny the tool outright (partition classification).
-    expect(isMcpToolDeniedByProfile('readonly', 'set_operating_instructions')).toBe(true);
-    expect(isMcpToolDeniedByProfile('edit', 'set_operating_instructions')).toBe(true);
-
-    // A live worker-granted session (edit profile — the broader worker
-    // profile) is denied at the transport with PROFILE_DENIED, the tool is
-    // not advertised, and stored instructions do not change.
-    const issued = ctx.grantStore.issueRunnerGrant({
-      label: 'opinstr-worker',
-      defaultDeck: ctx.leaderDeck.id,
-      runId: 'run-opinstr-1',
-      workspaceRoot: agentBox,
-      profile: 'edit',
-      submitter: 'test',
-      issuer: 'test',
-    });
-    const workerHeaders = {
-      authorization: `Bearer ${issued.token}`,
-      [AGENT_DECK_DECK_ID_HEADER]: ctx.leaderDeck.id,
-      [AGENT_DECK_WORKSPACE_HEADER]: agentBox,
-    };
-    const workerSessionId = await openSession(ctx.port, nextId(), workerHeaders);
-    const workerToolNames = (await listTools(ctx.port, workerSessionId, nextId(), workerHeaders)).map(
-      (tool) => tool.name,
-    );
-    expect(workerToolNames).not.toContain('set_operating_instructions');
-
-    const workerResponse = await fetch(`http://127.0.0.1:${ctx.port}/mcp`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: MCP_ACCEPT,
-        authorization: workerHeaders.authorization,
-        'mcp-session-id': workerSessionId,
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: nextId(),
-        method: 'tools/call',
-        params: {
-          name: 'set_operating_instructions',
-          arguments: { operatingInstructions: FIXTURE_V2 },
-        },
-      }),
-    });
-    expect(workerResponse.status).toBe(403);
-    const workerBody = (await workerResponse.json()) as { error?: { message?: string } };
-    expect(workerBody.error?.message).toContain('PROFILE_DENIED');
-    expect((await ctx.db.getDeck(ctx.leaderDeck.id))?.operatingInstructions).toBe(FIXTURE_V1);
+    // NOT-1393: there is no worker profile or per-run grant issuer left to
+    // classify or mint a worker session with — `set_operating_instructions`
+    // stays admin-only for every normal session via `requireMcpAdmin`
+    // (asserted above), with no PROFILE_DENIED transport surface.
+    expect(
+      (ctx.grantStore as unknown as { issueRunnerGrant?: unknown }).issueRunnerGrant,
+    ).toBeUndefined();
   });
 
   it('rejects invalid and empty input, and missing source never reaches the tool', async () => {

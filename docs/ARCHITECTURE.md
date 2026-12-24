@@ -10,7 +10,7 @@ connection, scoped to the deck bound to their session.
 | Component | Role |
 |---|---|
 | [Dashboard](../apps/agent-deck/) | React UI for the collection, deck editing, OAuth, and human review of requests and playbook changes |
-| [Backend](../packages/backend/) | Fastify HTTP API, WebSocket updates, store, vault, service clients, and scoped worker grants |
+| [Backend](../packages/backend/) | Fastify HTTP API, WebSocket updates, store, vault, service clients, playbooks, and standing agent grants |
 | [MCP server](../packages/backend/src/mcp-server.ts) | Streamable HTTP transport, session binding, scoped tools, and downstream tool calls |
 | [CLI](../packages/cli/) | Managed install and upgrade, daemon and dashboard commands, host configuration, and local credential execution |
 | [Shared](../packages/shared/) | TypeScript schemas and utilities used across the packages |
@@ -79,7 +79,7 @@ can require a separate, human-approved, time-limited elevation. The
 
 ## Worker access
 
-The launcher submits work to Runner. Deck serves [scoped worker grants](./WORKER_MCP_HTTP_CONTRACT.md). See [Deck responsibility now](./RESPONSIBILITY.md).
+The launcher submits work to Runner, which owns execution. Deck provides playbooks, services, credentials, and feedback; it no longer issues per-run worker grants, binds run-bound tool profiles, or serves a worker listener (NOT-1393). Workers bind through the normal local MCP session binding or a standing agent grant. See [Deck responsibility now](./RESPONSIBILITY.md).
 
 ## Distribution
 

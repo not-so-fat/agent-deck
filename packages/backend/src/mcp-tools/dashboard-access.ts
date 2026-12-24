@@ -17,7 +17,7 @@
  * single-owner local MCP deployment where every local bearer-free session
  * is owner-equivalent. Even with the opt-in, hosted deployments
  * (`AGENT_DECK_HOSTED_MODE=1` / `AGENT_DECK_MCP_REQUIRE_BEARER=1`) and
- * remote-grant, worker, unassigned, and unbound sessions are denied — the
+ * remote-grant, unassigned, and unbound sessions are denied — the
  * hosted owner sign-in flow is unchanged.
  *
  * The browser destination resolves from trusted server configuration only:
@@ -62,7 +62,7 @@ const MCP_REQUIRE_BEARER_ENV_VAR = 'AGENT_DECK_MCP_REQUIRE_BEARER';
 export const CREATE_DASHBOARD_ACCESS_URL_TITLE = 'Create Dashboard Access URL';
 
 export const CREATE_DASHBOARD_ACCESS_URL_DESCRIPTION =
-  'Create a one-time Agent Deck dashboard sign-in link for the owner. Use only when the owner asks for dashboard access: returns an absolute ready-to-open URL carrying a single-use bootstrap nonce (expires in 2 minutes), a one-time indicator, the expiry, and handling instructions — hand the URL to the owner promptly. Takes no arguments; the destination resolves from trusted server configuration, never from caller input. Requires the single-owner local opt-in AGENT_DECK_MCP_DASHBOARD_ACCESS=1 plus a bound local session with a live lease; hosted, remote-grant, worker, and unassigned sessions are denied.';
+  'Create a one-time Agent Deck dashboard sign-in link for the owner. Use only when the owner asks for dashboard access: returns an absolute ready-to-open URL carrying a single-use bootstrap nonce (expires in 2 minutes), a one-time indicator, the expiry, and handling instructions — hand the URL to the owner promptly. Takes no arguments; the destination resolves from trusted server configuration, never from caller input. Requires the single-owner local opt-in AGENT_DECK_MCP_DASHBOARD_ACCESS=1 plus a bound local session with a live lease; hosted, remote-grant, and unassigned sessions are denied.';
 
 export const DASHBOARD_ACCESS_INSTRUCTIONS =
   'Open this URL promptly in the owner\'s browser: it signs the dashboard in exactly once and expires in 2 minutes. ' +
@@ -186,7 +186,7 @@ export function checkDashboardAccessEligibility(
       ok: false,
       reason:
         'Dashboard access links are disabled on this MCP server. The owner can enable single-owner local minting ' +
-        'with AGENT_DECK_MCP_DASHBOARD_ACCESS=1 (see docs/MCP_DASHBOARD_ACCESS.md) — hosted, remote-grant, worker, ' +
+        'with AGENT_DECK_MCP_DASHBOARD_ACCESS=1 (see docs/MCP_DASHBOARD_ACCESS.md) — hosted, remote-grant, ' +
         'and unassigned sessions stay denied even then.',
     };
   }
