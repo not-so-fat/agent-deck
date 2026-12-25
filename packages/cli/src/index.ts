@@ -27,7 +27,6 @@ import { runUpgrade } from './upgrade';
 import { runInstall } from './install';
 import { runUseCommand } from './use';
 import { runDefaultCommand } from './default-deck';
-import { runWorkerDecksCommand } from './worker-decks';
 import { runMcpLaunch } from './mcp-launcher';
 import { runExperimentCommand } from './experiment';
 import { getAgentDeckVersion } from './version';
@@ -58,7 +57,6 @@ function printUsage() {
   agent-deck setup --client codex|cursor|claude|claude-desktop|muse [--scope global|project] [--start]
   agent-deck use <deck> [--client cursor|claude|codex|muse|both] [--refresh] [--mcp-port PORT]
   agent-deck default [<deck>] [--clear]
-  agent-deck worker-decks <deck> [<worker-deck>...|--clear] [--json]
   agent-deck install [--to VERSION] [--migrate-cli] [--purge-global]
   agent-deck upgrade [--check] [--to VERSION] [--scan DIR]...
   agent-deck doctor
@@ -93,7 +91,6 @@ const TOP_LEVEL_COMMANDS = [
   'setup',
   'use',
   'default',
-  'worker-decks',
   'install',
   'upgrade',
   'doctor',
@@ -436,8 +433,6 @@ export async function runCli(argv: string[]): Promise<number> {
       return runUseCommand(rest);
     case 'default':
       return runDefaultCommand(rest);
-    case 'worker-decks':
-      return runWorkerDecksCommand(rest);
     // NOT-566/567/572: retained stdio launcher for Claude Desktop
     // (plus legacy entries until `agent-deck upgrade` or `setup`/`use`
     // rewrites them). Hidden from usage — hosts invoke it, humans need not.

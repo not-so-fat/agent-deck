@@ -84,6 +84,9 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+          # Full history: the worker-decks retirement test extracts the
+          # prior-release (4.0.0) reader from the base commit in git history.
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v7.1.0

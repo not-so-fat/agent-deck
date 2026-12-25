@@ -1,0 +1,17 @@
+{
+  "ticket": "NOT-1487",
+  "suite": "agent-box command-free suite (provisioning, submit lookup, and leader selection without the Deck worker-decks command)",
+  "command": "python3 -m unittest discover -s tests -p test_worker_decks.py",
+  "result": "pass",
+  "testCount": 24,
+  "output": "........................\nRan 24 tests in 21.534s\n\nOK",
+  "agentBoxRepository": "not-so-fat/agent-box",
+  "agentBoxPullRequest": 573,
+  "agentBoxPullRequestUrl": "https://github.com/not-so-fat/agent-box/pull/573",
+  "agentBoxHead": "f3c364fff64010ff45380e12c25672f478ba0610",
+  "agentBoxMergeCommit": "22a0678b3ee9d170dbbb6f5d1d94d2074d64f5a3",
+  "mergedAt": "2026-12-25T11:14:06Z",
+  "recordedAt": "2026-12-25",
+  "frozenExportFixture": "test/fixtures/worker-decks-frozen-export.json",
+  "note": "Real landed Box run behind NOT-1486 (agent-box PR #573, merged 2026-12-25T11:14:06Z as 22a0678b3ee9d170dbbb6f5d1d94d2074d64f5a3). The command above was re-run at that merge commit and produced the recorded output (24 tests, OK). Retirement is blocked unless this record names that landed run and result is pass. The frozen export fixture stays in the prior-release worker-decks.json v1 format so the previous Deck release can still read it for rollback."
+}
