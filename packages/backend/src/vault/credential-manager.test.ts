@@ -27,7 +27,7 @@ import {
 import { DAEMON_ONLY_SECRET_ENV_VARS, workerEnv } from '../agent-run/worker-env';
 import { assessReadiness } from '../server/health';
 import { CredentialYamlSync } from '../vault/yaml-sync';
-import { buildAgentDeckEntry, mergeMcpServerConfig, type Service } from '@agent-deck/shared';
+import { type Service } from '@agent-deck/shared';
 import { sanitizeServiceForAgent } from '../lib/client-scope';
 import { serializeService, storeServiceFromDb } from '../store/service-codec';
 
@@ -925,11 +925,55 @@ describe('CredentialManager', () => {
       // resolveHttpHeaders below), and the backend token nowhere.
       const CREDENTIAL_REFERENCE = 'cred_sdk_op';
       expect(TOKEN_SENTINEL).not.toBe(CARD_SECRET);
-      const assertNoSentinelLeak = (field: string, serialized: string): void => {
-        if (serialized.includes(TOKEN_SENTINEL) || serialized.includes(CARD_SECRET)) {
-          // Field name only — the message itself must never carry a sentinel.
+      // Walk the rendered value and name the first field (dotted path)
+      // holding a sentinel. The reported field is detected by walking the
+      // object's keys — never caller-supplied — and the message itself
+      // carries no sentinel (field-only).
+      const findSentinelLeakField = (
+        value: unknown,
+        path = '',
+      ): string | undefined => {
+        if (typeof value === 'string') {
+          return value.includes(TOKEN_SENTINEL) || value.includes(CARD_SECRET)
+            ? path || '(root)'
+            : undefined;
+        }
+        if (Array.isArray(value)) {
+          for (let index = 0; index < value.length; index += 1) {
+            const found = findSentinelLeakField(
+              value[index],
+              path ? `${path}[${index}]` : `[${index}]`,
+            );
+            if (found !== undefined) return found;
+          }
+          return undefined;
+        }
+        if (value !== null && typeof value === 'object') {
+          for (const [key, entry] of Object.entries(
+            value as Record<string, unknown>,
+          )) {
+            const found = findSentinelLeakField(
+              entry,
+              path ? `${path}.${key}` : key,
+            );
+            if (found !== undefined) return found;
+          }
+        }
+        return undefined;
+      };
+      const assertNoSentinelLeak = (value: unknown): void => {
+        const field = findSentinelLeakField(value);
+        if (field !== undefined) {
           throw new Error(`secret leak detected in field "${field}"`);
         }
+      };
+      const captureLeakError = (value: unknown): Error | undefined => {
+        try {
+          assertNoSentinelLeak(value);
+        } catch (error) {
+          return error as Error;
+        }
+        return undefined;
       };
       const serviceFixture: Service = {
         id: 'svc-sdk-fixture',
@@ -964,7 +1008,7 @@ describe('CredentialManager', () => {
         expect(
           renderedWorkerEnv[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR],
         ).toBeUndefined();
-        assertNoSentinelLeak('workerEnv', JSON.stringify(renderedWorkerEnv));
+        assertNoSentinelLeak(renderedWorkerEnv);
 
         // MCP client configuration for the credential reference (actual
         // agent-client renderer + git-store serialization): the reference
@@ -973,29 +1017,23 @@ describe('CredentialManager', () => {
         expect(sanitizedService.credentialId).toBe(CREDENTIAL_REFERENCE);
         const sanitizedSerialized = JSON.stringify(sanitizedService);
         expect(sanitizedSerialized).toContain(CREDENTIAL_REFERENCE);
-        assertNoSentinelLeak('sanitizedService', sanitizedSerialized);
+        assertNoSentinelLeak(sanitizedService);
         const storeSerialized = serializeService(storeServiceFromDb(serviceFixture));
         expect(storeSerialized).toContain(CREDENTIAL_REFERENCE);
-        assertNoSentinelLeak('storeService', storeSerialized);
+        assertNoSentinelLeak(JSON.parse(storeSerialized) as unknown);
 
-        // Actual MCP client entry renderer: no literal lands in the
-        // serialized client configuration.
-        const mcpClientConfig = mergeMcpServerConfig(
-          {},
-          buildAgentDeckEntry(
-            'claude',
-            { host: '127.0.0.1', mcpPort: 1110 },
-            { workspaceRoot: readyDir },
-          ),
-        );
-        assertNoSentinelLeak('mcpClientConfig', JSON.stringify(mcpClientConfig));
+        // Note: buildAgentDeckEntry/mergeMcpServerConfig receive only
+        // client, host/port and workspaceRoot — no credential reference or
+        // sentinel flows into them, so a leak assertion there cannot fail.
+        // The meaningful MCP client-config surface is
+        // sanitizeServiceForAgent above.
 
-        // Diagnostics and everything logged while rendering: clean.
-        assertNoSentinelLeak(
-          'diagnostics',
-          JSON.stringify(await sdkManager.list()),
-        );
-        assertNoSentinelLeak('logs', renderLogLines.join('\n'));
+        // Diagnostics and everything logged while rendering: clean. The
+        // renderers under test are pure and do not log today, so the
+        // console capture is only a guard against future logging (limited
+        // signal), not proof the renderers log safely.
+        assertNoSentinelLeak(await sdkManager.list());
+        assertNoSentinelLeak({ logs: renderLogLines.join('\n') });
 
         // Authorized runtime delivery is the one place the card value
         // legitimately appears — in memory, addressed by reference — and
@@ -1007,23 +1045,41 @@ describe('CredentialManager', () => {
         });
         expect(JSON.stringify(deliveredHeaders)).not.toContain(TOKEN_SENTINEL);
 
-        // Negative control: replace the reference with the card sentinel in
-        // the fixture and require the check to fail naming only the field.
-        const corrupted = sanitizeServiceForAgent({
+        // Negative controls: corrupt distinct fields and require the
+        // check to fail naming the detected field only (no sentinel in
+        // the message). The second/third controls prove the walker —
+        // not a caller-supplied label — locates the offending field.
+        const corruptedReference = sanitizeServiceForAgent({
           ...serviceFixture,
           credentialId: CARD_SECRET,
         });
-        let leakError: Error | undefined;
-        try {
-          assertNoSentinelLeak('credentialId', JSON.stringify(corrupted));
-        } catch (error) {
-          leakError = error as Error;
-        }
-        expect(leakError?.message).toBe(
+        const referenceLeakError = captureLeakError(corruptedReference);
+        expect(referenceLeakError?.message).toBe(
           'secret leak detected in field "credentialId"',
         );
-        expect(leakError?.message).not.toContain(CARD_SECRET);
-        expect(leakError?.message).not.toContain(TOKEN_SENTINEL);
+        expect(referenceLeakError?.message).not.toContain(CARD_SECRET);
+        expect(referenceLeakError?.message).not.toContain(TOKEN_SENTINEL);
+
+        const corruptedName = sanitizeServiceForAgent({
+          ...serviceFixture,
+          name: CARD_SECRET,
+        });
+        expect(corruptedName.credentialId).toBe(CREDENTIAL_REFERENCE);
+        const nameLeakError = captureLeakError(corruptedName);
+        expect(nameLeakError?.message).toBe(
+          'secret leak detected in field "name"',
+        );
+        expect(nameLeakError?.message).not.toContain(CARD_SECRET);
+        expect(nameLeakError?.message).not.toContain(TOKEN_SENTINEL);
+
+        const nestedLeakError = captureLeakError({
+          headers: { Authorization: `Bearer ${CARD_SECRET}` },
+        });
+        expect(nestedLeakError?.message).toBe(
+          'secret leak detected in field "headers.Authorization"',
+        );
+        expect(nestedLeakError?.message).not.toContain(CARD_SECRET);
+        expect(nestedLeakError?.message).not.toContain(TOKEN_SENTINEL);
       } finally {
         for (const spy of renderSpies) {
           spy.mockRestore();
