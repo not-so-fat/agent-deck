@@ -3038,8 +3038,6 @@ describe('short idle TTL for unpulsed sessions (NOT-959)', () => {
     // Admin lease (standing or requested): mode agent-admin.
     addHeaderLaunchSession(internals, 'admin', start);
     binding.setSessionMode('admin', 'agent-admin');
-    // Elevation requested; approval may land after the call returned.
-    addHeaderLaunchSession(internals, 'elevation-requested', start);
     // A leader following its runs.
     // bind_workspace moved the session to another folder.
     addHeaderLaunchSession(internals, 'rebound-folder', start);
@@ -3051,11 +3049,7 @@ describe('short idle TTL for unpulsed sessions (NOT-959)', () => {
     binding.markDefaultDeckSession('default');
     const noop = async () => ({});
     await internals.invokeTool('switch-pending', 'switch_deck', noop, [{}]);
-    await internals.invokeTool('elevation-requested', 'request_admin_elevation', noop, [{}]);
-    expect([...internals.shortTtlProtectedSessions].sort()).toEqual([
-      'elevation-requested',
-      'switch-pending',
-    ]);
+    expect([...internals.shortTtlProtectedSessions].sort()).toEqual(['switch-pending']);
 
     // Repeated sweeps well past the short TTL.
     for (const offset of [2 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS]) {
@@ -3065,7 +3059,6 @@ describe('short idle TTL for unpulsed sessions (NOT-959)', () => {
     expect([...internals.sessions.keys()].sort()).toEqual([
       'admin',
       'default',
-      'elevation-requested',
       'pinned',
       'rebound-folder',
       'switch-pending',
@@ -3292,8 +3285,8 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
   // NOT-1439: a bearer-free connection proves the admin secret and lands
   // standing-admin; these idle-expiry cases exercise the normal-mode
   // header-rebind path, reached here by downgrading the runtime session
-  // in the store (the exit_admin_mode tool would itself protect the
-  // session from the short sweep) and refreshing the MCP binding mode.
+  // directly in the store (nothing then protects the session from the
+  // short sweep) and refreshing the MCP binding mode.
   async function openNormalSession(
     store: TrustedSessionStore,
     port: number,

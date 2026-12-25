@@ -44,18 +44,17 @@ Wrong bearer (no cookie, no session, invalid secret) on `requireDashboard` route
 
 Legacy execution routes still authenticate callers. Authorized requests return HTTP 404 with `RUN_NOT_FOUND`. See [Delegation](./DELEGATION.md).
 
-## Standing / elevation
+## Standing admin
 
 The tables below use the same **transport credential** columns as the representative routes matrix. After the policy hook runs, admin-secret bearer and dashboard cookie both resolve to a `dashboard` **principal**; runtime/launch headers resolve to an `agent` principal. Do not read a bearer success cell as “agent session.”
 
 | Route / action | Policy | Cookie dashboard | Bearer admin secret | Runtime session (bound) | Launch session |
 | --- | --- | --- | --- | --- | --- |
 | Deck create / admin mutations (`POST /api/decks`) | `requireDeckAdmin` | 200 | 200 | 403 `ADMIN_REQUIRED` | 403 `ADMIN_REQUIRED` |
-| Deck create after elevation | `requireDeckAdmin` | — | — | 200 when `mode=agent-admin` | 200 when `mode=agent-admin` |
+| Deck create from an admin session | `requireDeckAdmin` | — | — | 200 when `mode=agent-admin` | 200 when `mode=agent-admin` |
 | Trusted writer routes (e.g. `POST /api/dashboard-auth/bootstrap/nonce`) | `requireTrustedWriter` | 403 `DASHBOARD_REQUIRED` | 200 | 403 `DASHBOARD_REQUIRED` | 403 `DASHBOARD_REQUIRED` |
-| Elevation approval (`POST /api/trusted-session/admin/approve`) | `requireDashboard` + handler dual auth | 200 | 200 | 401 / 403 without dashboard credentials | 401 / 403 without dashboard credentials |
 
-Admin elevation comes only from the admin secret (dashboard approval or standing admin). A session that connected with a key (a client grant, `adg_…`) is a normal session on the decks its key lists and is **refused elevation**: `POST /api/trusted-session/admin/request-elevation` answers 403 `ADMIN_REQUIRED` and creates no challenge row, and `POST /api/trusted-session/admin/approve` refuses (403 `ADMIN_REQUIRED`, burning the challenge) any pre-existing challenge whose session carries a key, so the session mode stays `normal`. `request_admin_elevation` called from a key session surfaces that same refusal. Sessions without a key are unchanged.
+Admin mode comes only from the admin secret, at connect time (standing admin). There is no elevation by approval: the former elevation tools, routes, CLI auto-open, and dashboard/menubar approval prompts are removed — the routes answer 404 and have no row in the route-policy registry. A session that connected with a key (a client grant, `adg_…`) is a normal session on the decks its key lists; administration answers `ADMIN_REQUIRED`.
 
 Forged `x-agent-deck-client: dashboard` without a dashboard principal: **403** `DASHBOARD_REQUIRED` (`auth-matrix.test.ts` §8).
 
@@ -84,8 +83,6 @@ Session recovery from a stale session id follows the same rule: a bearer-free re
 | Hosted `hasSameOrigin` on state-changing requests | Valid **cookie** session only | **403** when `Origin` / `Sec-Fetch-Site` is not the configured public origin | `hosted-mode.test.ts` — cross-site mutation rejected |
 | Admin-secret bearer | Operator / automation | **No** same-origin gate in hosted guard (non-ambient credential); policy hook resolves `dashboard` principal | `hosted-mode.test.ts` — NOT-773 bearer parity; `auth-matrix.test.ts` — bearer columns |
 
-`POST /api/trusted-session/admin/approve` is `requireDashboard`. The handler additionally accepts **either** a valid admin-secret bearer **or** a dashboard cookie (`routes/trusted-session.ts`) so browser approval remains cookie-based while automation can use bearer. The policy hook already resolves bearer to `dashboard` principal; the handler check is independent of `client-scope` helpers.
-
 ## Automated tests
 
 | Matrix row | Test file / case |
@@ -99,11 +96,9 @@ Session recovery from a stale session id follows the same rule: a bearer-free re
 | Policy registry enumeration | `route-policy-registry.test.ts` |
 | Connection proof (NOT-1439): `/mcp` table, connect-deck policy, launch proof | `standing-admin.http.test.ts` — `NOT-1439: connection proof table`; `trusted-session.launch.test.ts` — `NOT-1439: connect-deck without the admin secret…`; `route-policy-registry.test.ts` — `NOT-1439`; `launch.test.ts` — `NOT-1439` cases |
 | Legacy execution routes | `agent-runs.test.ts` covers the retirement response and authorization boundaries. |
-| Elevation approve cookie path | `auth-matrix.test.ts` — `elevation request → dashboard approve → deck creation succeeds` |
-| Elevation approve without dashboard | `trusted-session.launch.test.ts` — `approval fails explicitly without a dashboard session` |
-| Key (grant) session refused elevation at request and at approve | `trusted-session.grant-scope.test.ts` — NOT-1430 |
+| Elevation-by-approval removal: routes 404, no policy rows | `route-policy-registry.test.ts` — `NOT-1441` |
 | Launch scoped deck access | `auth-matrix.test.ts` — launch session / out-of-scope deck |
-| §8 elevation / forged-header cells | `auth-matrix.test.ts` (existing describe) |
+| §8 forged-header cells | `auth-matrix.test.ts` (existing describe) |
 | Hosted cross-site cookie mutation | `hosted-mode.test.ts` — cross-site rejection |
 
 ## Implementation map

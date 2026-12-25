@@ -21,7 +21,6 @@ import { resolveDeckRef } from '../lib/deck-resolve';
 import type { ClientGrantStore } from '../auth/client-grants';
 import { refreshLiveDisplayAfterDeckSwitch } from '../scope/display';
 import type { LiveDisplayRegistry } from '../scope/live-display-registry';
-import { parseBearerToken } from '../lib/http-auth';
 import {
   credentialRunApprovalPath,
   credentialRunApprovalUrl,
@@ -35,7 +34,7 @@ import {
   sendTrustedAuthError,
   TrustedAuthError,
 } from '../trusted-session/auth';
-import { isDashboardAuthenticated, parseDashboardCookie } from '../lib/dashboard-auth';
+import { parseDashboardCookie } from '../lib/dashboard-auth';
 import type { TrustedSessionStore } from '../trusted-session/store';
 import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from '../trusted-session/admin-secret';
 import type { OwnerAuthProvider } from '../auth/owner-auth';
@@ -46,15 +45,6 @@ import {
 } from '../auth/hosted-mode';
 
 const GRANT_REQUIRED_MESSAGE = 'No deck selected for this connection';
-
-/** Caller must own the runtime session (session header matches body id). */
-function requireRuntimeSessionOwnership(request: FastifyRequest, runtimeSessionId: string): void {
-  const header = request.headers[AGENT_DECK_SESSION_HEADER];
-  const sessionHeader = typeof header === 'string' ? header.trim() : '';
-  if (!sessionHeader || sessionHeader !== runtimeSessionId.trim()) {
-    throw new TrustedAuthError('GRANT_REQUIRED', 'Runtime session ownership required');
-  }
-}
 
 function resolveRuntimeSessionFromHeader(
   request: FastifyRequest,
@@ -197,7 +187,7 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
             });
             throw new TrustedAuthError(
               'DECK_FIXED',
-              "This connection's deck was set when it was launched and cannot be changed by the agent",
+              "This connection's deck was set when it was launched and cannot be changed by the agent. Change it where the connection is configured.",
             );
           }
           // NOT-703: standing deck-admin never bypasses switch approval —
@@ -213,7 +203,7 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
             });
             throw new TrustedAuthError(
               'DECK_FIXED',
-              "This connection's deck was set when it was launched and cannot be changed by the agent",
+              "This connection's deck was set when it was launched and cannot be changed by the agent. Change it where the connection is configured.",
             );
           }
           if (session.mode !== 'agent-admin') {
@@ -225,7 +215,7 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
               outcome: 'denied',
               reasonCode: 'admin_required',
             });
-            throw new TrustedAuthError('ADMIN_REQUIRED', 'Deck-admin elevation is required');
+            throw new TrustedAuthError('ADMIN_REQUIRED', 'This needs an admin session. Connect with the admin secret.');
           }
           // NOT-318: even an elevated grant session cannot leave its allowlist.
           requireGrantDeckScope(fastify, session.sessionId, deckId);
@@ -269,30 +259,10 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
     },
   );
 
-  fastify.get('/admin/challenges', async (_request, reply) => {
-    const pending = store.listPendingAdminChallenges();
-    const data = await Promise.all(
-      pending.map(async (row) => {
-        const deck = await fastify.db.getDeck(row.deckId);
-        const approvalPath = `/admin/approve?challenge=${encodeURIComponent(row.challengeId)}&session=${encodeURIComponent(row.runtimeSessionId)}`;
-        return {
-          challengeId: row.challengeId,
-          runtimeSessionId: row.runtimeSessionId,
-          deckId: row.deckId,
-          deckName: deck?.name,
-          expiresAt: row.expiresAt,
-          approvalPath,
-        };
-      }),
-    );
-    return reply.send({ success: true, data });
-  });
-
   // NOT-212: menubar approval inbox. Lists every pending deck-switch
   // request with display-safe labels and a secret-free approval path, so a
   // missed auto-open tab stays recoverable. Lazy expiry in the store means
-  // resolved/expired requests drop out on refresh. Mirrors the allowPublic
-  // admin/challenges endpoint the menubar already polls.
+  // resolved/expired requests drop out on refresh.
   fastify.get('/deck-switch/pending', async (_request, reply) => {
     const pending = store.listPendingDeckSwitchRequests();
     const data = await Promise.all(
@@ -319,201 +289,6 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
     );
     return reply.send({ success: true, data });
   });
-
-  fastify.post<{ Body: { runtimeSessionId: string } }>(
-    '/admin/request-elevation',
-    async (request, reply) => {
-      try {
-        const { runtimeSessionId } = request.body;
-        if (!runtimeSessionId?.trim()) {
-          return reply.status(400).send({ success: false, error: 'runtimeSessionId required' });
-        }
-
-        requireRuntimeSessionOwnership(request, runtimeSessionId);
-
-        const row = store.getRuntimeSessionRow(runtimeSessionId);
-        if (!row || row.revoked_at) {
-          throw new TrustedAuthError('SESSION_INVALID', 'Runtime session absent or expired');
-        }
-
-        // NOT-1430: admin elevation comes only from the admin secret (the
-        // dashboard/standing-admin path). A session that connected with a
-        // key (grant_id set) is a normal session on its grant's decks and
-        // can never reach agent-admin by approval — refuse before any
-        // challenge row is created.
-        if (row.grant_id) {
-          fastify.auditStore?.append({
-            actor: row.grant_id as AuditActor,
-            event: 'elevation.denied',
-            targetId: runtimeSessionId,
-            outcome: 'denied',
-            reasonCode: 'admin_required',
-          });
-          throw new TrustedAuthError(
-            'ADMIN_REQUIRED',
-            'Admin elevation is not available to a session connected with a key',
-          );
-        }
-
-        const challenge = store.createAdminChallenge(runtimeSessionId);
-        fastify.auditStore?.append({
-          actor: (row.grant_id ?? 'local-launch') as AuditActor,
-          event: 'elevation.requested',
-          targetId: runtimeSessionId,
-          outcome: 'succeeded',
-          reasonCode: null,
-        });
-        const approvalUrl = `/admin/approve?challenge=${encodeURIComponent(challenge.id)}&session=${encodeURIComponent(runtimeSessionId)}`;
-
-        return reply.send({
-          success: true,
-          data: {
-            challengeId: challenge.id,
-            runtimeSessionId,
-            expiresAt: challenge.expires_at,
-            approvalUrl,
-          },
-        });
-      } catch (error) {
-        if (error instanceof TrustedAuthError) {
-          return sendTrustedAuthError(reply, error);
-        }
-        throw error;
-      }
-    },
-  );
-
-  fastify.post<{ Body: { challengeId: string; runtimeSessionId: string } }>(
-    '/admin/approve',
-    async (request, reply) => {
-      try {
-        const bearer = parseBearerToken(request);
-        const expected = await readAdminSecretFromEnvOrFile();
-        if (!bearer || !expected || !verifyAdminSecret(bearer, expected)) {
-          if (!isDashboardAuthenticated(request)) {
-            throw new TrustedAuthError('DASHBOARD_REQUIRED', 'Dashboard authentication required');
-          }
-        }
-
-        const { challengeId, runtimeSessionId } = request.body;
-
-        // NOT-1430: a stale challenge minted before the request-time
-        // refusal must not elevate a key session either. Burn the
-        // challenge (so it cannot be retried into a standing pending row)
-        // and refuse with the same code as the request path.
-        const sessionRow = runtimeSessionId?.trim()
-          ? store.getRuntimeSessionRow(runtimeSessionId)
-          : null;
-        if (sessionRow?.grant_id) {
-          if (challengeId?.trim()) {
-            store.consumeAdminChallenge(challengeId, runtimeSessionId);
-          }
-          // NOT-1430 (audit): record the session's grant as actor, exactly
-          // like the request-time refusal above — not 'owner'. Both key-session
-          // refusals then share actor+event+reasonCode, so one filter catches
-          // both. (The 'owner' actor remains for elevation.approved and the
-          // owner_denied path, where the owner actually made the decision.)
-          fastify.auditStore?.append({
-            actor: sessionRow.grant_id as AuditActor,
-            event: 'elevation.denied',
-            targetId: runtimeSessionId,
-            outcome: 'denied',
-            reasonCode: 'admin_required',
-          });
-          throw new TrustedAuthError(
-            'ADMIN_REQUIRED',
-            'Admin elevation is not available to a session connected with a key',
-          );
-        }
-
-        const consumed = store.consumeAdminChallenge(challengeId, runtimeSessionId);
-        if (!consumed) {
-          throw new TrustedAuthError('ADMIN_CHALLENGE_EXPIRED', 'Approval challenge expired or was already consumed');
-        }
-
-        const elevated = store.elevateSessionToAdmin(runtimeSessionId);
-        if (!elevated) {
-          throw new TrustedAuthError('SESSION_INVALID', 'Runtime session absent or expired');
-        }
-
-        fastify.auditStore?.append({
-          actor: 'owner',
-          event: 'elevation.approved',
-          targetId: runtimeSessionId,
-          outcome: 'succeeded',
-          reasonCode: null,
-        });
-
-        return reply.send({ success: true, data: { session: elevated } });
-      } catch (error) {
-        if (error instanceof TrustedAuthError) {
-          return sendTrustedAuthError(reply, error);
-        }
-        throw error;
-      }
-    },
-  );
-
-  fastify.post<{ Body: { challengeId: string; runtimeSessionId: string } }>(
-    '/admin/deny',
-    async (request, reply) => {
-      try {
-        const { challengeId, runtimeSessionId } = request.body ?? {};
-        if (!challengeId?.trim() || !runtimeSessionId?.trim()) {
-          return reply.status(400).send({
-            success: false,
-            error: 'challengeId and runtimeSessionId required',
-          });
-        }
-        const consumed = store.consumeAdminChallenge(challengeId, runtimeSessionId);
-        if (!consumed) {
-          throw new TrustedAuthError(
-            'ADMIN_CHALLENGE_EXPIRED',
-            'Approval challenge expired or was already consumed',
-          );
-        }
-        fastify.auditStore?.append({
-          actor: 'owner',
-          event: 'elevation.denied',
-          targetId: runtimeSessionId,
-          outcome: 'denied',
-          reasonCode: 'owner_denied',
-        });
-        return reply.send({ success: true, data: { denied: true } });
-      } catch (error) {
-        if (error instanceof TrustedAuthError) {
-          return sendTrustedAuthError(reply, error);
-        }
-        throw error;
-      }
-    },
-  );
-
-  fastify.post<{ Body: { runtimeSessionId: string } }>(
-    '/admin/exit',
-    async (request, reply) => {
-      try {
-        const { runtimeSessionId } = request.body;
-        if (!runtimeSessionId?.trim()) {
-          return reply.status(400).send({ success: false, error: 'runtimeSessionId required' });
-        }
-
-        requireRuntimeSessionOwnership(request, runtimeSessionId);
-
-        const downgraded = store.downgradeSessionToNormal(runtimeSessionId);
-        if (!downgraded) {
-          return reply.status(404).send({ success: false, error: 'Session not found' });
-        }
-
-        return reply.send({ success: true, data: { session: downgraded } });
-      } catch (error) {
-        if (error instanceof TrustedAuthError) {
-          return sendTrustedAuthError(reply, error);
-        }
-        throw error;
-      }
-    },
-  );
 
   fastify.post<{
     Body: {

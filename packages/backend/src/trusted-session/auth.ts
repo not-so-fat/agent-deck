@@ -175,7 +175,7 @@ export function enforcePolicy(policy: AuthPolicy, principal: RequestPrincipal): 
       return;
     }
     if (principal.kind === 'agent') {
-      throw new TrustedAuthError('ADMIN_REQUIRED', 'Deck-admin elevation is required');
+      throw new TrustedAuthError('ADMIN_REQUIRED', 'This needs an admin session. Connect with the admin secret.');
     }
     throw new TrustedAuthError('GRANT_REQUIRED', GRANT_REQUIRED_MESSAGE);
   }

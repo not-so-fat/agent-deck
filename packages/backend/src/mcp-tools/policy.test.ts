@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { BackendApiError } from '../lib/backend-api-error';
-import { formatMcpToolError, requireMcpAdmin } from './policy';
+import { formatMcpToolError, mcpPolicyError, requireMcpAdmin } from './policy';
 import type { McpToolHost } from './register';
 
 function mockHost(mode: 'normal' | 'agent-admin'): McpToolHost {
@@ -35,6 +35,10 @@ describe('requireMcpAdmin', () => {
     const host = mockHost('normal');
     const denied = await requireMcpAdmin(host);
     expect(denied?.isError).toBe(true);
+    expect(JSON.parse(denied!.content[0].text)).toMatchObject({
+      error_code: 'ADMIN_REQUIRED',
+      error: 'This needs an admin session. Connect with the admin secret.',
+    });
   });
 });
 
@@ -46,6 +50,11 @@ describe('formatMcpToolError', () => {
     expect(result.isError).toBe(true);
     expect(JSON.parse(result.content[0].text)).toMatchObject({
       error_code: 'RESOURCE_OUT_OF_SCOPE',
+    });
+    const deckFixed = mcpPolicyError('DECK_FIXED');
+    expect(JSON.parse(deckFixed.content[0].text)).toMatchObject({
+      error_code: 'DECK_FIXED',
+      error: "This connection's deck was set when it was launched and cannot be changed by the agent. Change it where the connection is configured.",
     });
   });
 });

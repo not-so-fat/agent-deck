@@ -4,7 +4,7 @@
  * - switch_bound_deck survives only on the legacy profile as a retired
  *   compatibility error: it changes nothing and points at switch_deck.
  * - bind_workspace is bootstrap-only: a bound session cannot move decks
- *   through it, even elevated; admin elevation stays for other deck admin.
+ *   through it, even for an admin session; deck admin stays admin-gated.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -14,7 +14,7 @@ import { formatMcpToolError } from './policy';
 import { registerMcpTools, type McpToolHost } from './register';
 
 // The repo vitest config skips the admin check globally; these tests assert
-// real elevation gating, so they opt back into the policy layer.
+// real admin gating, so they opt back into the policy layer.
 const previousSkipAdmin = process.env.AGENT_DECK_MCP_SKIP_ADMIN_CHECK;
 beforeEach(() => {
   delete process.env.AGENT_DECK_MCP_SKIP_ADMIN_CHECK;
@@ -197,16 +197,9 @@ describe('bind_workspace is bootstrap-only (NOT-214)', () => {
   });
 });
 
-describe('admin elevation stays for unrelated deck administration (NOT-214)', () => {
-  it('keeps elevation-gated deck admin tools registered', () => {
-    const { host, tools } = buildStubHost();
-    registerMcpTools(host);
-    for (const name of ['request_admin_elevation', 'exit_admin_mode', 'create_deck', 'manage_deck_card']) {
-      expect(tools.get(name), `${name} still registered`).toBeDefined();
-    }
-  });
+describe('deck administration stays admin-gated (NOT-214)', () => {
 
-  it('still gates deck-card edits on elevation', async () => {
+  it('still gates deck-card edits on admin mode', async () => {
     const { host, tools, spies } = buildStubHost({ mode: 'normal' });
     registerMcpTools(host);
     const denied = await tools

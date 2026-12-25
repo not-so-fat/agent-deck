@@ -177,10 +177,10 @@ function isOutOfScopeError(error: unknown): boolean {
 
 /**
  * Resolve deck id/name for bootstrap bind.
- * Normal agents may only GET the bound deck; out-of-scope requires elevation,
- * then a retry of GET /api/decks/:id (agent-admin is allowed to read any deck).
+ * Normal agents may only GET the bound deck; an admin session (connected
+ * with the admin secret) may retry GET /api/decks/:id for any deck.
  *
- * A session that already has a deck never gets the elevation path: reaching
+ * A session that already has a deck never gets a direct deck change: reaching
  * another deck requires a human-approved switch_deck request (NOT-214).
  *
  * Launch sessions without an assignment file stay DECK_FIXED (NOT-108).
@@ -211,7 +211,7 @@ async function resolveDeckForBind(
     try {
       return await host.fetchDeck(deckRef);
     } catch (retryError) {
-      // Elevation can expire between the check and the retry — keep ADMIN_REQUIRED.
+      // Admin mode can lapse between the check and the retry — keep ADMIN_REQUIRED.
       if (isOutOfScopeError(retryError)) {
         return mcpPolicyError('ADMIN_REQUIRED');
       }
@@ -1109,51 +1109,6 @@ function registerRuntimeTools(host: McpToolHost): void {
     const denied = requireMcpDashboard();
     if (denied) return denied;
     return mcpPolicyError('DASHBOARD_REQUIRED');
-  });
-
-  r('request_admin_elevation', {
-    title: 'Request Admin Elevation',
-    description: 'Request ephemeral agent-admin mode for deck administration. Opens dashboard approval.',
-    inputSchema: {},
-  }, async () => {
-    try {
-      const binding = host.sessionBinding.getBinding(host.getSessionId());
-      const runtimeSessionId = binding.runtimeSessionId;
-      if (!runtimeSessionId) {
-        return mcpPolicyError('GRANT_REQUIRED');
-      }
-      const result = await host.callBackendAPI('/api/trusted-session/admin/request-elevation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runtimeSessionId }),
-      });
-      return host.toolResult(result);
-    } catch (error) {
-      return host.toolError(error);
-    }
-  });
-
-  r('exit_admin_mode', {
-    title: 'Exit Admin Mode',
-    description: 'Downgrade this session from agent-admin back to normal mode.',
-    inputSchema: {},
-  }, async () => {
-    try {
-      const binding = host.sessionBinding.getBinding(host.getSessionId());
-      const runtimeSessionId = binding.runtimeSessionId;
-      if (!runtimeSessionId) {
-        return mcpPolicyError('GRANT_REQUIRED');
-      }
-      await host.callBackendAPI('/api/trusted-session/admin/exit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ runtimeSessionId }),
-      });
-      await host.refreshRuntimeSession();
-      return host.toolResult({ mode: 'normal' });
-    } catch (error) {
-      return host.toolError(error);
-    }
   });
 
   r(CREATE_DASHBOARD_ACCESS_URL_TOOL, {

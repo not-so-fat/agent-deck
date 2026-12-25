@@ -1,13 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type {
   LiveBinding,
-  PendingAdminChallenge,
   PendingCredentialRunRequest,
   PendingDeckSwitchRequest,
 } from '@agent-deck/shared';
 import {
   MENUBAR_STOP_SOURCE,
-  buildApprovalHref,
   buildCredentialRunApprovalHref,
   buildCredentialRunApprovalLine,
   buildDeckSwitchApprovalHref,
@@ -113,24 +111,6 @@ describe('renderMenubar', () => {
     expect(output).toContain('agent · 12s');
   });
 
-  it('shows pending admin approval rows via agent-deck open', () => {
-    const pending: PendingAdminChallenge = {
-      challengeId: 'adm_test',
-      runtimeSessionId: 'ses_test',
-      deckId: '11111111-1111-4111-8111-111111111111',
-      deckName: 'Product Design',
-      expiresAt: '2026-07-03T12:04:00.000Z',
-      approvalPath: '/admin/approve?challenge=adm_test&session=ses_test',
-    };
-    const output = renderMenubar([], NOW, [pending], 'http://127.0.0.1:1111');
-    expect(output.split('\n')[0]).toBe('◆ ⚠ 1');
-    expect(output).toContain('Open dashboard | bash=agent-deck param1=open terminal=false');
-    expect(output).toContain('Admin approval pending');
-    expect(output).toContain(
-      `bash=agent-deck param1=open param2=--path param3=${encodeURIComponent('/admin/approve?challenge=adm_test&session=ses_test')}`,
-    );
-    expect(output).toContain('Approve Product Design');
-  });
 });
 
 describe('deck-switch approval inbox (NOT-212)', () => {
@@ -148,7 +128,7 @@ describe('deck-switch approval inbox (NOT-212)', () => {
   }
 
   it('shows a Pending approvals entry with count and both deck labels', () => {
-    const output = renderMenubar([], NOW, [], 'http://127.0.0.1:1111', [pendingSwitch()]);
+    const output = renderMenubar([], NOW, [pendingSwitch()]);
     expect(output.split('\n')[0]).toBe('◆ ⚠ 1');
     expect(output).toContain('Pending approvals (1)');
     expect(output).toContain('Product Design');
@@ -158,20 +138,6 @@ describe('deck-switch approval inbox (NOT-212)', () => {
     );
   });
 
-  it('counts admin and deck-switch approvals together in the title', () => {
-    const admin: PendingAdminChallenge = {
-      challengeId: 'adm_test',
-      runtimeSessionId: 'ses_test',
-      deckId: '11111111-1111-4111-8111-111111111111',
-      deckName: 'Product Design',
-      expiresAt: '2026-07-03T12:04:00.000Z',
-      approvalPath: '/admin/approve?challenge=adm_test&session=ses_test',
-    };
-    const output = renderMenubar([], NOW, [admin], 'http://127.0.0.1:1111', [pendingSwitch()]);
-    expect(output.split('\n')[0]).toBe('◆ ⚠ 2');
-    expect(output).toContain('Admin approval pending');
-    expect(output).toContain('Pending approvals (1)');
-  });
 
   it('omits the inbox section when nothing is pending', () => {
     const output = renderMenubar([binding({})], NOW);
@@ -213,7 +179,7 @@ describe('credential-run approval inbox', () => {
   }
 
   it('shows a Pending credential runs entry with the program and credential count', () => {
-    const output = renderMenubar([], NOW, [], 'http://127.0.0.1:1111', [], [], [pendingRun()]);
+    const output = renderMenubar([], NOW, [], [], [pendingRun()]);
     expect(output.split('\n')[0]).toBe('◆ ⚠ 1');
     expect(output).toContain('Pending credential runs (1)');
     expect(output).toContain('Run hf with 1 credential');
@@ -222,24 +188,11 @@ describe('credential-run approval inbox', () => {
     );
   });
 
-  it('pluralizes credentials and counts all inboxes together in the title', () => {
-    const admin: PendingAdminChallenge = {
-      challengeId: 'adm_test',
-      runtimeSessionId: 'ses_test',
-      deckId: '11111111-1111-4111-8111-111111111111',
-      expiresAt: '2026-07-03T12:04:00.000Z',
-      approvalPath: '/admin/approve?challenge=adm_test&session=ses_test',
-    };
-    const output = renderMenubar(
-      [],
-      NOW,
-      [admin],
-      'http://127.0.0.1:1111',
-      [],
-      [],
-      [pendingRun({ credentialIds: ['cred_a', 'cred_b'] })],
-    );
-    expect(output.split('\n')[0]).toBe('◆ ⚠ 2');
+  it('pluralizes credentials in the inbox row', () => {
+    const output = renderMenubar([], NOW, [], [], [
+      pendingRun({ credentialIds: ['cred_a', 'cred_b'] }),
+    ]);
+    expect(output.split('\n')[0]).toBe('◆ ⚠ 1');
     expect(output).toContain('Run hf with 2 credentials');
   });
 
@@ -269,24 +222,6 @@ describe('credential-run approval inbox', () => {
 describe('formatTimeUntil', () => {
   it('formats future expiry', () => {
     expect(formatTimeUntil('2026-07-03T12:04:00.000Z', NOW)).toBe('4m');
-  });
-});
-
-describe('buildApprovalHref', () => {
-  it('uses agent-deck open so clicks mint a bootstrap cookie', () => {
-    const href = buildApprovalHref(
-      {
-        challengeId: 'adm_x',
-        runtimeSessionId: 'ses_x',
-        deckId: '11111111-1111-4111-8111-111111111111',
-        expiresAt: '2026-07-03T12:04:00.000Z',
-        approvalPath: '/admin/approve?challenge=adm_x&session=ses_x',
-      },
-      'http://127.0.0.1:1111',
-    );
-    expect(href).toBe(
-      `bash=agent-deck param1=open param2=--path param3=${encodeURIComponent('/admin/approve?challenge=adm_x&session=ses_x')}`,
-    );
   });
 });
 

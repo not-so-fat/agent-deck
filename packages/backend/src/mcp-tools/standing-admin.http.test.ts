@@ -3,7 +3,7 @@
  *
  * A launch MCP session presenting the box's admin secret in
  * `x-agent-deck-standing-admin` gets standing `agent-admin` mode for its
- * whole lifetime: no `request_admin_elevation`, no dashboard approval, and
+ * whole lifetime: no elevation request, no dashboard approval, and
  * no 30-minute lease lapse. Wrong/empty secrets, and
  * grant sessions stay `normal`, and `switch_deck` still needs approval.
  *
@@ -41,6 +41,7 @@ import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import {
   callToolMcpResult,
+  listTools,
   MCP_ACCEPT,
   openSession,
   postInitialize,
@@ -303,38 +304,43 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(dashboardOnly.data).toMatchObject({ error_code: 'DASHBOARD_REQUIRED' });
   });
 
-  it('dashboard-approved elevation unlocks the same unfiltered list_collection', async () => {
+
+  it('NOT-1441: tools/list offers no admin-elevation tools to an admin session or a key session', async () => {
     const ctx = await setup();
-    // NOT-1439: a bearer-free session now proves the admin secret at
-    // connect, so the normal-mode starting point is a standing session
-    // that exited admin mode.
-    const session = await open(ctx, standingHeaders(ctx.deckA.id));
-    expect(runtimeMode(ctx, session.id)).toBe('agent-admin');
-    const exited = await call(ctx, session, 'exit_admin_mode', {});
-    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
-    expect(runtimeMode(ctx, session.id)).toBe('normal');
+    const admin = await open(ctx, standingHeaders(ctx.deckA.id));
+    rpcId += 1;
+    const adminNames = (await listTools(ctx.port, admin.id, rpcId, admin.headers)).map(
+      (tool) => tool.name,
+    );
+    expect(adminNames).not.toContain('request_admin_elevation');
+    expect(adminNames).not.toContain('exit_admin_mode');
 
-    const denied = await call(ctx, session, 'list_collection', {});
-    expect(denied.isError).toBe(true);
-    expect(denied.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
-
-    // Collection reads are gated on agent-admin mode — not on the standing
-    // flag — so a dashboard-approved elevation qualifies too.
-    const sessionRowId = runtimeSessionId(ctx, session.id);
-    expect(sessionRowId).toBeTruthy();
-    expect(ctx.store.elevateSessionToAdmin(sessionRowId!)).not.toBeNull();
-    expect(ctx.store.isSessionStandingAdmin(sessionRowId!)).toBe(false);
-
-    const collection = await call(ctx, session, 'list_collection', {});
-    expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
-    const segments = collection.data as {
-      services?: Array<{ id: string }>;
-      credentials?: Array<{ id: string }>;
-      playbooks?: Array<{ id: string }>;
-    };
-    expect(segments.services).toHaveLength(2);
-    expect(segments.credentials).toHaveLength(2);
-    expect(segments.playbooks).toHaveLength(2);
+    const issued = ctx.grantStore.issueGrant({
+      label: 'tools-list-absence',
+      defaultDeck: ctx.deckA.id,
+      allowedDecks: [ctx.deckA.id],
+    });
+    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+    try {
+      const auth = {
+        authorization: `Bearer ${issued.token}`,
+        [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      };
+      rpcId += 1;
+      const init = await postInitialize(ctx.port, rpcId, 'vitest', auth);
+      expect(init.status).toBe(200);
+      await init.json();
+      const keySessionId = init.headers.get('mcp-session-id');
+      expect(keySessionId).toBeTruthy();
+      rpcId += 1;
+      const keyNames = (await listTools(ctx.port, keySessionId!, rpcId, auth)).map(
+        (tool) => tool.name,
+      );
+      expect(keyNames).not.toContain('request_admin_elevation');
+      expect(keyNames).not.toContain('exit_admin_mode');
+    } finally {
+      process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '0';
+    }
   });
 
   it('wrong secret: initialize is refused 401 with no session (NOT-1439)', async () => {
@@ -405,7 +411,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(pending[0].requestedDeckId).toBe(ctx.deckB.id);
   });
 
-  it('standing admin survives lease lapse, and exit_admin_mode ends it', async () => {
+  it('standing admin survives lease lapse', async () => {
     const ctx = await setup();
     const session = await open(ctx, standingHeaders(ctx.deckA.id));
     const sqlite = ctx.db.getSqliteDatabase();
@@ -438,11 +444,10 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     });
     expect(runtimeMode(ctx, session.id)).toBe('agent-admin');
 
-    const exited = await call(ctx, session, 'exit_admin_mode', {});
-    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
-    expect(runtimeMode(ctx, session.id)).toBe('normal');
     const sessionRowId = runtimeSessionId(ctx, session.id);
     expect(sessionRowId).toBeTruthy();
+    expect(ctx.store.downgradeSessionToNormal(sessionRowId!)?.mode).toBe('normal');
+    expect(runtimeMode(ctx, session.id)).toBe('normal');
     expect(ctx.store.isSessionStandingAdmin(sessionRowId!)).toBe(false);
 
     const afterExit = await call(ctx, session, 'list_collection', {});
@@ -629,10 +634,11 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     ];
 
     // NOT-1439: the non-admin bearer-free session is a standing session
-    // that exited admin mode.
+    // downgraded to normal in the store.
     const normal = await open(ctx, standingHeaders(ctx.deckA.id));
-    const exited = await call(ctx, normal, 'exit_admin_mode', {});
-    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
+    const normalRowId = runtimeSessionId(ctx, normal.id);
+    expect(normalRowId).toBeTruthy();
+    ctx.store.downgradeSessionToNormal(normalRowId!);
     expect(runtimeMode(ctx, normal.id)).toBe('normal');
     for (const { name, args } of attempts) {
       const denied = await call(ctx, normal, name, args);

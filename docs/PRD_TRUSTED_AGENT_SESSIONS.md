@@ -101,7 +101,7 @@ Elevation is session-specific:
 3. The user approves the exact MCP session.
 4. The backend changes only that session to `agent-admin`.
 
-Admin authority has a 30-minute inactivity lease renewed only by authenticated MCP activity. It ends on lease expiry, explicit `exit_admin_mode`, MCP transport or runtime-session close, session revocation, or server restart. `exit_admin_mode` downgrades the existing session to `normal`; it does not close that session. Admin state is visibly indicated in the agent binding response, dashboard, and menubar. It is never written into the folder assignment file.
+Admin authority has a 30-minute inactivity lease renewed only by authenticated MCP activity. It ends on lease expiry, MCP transport or runtime-session close, session revocation, or server restart. Admin state is visibly indicated in the agent binding response, dashboard, and menubar. It is never written into the folder assignment file.
 
 The single elevation approval covers all C5 actions for that session until elevation ends; create, switch, bind, and edit do not require separate approvals.
 
@@ -154,11 +154,11 @@ Deck scoping, `propose_playbook_patch`, and elevation work unchanged. `bind_work
 
 ### C10. Standing deck-admin for loopback launch sessions (NOT-703)
 
-A loopback launch MCP session that proves it holds the box's Agent Deck admin secret gets standing deck-admin (`agent-admin`) for its whole lifetime. The leader's MCP entry sends the secret in the `x-agent-deck-standing-admin` header; the MCP server forwards it to connect-deck as `standingAdminSecret`, and the backend verifies it against the admin secret (env `AGENT_DECK_ADMIN_SECRET` or `$AGENT_DECK_HOME/admin-secret`, the same secret that authenticates the trusted writer). No `request_admin_elevation` and no dashboard approval are needed.
+A loopback launch MCP session that proves it holds the box's Agent Deck admin secret gets standing deck-admin (`agent-admin`) for its whole lifetime. The leader's MCP entry sends the secret in the `x-agent-deck-standing-admin` header; the MCP server forwards it to connect-deck as `standingAdminSecret`, and the backend verifies it against the admin secret (env `AGENT_DECK_ADMIN_SECRET` or `$AGENT_DECK_HOME/admin-secret`, the same secret that authenticates the trusted writer). No elevation request and no dashboard approval are needed.
 
 Only bearer-free loopback launch sessions are eligible. Grant sessions ignore standing admin. A wrong, empty, or missing secret leaves the session in normal mode. The secret is never logged or echoed.
 
-The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). `exit_admin_mode` drops standing admin voluntarily — it clears the flag and the mode, so the rest of that session runs as `normal`.
+The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). Standing admin lasts for the session's whole lifetime; there is no downgrade.
 
 Deck switching is unchanged: `switch_deck` from a standing-admin session still returns the pending-approval response, and the elevated assignment-update path (`bind-workspace` with `updateAssignment:true`) refuses standing sessions with the existing `DECK_FIXED` error (audit `deck.selection_denied`, reason `standing_admin`). Standing admin never bypasses switch approval.
 
@@ -227,7 +227,7 @@ Stable machine-readable errors:
 | `SESSION_INVALID` | 401 | Runtime session absent or expired |
 | `SESSION_REVOKED` | 401 | Runtime session was explicitly revoked or ended by session lifecycle (not assignment rewrite) |
 | `RESOURCE_OUT_OF_SCOPE` | 403 | Resource is outside the bound deck |
-| `ADMIN_REQUIRED` | 403 | Deck-admin elevation is required |
+| `ADMIN_REQUIRED` | 403 | This needs an admin session. Connect with the admin secret. |
 | `DASHBOARD_REQUIRED` | 403 | Operation is never available to an agent |
 | `DECK_FIXED` | 403 | Deck cannot be changed (no assignment file, or switch not allowed for this session) |
 | `ADMIN_CHALLENGE_EXPIRED` | 410 | Elevation challenge expired or was already consumed |
@@ -268,7 +268,7 @@ Automated and manual coverage should include:
 
 - folder path resolution and assignment read/write (v3; legacy v2 / Keychain migration);
 - tracked-config scanning so no secret material is reintroduced;
-- supported-host transport reuse, transport/session close, `exit_admin_mode` downgrade without session close, hard kill, 30-minute admin expiry, and 24-hour session cleanup;
+- supported-host transport reuse, transport/session close, hard kill, 30-minute admin expiry, and 24-hour session cleanup;
 - every authorization-matrix cell across HTTP and MCP; route-registry enumeration proving every operation declares exactly one policy, including explicit public exceptions; denial of undeclared operations before handler execution; and forged-header/direct-HTTP attempts against agent-admin and dashboard-only actions;
 - elevated switch with assignment file, `ADMIN_REQUIRED` / `DECK_FIXED` negatives, and peer reconnect on the new assignment;
 - every migration row, including partially configured supported hosts, and required reload behavior for each changed host; and

@@ -116,7 +116,7 @@ describe('TrustedSessionStore', () => {
     expect(normal?.mode).toBe('normal');
   });
 
-  it('lists unconsumed admin challenges for menubar', () => {
+  it('lists unconsumed admin challenges', () => {
     const db = new Database(':memory:');
     const store = new TrustedSessionStore(db);
     const session = store.createRuntimeSession({ deckId: 'deck-m' });
@@ -745,7 +745,7 @@ describe('TrustedSessionStore session deck overrides (NOT-634)', () => {
       expect(store.getRuntimeSessionRow(plain.sessionId)?.mode).toBe('normal');
     });
 
-    it('downgrade (exit_admin_mode) clears standing admin for the rest of the session', () => {
+    it('downgrade clears standing admin for the rest of the session', () => {
       const db = new Database(':memory:');
       const store = new TrustedSessionStore(db);
       const session = store.createRuntimeSession({ deckId: 'deck-1' });

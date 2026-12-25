@@ -12,7 +12,6 @@ import OAuthCallback from "@/components/oauth-callback";
 import McpTestPage from "@/pages/mcp-test";
 import PlaybookPatchesPage from "@/pages/playbook-patches";
 import FeedbackSignalsPage from "@/pages/feedback-signals";
-import AdminApprovePage from "@/pages/admin-approve";
 import DeckSwitchApprovePage from "@/pages/deck-switch-approve";
 import DeckAssignmentApprovePage from "@/pages/deck-assignment-approve";
 import CredentialRunApprovePage from "@/pages/credential-run-approve";
@@ -39,7 +38,6 @@ export function DashboardRouter({ base }: { base?: string } = {}) {
       <Route path="/feedback-signals" component={FeedbackSignalsPage} />
       <Route path="/grants" component={GrantsPage} />
       <Route path="/audit" component={AuditPage} />
-      <Route path="/admin/approve" component={AdminApprovePage} />
       <Route path="/deck-switch/approve" component={DeckSwitchApprovePage} />
       <Route path="/deck-assignment/approve" component={DeckAssignmentApprovePage} />
       <Route path="/credential-run/approve" component={CredentialRunApprovePage} />

@@ -21,7 +21,6 @@ export const DASHBOARD_ROUTE_PATHS: readonly string[] = [
   '/feedback-signals',
   '/grants',
   '/audit',
-  '/admin/approve',
   '/deck-switch/approve',
   '/deck-assignment/approve',
   '/credential-run/approve',

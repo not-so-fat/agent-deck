@@ -3,7 +3,7 @@
  *
  * AGENT_DECK_MCP_TOOL_PROFILE:
  *   runtime  — bind, read bound deck, playbooks, proxy (~12 tools)
- *   standard — runtime + deck editing + admin elevation (~20 tools)
+ *   standard — runtime + deck editing (~20 tools)
  *   legacy   — standard + deprecated aliases (compat during host cache refresh)
  *
  * Rare ops (delete card, import/export) are CLI / dashboard — not MCP profiles.

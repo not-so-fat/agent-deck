@@ -362,17 +362,12 @@ export const DEFAULT_UNPULSED_TRANSPORT_IDLE_TTL_MS = 2 * 60 * 60_000;
 export const UNPULSED_TRANSPORT_IDLE_TTL_ENV_VAR = 'AGENT_DECK_MCP_TRANSPORT_IDLE_TTL_MS';
 /**
  * NOT-959: tools whose effect lives on the session and that header
- * recovery cannot rebuild: a session-only deck switch, an admin
- * lease. A session that ever called one stays
- * outside the short sweep for its whole life. This is deliberately
- * conservative: an approval can land after the call returns, so the local
- * binding cannot prove that nothing changed.
+ * recovery cannot rebuild: a session-only deck switch. A session that
+ * ever called one stays outside the short sweep for its whole life. This
+ * is deliberately conservative: an approval can land after the call
+ * returns, so the local binding cannot prove that nothing changed.
  */
-const SHORT_TTL_PROTECTING_TOOLS: ReadonlySet<string> = new Set([
-  'switch_deck',
-  'request_admin_elevation',
-  'exit_admin_mode',
-]);
+const SHORT_TTL_PROTECTING_TOOLS: ReadonlySet<string> = new Set(['switch_deck']);
 /** Cadence of the idle-transport sweep. */
 export const DEFAULT_TRANSPORT_SWEEP_INTERVAL_MS = 60_000;
 /**
@@ -1215,7 +1210,7 @@ export class AgentDeckMCPServer {
    * re-initializing:
    * - it sends no bridge heartbeat (bridges keep their existing policy);
    * - it never called a tool whose effect lives on the session (session-only
-   *   switch or admin elevation);
+   *   switch);
    * - it was bound from an explicit launch deck header, and its deck,
    *   workspace, and normal mode still equal that binding. This excludes
    *   headerless leader chats bound with `bind_workspace`, folder-pin and

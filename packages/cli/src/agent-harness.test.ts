@@ -139,6 +139,8 @@ describe('agent-harness templates', () => {
       expect(text).not.toContain('delete_service');
       expect(text).not.toContain('delete_playbook');
       expect(text).not.toContain('setup_repo_deck');
+      expect(text).not.toContain('request_admin_elevation');
+      expect(text).not.toContain('exit_admin_mode');
     }
   });
 

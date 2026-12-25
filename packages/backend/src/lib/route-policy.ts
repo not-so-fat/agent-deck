@@ -43,7 +43,7 @@ export function requireAgentAdmin(request: FastifyRequest): void {
     if (principal.mode === 'agent-admin') {
       return;
     }
-    throw new RoutePolicyError('ADMIN_REQUIRED', 'Deck-admin elevation is required');
+    throw new RoutePolicyError('ADMIN_REQUIRED', 'This needs an admin session. Connect with the admin secret.');
   }
 
   const sessionId = request.headers['x-agent-deck-session-id'];
@@ -53,7 +53,7 @@ export function requireAgentAdmin(request: FastifyRequest): void {
 
   const session = request.server.trustedSessionStore.touchRuntimeSession(sessionId.trim());
   if (!session || session.mode !== 'agent-admin') {
-    throw new RoutePolicyError('ADMIN_REQUIRED', 'Deck-admin elevation is required');
+    throw new RoutePolicyError('ADMIN_REQUIRED', 'This needs an admin session. Connect with the admin secret.');
   }
 }
 

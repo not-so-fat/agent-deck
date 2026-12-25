@@ -6,15 +6,15 @@ describe('resolveDashboardMountPrefix', () => {
   it('returns no mount at the origin root', () => {
     expect(resolveDashboardMountPrefix('/')).toBe('');
     expect(resolveDashboardMountPrefix('/deck-switch/approve')).toBe('');
-    expect(resolveDashboardMountPrefix('/admin/approve')).toBe('');
+    expect(resolveDashboardMountPrefix('/deck-switch/approve')).toBe('');
     expect(resolveDashboardMountPrefix('/grants')).toBe('');
-    expect(resolveDashboardMountPrefix('/admin/approve/')).toBe('');
+    expect(resolveDashboardMountPrefix('/deck-switch/approve/')).toBe('');
   });
 
   it('detects the mount root and routes under a proxy prefix', () => {
     expect(resolveDashboardMountPrefix('/app/')).toBe('/app');
     expect(resolveDashboardMountPrefix('/app/deck-switch/approve')).toBe('/app');
-    expect(resolveDashboardMountPrefix('/app/admin/approve')).toBe('/app');
+    expect(resolveDashboardMountPrefix('/app/deck-switch/approve')).toBe('/app');
     expect(resolveDashboardMountPrefix('/app/deck-switch/approve/')).toBe('/app');
   });
 

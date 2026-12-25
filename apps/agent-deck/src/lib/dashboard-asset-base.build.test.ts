@@ -208,7 +208,7 @@ describe('built dashboard asset URLs', () => {
     const refs = localAssetRefs(html);
     expect(refs.length).toBeGreaterThan(0);
     // Mount root, nested dashboard route, nested mount, and the root regression.
-    for (const pathname of ['/app/', '/app/admin/approve', '/a/b/grants', '/', '/audit']) {
+    for (const pathname of ['/app/', '/app/deck-switch/approve', '/a/b/grants', '/', '/audit']) {
       const mount = resolveDashboardMountPrefix(pathname);
       const baseHref = shippedBaseHref(inline, pathname);
       expect(baseHref).toBe(`${mount}/`);
@@ -238,7 +238,7 @@ describe('built dashboard asset URLs', () => {
   });
 
   it('keeps bootstrap, API, and socket URLs under the same mount', () => {
-    for (const pathname of ['/app/', '/app/admin/approve', '/']) {
+    for (const pathname of ['/app/', '/app/deck-switch/approve', '/']) {
       const mount = resolveDashboardMountPrefix(pathname);
       const bootstrap = withDashboardMountPrefix(
         '/api/dashboard-auth/bootstrap/session',

@@ -57,7 +57,7 @@ export function mcpContractError(error_code: string, message: string, correlatio
 function bodyMessage(code: TrustedSessionErrorCode): string {
   switch (code) {
     case 'ADMIN_REQUIRED':
-      return 'Deck-admin elevation is required';
+      return 'This needs an admin session. Connect with the admin secret.';
     case 'DASHBOARD_REQUIRED':
       return 'Operation is never available to an agent';
     case 'GRANT_REQUIRED':
@@ -65,7 +65,7 @@ function bodyMessage(code: TrustedSessionErrorCode): string {
     case 'RESOURCE_OUT_OF_SCOPE':
       return 'Resource is outside the bound deck';
     case 'DECK_FIXED':
-      return "This connection's deck was set when it was launched and cannot be changed by the agent. Change it where the connection is configured (for example the Agent Dealer profile).";
+      return "This connection's deck was set when it was launched and cannot be changed by the agent. Change it where the connection is configured.";
     case 'SWITCH_APPROVAL_REQUIRED':
       return 'This session already has a deck. Agents cannot switch decks directly — call switch_deck to request a switch and wait for the human to approve it as This session only or This workspace by default. The active deck is unchanged and no reload is needed.';
     default:
