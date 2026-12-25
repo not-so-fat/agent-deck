@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 4.1.0 — 2026-12-25
+
+1Password SDK secret store; retire worker-decks and admin elevation by approval
 
 - **Breaking (NOT-1487): the Deck `worker-decks` command is retired.** `agent-deck worker-decks …` exits nonzero and no longer appears in `agent-deck --help`; the CLI registration, its helper, and the shared approval store (`worker-decks.json` reader/writer) are removed. Worker-deck approvals now live in the Runner dispatcher database, administered through `agent-runner worker-decks <caller> [<worker>… | --clear] [--json]`, and Deck only provides catalog identity and session keys. The frozen `worker-decks.json` rollback export is untouched and stays readable by the previous release (verified against the 4.0.0 reader); keep it until the previous Box release is retired. Retirement landed only after the Box command-free suite passed without the Deck command (agent-box PR #573, NOT-1486) — see `test/worker-decks-retirement.test.js`. Scripts still calling `agent-deck worker-decks` must switch to the Runner command or their grants stop answering.
 - **Breaking (NOT-1441): admin elevation by approval is removed.** The MCP tools `request_admin_elevation` and `exit_admin_mode`, the trusted-session admin approval routes, the CLI approval auto-open, and the dashboard/menubar elevation approval prompts are gone (the routes answer 404 and have no route-policy rows). A session is admin from its first request (connected with the admin secret) or never; a session connected with a key is a normal session on its key's decks. `ADMIN_REQUIRED` now reads "This needs an admin session. Connect with the admin secret." and `DECK_FIXED` no longer names an outside product. Upgrade: connect deck-admin work with the admin secret (re-run `agent-deck setup`); scripts calling the removed tools or routes must stop.
@@ -16,6 +18,20 @@ Standing-admin client entries from setup (NOT-1427)
 - NOT-1430: a session that connected with a key (a client grant) is refused admin elevation. `POST /api/trusted-session/admin/request-elevation` answers 403 `ADMIN_REQUIRED` and creates no challenge, and approving a pre-existing challenge for a key session is refused the same way, so a key session can never reach `agent-admin` by approval (admin comes only from the admin secret). Sessions without a key are unchanged.
 - NOT-1428: admin sessions can issue, revoke, and list standing agent keys with the MCP tools `issue_key`, `revoke_key`, and `list_keys`. `issue_key` takes one or more decks (UUIDs or exact names) and a label and shows the key (`adg_...`) once; `list_keys` never returns a key value. All three require an agent-admin session — non-admin and key-connected sessions get `ADMIN_REQUIRED` — and they write the same grant audit events as the dashboard `/api/agent-grants` API, which is unchanged. `revoke_key` also revokes the key's runtime sessions, matching `POST /api/agent-grants/:id/revoke`.
 - NOT-1429: Show the Grants page in every mode. The dashboard Grants page (`/grants`) and its home-page link are now available in local mode as well as hosted mode: list keys (agent grants), create a key with a one-time bearer display, and revoke a key. Hosted mode renders exactly as before.
+
+- release-smoke: expect the standing-admin header on Muse's setup entry (#352)
+- NOT-1487: agent-deck: Retire worker-decks after Box runs without it (#351)
+- NOT-1484: Support a scoped 1Password service account in Agent Deck without Connect (#350)
+- Remove retired execution and grant renewal routes and ignore obsolete MCP run header (#349)
+- NOT-1441: agent-deck: Remove admin elevation by approval (#348)
+- NOT-1440: agent-deck: Check the admin secret on every request of an admin session (#347)
+- NOT-1439: agent-deck: Refuse a connection that shows neither a key nor the admin secret (#346)
+- NOT-1189: Audit agent-deck CI time and coverage (#345)
+- NOT-1435: agent-deck: A key is a label and a deck list (remove run capabilities) (#344)
+- NOT-1427: agent-deck: agent-deck setup installs the client entry with the admin secret (#340)
+- NOT-1430: agent-deck: Refuse admin elevation for a session that connected with a key (#343)
+- NOT-1428: agent-deck: Admin sessions issue, revoke and list keys with three tools (#341)
+- NOT-1429: Show the Grants page in every mode (#342)
 
 ## 4.0.0 — 2026-12-23
 
