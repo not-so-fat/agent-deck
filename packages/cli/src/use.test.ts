@@ -354,6 +354,7 @@ describe('agent-deck use', () => {
 
   it('NOT-567: leaves a legacy global launcher untouched and writes the per-folder HTTP entry', async () => {
     const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const fakeHome = makeWorkspace();
     vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
     fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
@@ -424,6 +425,7 @@ describe('agent-deck use', () => {
 
   it('NOT-567: rewrites the per-folder HTTP entry without the home store when assignment already matches', async () => {
     const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const fakeHome = makeWorkspace();
     vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
     // No ~/.cursor — the sandbox path must still succeed when only the
@@ -787,6 +789,7 @@ describe('agent-deck use', () => {
 
   it('NOT-563: default use writes per-folder pure-MCP entries for Codex and Claude', async () => {
     const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const fakeHome = makeWorkspace();
     vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
     vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -834,6 +837,7 @@ describe('agent-deck use', () => {
 
   it('NOT-563: use preserves unrelated entries and is byte-identical on re-run', async () => {
     const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const fakeHome = makeWorkspace();
     vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
     vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -889,6 +893,7 @@ describe('agent-deck use', () => {
 
   it('NOT-563: use removes a stale codex env sub-table left by codex mcp add', async () => {
     const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const fakeHome = makeWorkspace();
     vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
     vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -971,6 +976,7 @@ describe('agent-deck use', () => {
 
   it('NOT-567: use writes the per-folder cursor HTTP entry, preserving others and byte-identical on re-run', async () => {
     const workspace = makeWorkspace();
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const fakeHome = makeWorkspace();
     vi.spyOn(os, 'homedir').mockReturnValue(fakeHome);
     vi.spyOn(console, 'log').mockImplementation(() => {});
