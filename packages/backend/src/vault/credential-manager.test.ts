@@ -27,6 +27,9 @@ import {
 import { DAEMON_ONLY_SECRET_ENV_VARS, workerEnv } from '../agent-run/worker-env';
 import { assessReadiness } from '../server/health';
 import { CredentialYamlSync } from '../vault/yaml-sync';
+import { type Service } from '@agent-deck/shared';
+import { sanitizeServiceForAgent } from '../lib/client-scope';
+import { serializeService, storeServiceFromDb } from '../store/service-codec';
 
 class NoopYamlSync extends CredentialYamlSync {
   async write(): Promise<void> {}
@@ -915,6 +918,173 @@ describe('CredentialManager', () => {
       expect(await sdkManager.resolveEnvMap(['cred_sdk_op'])).toEqual({ SDK_API_KEY: CARD_SECRET });
       expect(JSON.stringify(await sdkManager.list())).not.toContain(TOKEN_SENTINEL);
       expect(JSON.stringify(await sdkManager.list())).not.toContain(CARD_SECRET);
+
+      // NOT-1531: rendered client-facing surfaces carry the credential
+      // reference, never either literal; the card value appears only in
+      // authorized runtime delivery (resolveEnvMap above,
+      // resolveHttpHeaders below), and the backend token nowhere.
+      const CREDENTIAL_REFERENCE = 'cred_sdk_op';
+      expect(TOKEN_SENTINEL).not.toBe(CARD_SECRET);
+      // Walk the rendered value and name the first field (dotted path)
+      // holding a sentinel. The reported field is detected by walking the
+      // object's keys — never caller-supplied — and the message itself
+      // carries no sentinel (field-only).
+      const findSentinelLeakField = (
+        value: unknown,
+        path = '',
+      ): string | undefined => {
+        if (typeof value === 'string') {
+          return value.includes(TOKEN_SENTINEL) || value.includes(CARD_SECRET)
+            ? path || '(root)'
+            : undefined;
+        }
+        if (Array.isArray(value)) {
+          for (let index = 0; index < value.length; index += 1) {
+            const found = findSentinelLeakField(
+              value[index],
+              path ? `${path}[${index}]` : `[${index}]`,
+            );
+            if (found !== undefined) return found;
+          }
+          return undefined;
+        }
+        if (value !== null && typeof value === 'object') {
+          for (const [key, entry] of Object.entries(
+            value as Record<string, unknown>,
+          )) {
+            const found = findSentinelLeakField(
+              entry,
+              path ? `${path}.${key}` : key,
+            );
+            if (found !== undefined) return found;
+          }
+        }
+        return undefined;
+      };
+      const assertNoSentinelLeak = (value: unknown): void => {
+        const field = findSentinelLeakField(value);
+        if (field !== undefined) {
+          throw new Error(`secret leak detected in field "${field}"`);
+        }
+      };
+      const captureLeakError = (value: unknown): Error | undefined => {
+        try {
+          assertNoSentinelLeak(value);
+        } catch (error) {
+          return error as Error;
+        }
+        return undefined;
+      };
+      const serviceFixture: Service = {
+        id: 'svc-sdk-fixture',
+        name: 'SDK Fixture MCP',
+        type: 'mcp',
+        url: 'https://mcp.example.invalid/mcp',
+        health: 'healthy',
+        cardColor: '#92E4DD',
+        isConnected: true,
+        registeredAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        credentialId: CREDENTIAL_REFERENCE,
+        headers: { Authorization: `Bearer ${CARD_SECRET}`, 'X-Tenant': 'fixture' },
+        localEnv: { SDK_API_KEY: CARD_SECRET },
+        // Planted backend-token sentinel: proves renderers strip the token
+        // from client-facing config even when a stored field carries it.
+        oauthAccessToken: TOKEN_SENTINEL,
+      };
+      const renderLogLines: string[] = [];
+      const captureRenderLog = (...args: unknown[]) => {
+        renderLogLines.push(args.map((arg) => String(arg)).join(' '));
+      };
+      const renderSpies = [
+        vi.spyOn(console, 'log').mockImplementation(captureRenderLog),
+        vi.spyOn(console, 'warn').mockImplementation(captureRenderLog),
+        vi.spyOn(console, 'error').mockImplementation(captureRenderLog),
+      ];
+      try {
+        // Worker configuration (actual renderer): backend token absent,
+        // neither literal serialized.
+        const renderedWorkerEnv = workerEnv(process.env);
+        expect(
+          renderedWorkerEnv[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR],
+        ).toBeUndefined();
+        assertNoSentinelLeak(renderedWorkerEnv);
+
+        // MCP client configuration for the credential reference (actual
+        // agent-client renderer + git-store serialization): the reference
+        // survives, both literals are stripped.
+        const sanitizedService = sanitizeServiceForAgent(serviceFixture);
+        expect(sanitizedService.credentialId).toBe(CREDENTIAL_REFERENCE);
+        const sanitizedSerialized = JSON.stringify(sanitizedService);
+        expect(sanitizedSerialized).toContain(CREDENTIAL_REFERENCE);
+        assertNoSentinelLeak(sanitizedService);
+        const storeSerialized = serializeService(storeServiceFromDb(serviceFixture));
+        expect(storeSerialized).toContain(CREDENTIAL_REFERENCE);
+        assertNoSentinelLeak(JSON.parse(storeSerialized) as unknown);
+
+        // Note: buildAgentDeckEntry/mergeMcpServerConfig receive only
+        // client, host/port and workspaceRoot — no credential reference or
+        // sentinel flows into them, so a leak assertion there cannot fail.
+        // The meaningful MCP client-config surface is
+        // sanitizeServiceForAgent above.
+
+        // Diagnostics and everything logged while rendering: clean. The
+        // renderers under test are pure and do not log today, so the
+        // console capture is only a guard against future logging (limited
+        // signal), not proof the renderers log safely.
+        assertNoSentinelLeak(await sdkManager.list());
+        assertNoSentinelLeak({ logs: renderLogLines.join('\n') });
+
+        // Authorized runtime delivery is the one place the card value
+        // legitimately appears — in memory, addressed by reference — and
+        // the backend token still appears nowhere.
+        const deliveredHeaders =
+          await sdkManager.resolveHttpHeaders(CREDENTIAL_REFERENCE);
+        expect(deliveredHeaders).toEqual({
+          Authorization: `Bearer ${CARD_SECRET}`,
+        });
+        expect(JSON.stringify(deliveredHeaders)).not.toContain(TOKEN_SENTINEL);
+
+        // Negative controls: corrupt distinct fields and require the
+        // check to fail naming the detected field only (no sentinel in
+        // the message). The second/third controls prove the walker —
+        // not a caller-supplied label — locates the offending field.
+        const corruptedReference = sanitizeServiceForAgent({
+          ...serviceFixture,
+          credentialId: CARD_SECRET,
+        });
+        const referenceLeakError = captureLeakError(corruptedReference);
+        expect(referenceLeakError?.message).toBe(
+          'secret leak detected in field "credentialId"',
+        );
+        expect(referenceLeakError?.message).not.toContain(CARD_SECRET);
+        expect(referenceLeakError?.message).not.toContain(TOKEN_SENTINEL);
+
+        const corruptedName = sanitizeServiceForAgent({
+          ...serviceFixture,
+          name: CARD_SECRET,
+        });
+        expect(corruptedName.credentialId).toBe(CREDENTIAL_REFERENCE);
+        const nameLeakError = captureLeakError(corruptedName);
+        expect(nameLeakError?.message).toBe(
+          'secret leak detected in field "name"',
+        );
+        expect(nameLeakError?.message).not.toContain(CARD_SECRET);
+        expect(nameLeakError?.message).not.toContain(TOKEN_SENTINEL);
+
+        const nestedLeakError = captureLeakError({
+          headers: { Authorization: `Bearer ${CARD_SECRET}` },
+        });
+        expect(nestedLeakError?.message).toBe(
+          'secret leak detected in field "headers.Authorization"',
+        );
+        expect(nestedLeakError?.message).not.toContain(CARD_SECRET);
+        expect(nestedLeakError?.message).not.toContain(TOKEN_SENTINEL);
+      } finally {
+        for (const spy of renderSpies) {
+          spy.mockRestore();
+        }
+      }
     } finally {
       db2?.close();
       fs.rmSync(readyDir, { recursive: true, force: true });
