@@ -63,7 +63,7 @@ describe('PUT /api/decks/:id/operating-instructions (NOT-1408)', () => {
     const store = new TrustedSessionStore(db.getSqliteDatabase());
     const normalSession = store.createRuntimeSession({ deckId: boundDeck.id });
     const adminSession = store.createRuntimeSession({ deckId: boundDeck.id });
-    store.elevateSessionToAdmin(adminSession.sessionId);
+    store.markSessionStandingAdmin(adminSession.sessionId);
 
     const fastify = Fastify();
     fastify.decorate('db', db);

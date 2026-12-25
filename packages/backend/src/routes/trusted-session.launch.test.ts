@@ -220,12 +220,12 @@ describe('trusted-session launch routes (NOT-105)', () => {
     expect(response.json()).toMatchObject({ error_code: 'DECK_FIXED' });
   });
 
-  it('bind-workspace launch session: DECK_FIXED even after elevation without updateAssignment', async () => {
+  it('bind-workspace launch session: DECK_FIXED even for an admin session without updateAssignment', async () => {
     const { fastify, store, boundDeck, otherDeck } = await buildApp();
     const launch = store.createRuntimeSession({
       deckId: boundDeck.id,
     });
-    store.elevateSessionToAdmin(launch.sessionId);
+    store.markSessionStandingAdmin(launch.sessionId);
 
     const response = await fastify.inject({
       method: 'POST',
@@ -254,11 +254,16 @@ describe('trusted-session launch routes (NOT-105)', () => {
   });
 
   it('bind-workspace launch session: elevated updateAssignment switches deck', async () => {
-    const { fastify, store, boundDeck, otherDeck } = await buildApp();
+    const { fastify, store, db, boundDeck, otherDeck } = await buildApp();
     const launch = store.createRuntimeSession({
       deckId: boundDeck.id,
     });
-    store.elevateSessionToAdmin(launch.sessionId);
+    // Legacy row shape from before NOT-1441: a non-standing agent-admin
+    // session (elevation by approval no longer creates one; standing
+    // sessions are refused below). Modelled directly in SQL.
+    db.getSqliteDatabase()
+      .prepare(`UPDATE runtime_sessions SET mode = 'agent-admin' WHERE id = ?`)
+      .run(launch.sessionId);
 
     const response = await fastify.inject({
       method: 'POST',

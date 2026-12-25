@@ -385,7 +385,7 @@ describe('MCP launch-selected deck (NOT-105)', () => {
     const sessionId = await openSession(started.port, 1, deckHeaders);
     const runtime = store.findActiveRuntimeSessionByMcpSessionId(sessionId);
     expect(runtime).toBeTruthy();
-    store.elevateSessionToAdmin(runtime!.sessionId);
+    store.markSessionStandingAdmin(runtime!.sessionId);
 
     // Elevation is no longer a switching path: no rewrite, no binding change.
     const denied = await callToolMcpResult(

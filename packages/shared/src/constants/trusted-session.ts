@@ -19,9 +19,6 @@ export const RUNTIME_SESSION_LEASE_MS = 24 * 60 * 60 * 1000;
 /** Agent-admin inactivity lease (PRD C4). */
 export const ADMIN_MODE_LEASE_MS = 30 * 60 * 1000;
 
-/** Admin elevation challenge validity (PRD C4). */
-export const ADMIN_CHALLENGE_TTL_MS = 5 * 60 * 1000;
-
 /** Dashboard bootstrap nonce validity. */
 export const DASHBOARD_NONCE_TTL_MS = 2 * 60 * 1000;
 

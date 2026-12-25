@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
-  ADMIN_CHALLENGE_TTL_MS,
   ADMIN_MODE_LEASE_MS,
   DASHBOARD_SESSION_LEASE_MS,
   RUNTIME_SESSION_LEASE_MS,
@@ -37,14 +36,6 @@ export type SessionDeckOverride = {
   deckId: string;
   grantId: string | null;
   approvedAt: string;
-};
-
-export type AdminChallengeRow = {
-  id: string;
-  runtime_session_id: string;
-  consumed_at: string | null;
-  expires_at: string;
-  created_at: string;
 };
 
 export type DashboardSessionRow = {
@@ -449,6 +440,7 @@ export class TrustedSessionStore {
       .get();
     // NOT-107: shed legacy issuer tables (created by the deleted SQLite store).
     this.db.exec(`
+      DROP TABLE IF EXISTS admin_challenges;
       DROP TABLE IF EXISTS ea_audit_events;
       DROP TABLE IF EXISTS ea_authorities;
       DROP TABLE IF EXISTS ea_enrollments;
@@ -464,15 +456,6 @@ export class TrustedSessionStore {
         admin_expires_at TEXT,
         revoked_at TEXT,
         standing_admin INTEGER NOT NULL DEFAULT 0
-      );
-
-      CREATE TABLE IF NOT EXISTS admin_challenges (
-        id TEXT PRIMARY KEY,
-        runtime_session_id TEXT NOT NULL,
-        consumed_at TEXT,
-        expires_at TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (runtime_session_id) REFERENCES runtime_sessions (id)
       );
 
       CREATE TABLE IF NOT EXISTS dashboard_nonces (
@@ -1160,27 +1143,9 @@ export class TrustedSessionStore {
     return this.toRuntimeSession(this.getRuntimeSessionRow(sessionId)!);
   }
 
-  elevateSessionToAdmin(sessionId: string): RuntimeSession | null {
-    const row = this.getRuntimeSessionRow(sessionId);
-    if (!row || row.revoked_at || Date.parse(row.expires_at) <= Date.now()) {
-      return null;
-    }
-
-    const now = nowIso();
-    this.db
-      .prepare(
-        `UPDATE runtime_sessions
-         SET mode = 'agent-admin', admin_expires_at = ?, last_seen_at = ?, expires_at = ?
-         WHERE id = ?`,
-      )
-      .run(addMs(now, ADMIN_MODE_LEASE_MS), now, addMs(now, RUNTIME_SESSION_LEASE_MS), sessionId);
-
-    return this.toRuntimeSession(this.getRuntimeSessionRow(sessionId)!);
-  }
-
   /**
-   * NOT-703: grant standing deck-admin to a live launch session. Like
-   * {@link elevateSessionToAdmin} plus the `standing_admin` flag, so the
+   * NOT-703: grant standing deck-admin to a live launch session. Sets the
+   * `standing_admin` flag, so the
    * mode survives lease expiry for the rest of the session lifetime (until
    * {@link downgradeSessionToNormal}). Returns null when the row is gone,
    * revoked, or expired.
@@ -1262,82 +1227,6 @@ export class TrustedSessionStore {
       .prepare(`UPDATE runtime_sessions SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL`)
       .run(nowIso(), grantId);
     return result.changes;
-  }
-
-  createAdminChallenge(runtimeSessionId: string): AdminChallengeRow {
-    const id = prefixTrustedId('adm', randomUUID());
-    const createdAt = nowIso();
-    const expiresAt = addMs(createdAt, ADMIN_CHALLENGE_TTL_MS);
-
-    this.db
-      .prepare(
-        `INSERT INTO admin_challenges (id, runtime_session_id, expires_at, created_at)
-         VALUES (?, ?, ?, ?)`,
-      )
-      .run(id, runtimeSessionId, expiresAt, createdAt);
-
-    return {
-      id,
-      runtime_session_id: runtimeSessionId,
-      consumed_at: null,
-      expires_at: expiresAt,
-      created_at: createdAt,
-    };
-  }
-
-  consumeAdminChallenge(challengeId: string, runtimeSessionId: string): boolean {
-    const row = this.db
-      .prepare(
-        `SELECT id, runtime_session_id, consumed_at, expires_at, created_at
-         FROM admin_challenges WHERE id = ?`,
-      )
-      .get(challengeId) as AdminChallengeRow | undefined;
-
-    if (!row || row.runtime_session_id !== runtimeSessionId) {
-      return false;
-    }
-    if (row.consumed_at || Date.parse(row.expires_at) <= Date.now()) {
-      return false;
-    }
-
-    this.db
-      .prepare(`UPDATE admin_challenges SET consumed_at = ? WHERE id = ?`)
-      .run(nowIso(), challengeId);
-    return true;
-  }
-
-  listPendingAdminChallenges(): Array<{
-    challengeId: string;
-    runtimeSessionId: string;
-    deckId: string;
-    expiresAt: string;
-    createdAt: string;
-  }> {
-    const now = nowIso();
-    const rows = this.db
-      .prepare(
-        `SELECT ac.id, ac.runtime_session_id, ac.expires_at, ac.created_at, rs.deck_id
-         FROM admin_challenges ac
-         INNER JOIN runtime_sessions rs ON rs.id = ac.runtime_session_id
-         WHERE ac.consumed_at IS NULL
-           AND ac.expires_at > ?
-           AND rs.revoked_at IS NULL`,
-      )
-      .all(now) as Array<{
-      id: string;
-      runtime_session_id: string;
-      expires_at: string;
-      created_at: string;
-      deck_id: string;
-    }>;
-
-    return rows.map((row) => ({
-      challengeId: row.id,
-      runtimeSessionId: row.runtime_session_id,
-      deckId: row.deck_id,
-      expiresAt: row.expires_at,
-      createdAt: row.created_at,
-    }));
   }
 
   /**

@@ -208,7 +208,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('agent-admin can GET a non-bound deck by id (NOT-84 bind/switch resolve)', async () => {
     const { fastify, session, store, otherDeck } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'GET',
@@ -309,7 +309,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('C6: elevated agent also denied direct playbook mutation', async () => {
     const { fastify, session, store, playbook } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'PUT',
@@ -335,7 +335,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('NOT-703: agent-admin can GET /api/playbooks/collection', async () => {
     const { fastify, session, store, playbook } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'GET',
@@ -360,7 +360,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('NOT-703: agent-admin can GET /api/credentials/collection', async () => {
     const { fastify, session, store } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'GET',
@@ -381,7 +381,7 @@ describe('trusted session auth matrix (§8)', () => {
     expect(normalIds).toContain(serviceOnBound.id);
     expect(normalIds).not.toContain(serviceOffDeck.id);
 
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
     const elevated = await fastify.inject({ method: 'GET', url: '/api/services', headers });
     expect(elevated.statusCode).toBe(200);
     const elevatedIds = (elevated.json().data as Array<{ id: string }>).map((entry) => entry.id);

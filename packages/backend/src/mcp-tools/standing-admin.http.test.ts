@@ -264,7 +264,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const sessionRowId = runtimeSessionId(ctx, session.id);
     expect(sessionRowId).toBeTruthy();
     expect(ctx.store.isSessionStandingAdmin(sessionRowId!)).toBe(true);
-    expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
 
     // The unfiltered call reads the full collection — every segment, both
     // decks' cards — with no elevation request.
@@ -733,7 +732,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(runtimeMode(ctx, session.id)).toBe('agent-admin');
     const collection = await call(ctx, session, 'list_collection', {});
     expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
-    expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
   });
 
   // NOT-1439: one table for the connection-proof rule — a connection that

@@ -44,7 +44,7 @@ describe('grant-scoped deck switching (NOT-318)', () => {
     await fastify.ready();
     servers.push(fastify);
 
-    return { fastify, store, grants, audit, deckA, deckB, deckC };
+    return { fastify, store, db, grants, audit, deckA, deckB, deckC };
   }
 
   function sessionHeaders(sessionId: string): Record<string, string> {
@@ -155,14 +155,17 @@ describe('grant-scoped deck switching (NOT-318)', () => {
 
 
   it('an agent-admin grant session cannot bind-workspace outside its allowlist', async () => {
-    const { fastify, store, grants, deckA, deckB, deckC } = await buildApp();
+    const { fastify, store, db, grants, deckA, deckB, deckC } = await buildApp();
     const issued = grants.issueGrant({
       label: 'elevated',
       defaultDeck: deckA.id,
       allowedDecks: [deckA.id, deckB.id],
     });
     const session = store.createRuntimeSession({ deckId: deckA.id, grantId: issued.grant.id });
-    store.elevateSessionToAdmin(session.sessionId);
+    // Legacy non-standing agent-admin row (see trusted-session.launch.test.ts).
+    db.getSqliteDatabase()
+      .prepare(`UPDATE runtime_sessions SET mode = 'agent-admin' WHERE id = ?`)
+      .run(session.sessionId);
 
     const outside = await fastify.inject({
       method: 'POST',
