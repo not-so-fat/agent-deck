@@ -35,6 +35,7 @@ import {
   openSession,
   postInitialize,
   startMcpServer,
+  withTestAdminSecret,
 } from './test-harness';
 import { UNASSIGNED_DECK_MESSAGE } from '../mcp-unassigned';
 
@@ -331,6 +332,9 @@ describe('MCP launch-selected deck (NOT-105)', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': sessionId!,
+        // NOT-1440: an unassigned session re-proves the admin secret on
+        // every follow-up, like any bearer-free session.
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({
         jsonrpc: '2.0',

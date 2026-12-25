@@ -187,6 +187,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
       headers: {
         'mcp-session-id': sessionId!,
         Accept: 'text/event-stream',
+        ...withTestAdminSecret(),
       },
     });
 
@@ -233,7 +234,11 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
       const sessionId = initialized[0].headers.get('mcp-session-id')!;
       const stream = await fetch(`http://127.0.0.1:${limitedPort}/mcp`, {
         method: 'GET',
-        headers: { 'mcp-session-id': sessionId, Accept: 'text/event-stream' },
+        headers: {
+          'mcp-session-id': sessionId,
+          Accept: 'text/event-stream',
+          ...withTestAdminSecret(),
+        },
       });
       expect(stream.status).toBe(200);
 
@@ -632,6 +637,8 @@ async function callTool(port: number, sessionId: string, name: string, args: unk
       'Content-Type': 'application/json',
       Accept: MCP_ACCEPT,
       'mcp-session-id': sessionId,
+      // NOT-1440: follow-ups re-prove the admin secret on every request.
+      ...withTestAdminSecret(),
     },
     body: JSON.stringify({
       jsonrpc: '2.0',

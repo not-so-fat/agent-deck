@@ -34,6 +34,7 @@ import {
   openSession,
   postInitialize,
   startMcpServer,
+  withTestAdminSecret,
 } from './test-harness';
 
 describe('MCP human-approved deck assignment (NOT-597)', () => {
@@ -190,6 +191,9 @@ describe('MCP human-approved deck assignment (NOT-597)', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': sessionId,
+        // NOT-1440: an unassigned session re-proves the admin secret on
+        // every follow-up, like any bearer-free session.
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/list', params: {} }),
     });
