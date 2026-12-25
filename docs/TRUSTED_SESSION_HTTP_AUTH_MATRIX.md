@@ -63,6 +63,19 @@ MCP admin key tools (NOT-1428) are not HTTP routes: `issue_key`, `revoke_key`, a
 
 NOT-1435: a key (client grant, `adg_…`) carries a **label and a deck list only** — no run capabilities. `POST /api/agent-grants` takes `label`, `defaultDeck`, `allowedDecks` and `expiresAt` only; a body carrying `runsEnabled` or `finalizationEnabled` answers 400 (`… is no longer supported`) and mints nothing, and neither the create answer nor `GET /api/agent-grants` contains either field. `PUT /api/agent-grants/:id/capabilities` is gone: it answers 404 and the route-policy registry has no row for it. The store toggles and the `grant.runs_enabled` / `grant.runs_disabled` / `grant.finalization_enabled` / `grant.finalization_disabled` audit events are removed with it; any retired columns in an existing database stay in place unread. The dashboard Grants page shows no run capability controls in hosted or local mode.
 
+## Connection proof (NOT-1439)
+
+A connection proves itself one of two ways: the **admin secret** (`x-agent-deck-standing-admin` header on `/mcp`, or an admin-secret Bearer on HTTP routes) makes an admin session, and a **key** (client grant, `adg_…`) makes a normal session on the decks the key lists. A connection showing **neither** is refused. On `/mcp` initialize the refusal is the uniform bad-key 401 envelope (`WWW-Authenticate: Bearer`, `GRANT_REQUIRED` code) with the message naming the fix — connect with the admin secret (run `agent-deck setup`) or with a key — and no session is created, in every deck-resolution path (named deck, folder pin, default deck, or no deck at all; the explain-only unassigned session is reachable only with the admin secret). A key plus the admin secret is a key session; the secret is ignored. `AGENT_DECK_MCP_REQUIRE_BEARER=1` still refuses a secret-only connection even with the admin secret.
+
+| Route | Policy | Admin secret | Key (`adg_…`) | Neither |
+| --- | --- | --- | --- | --- |
+| `/mcp` initialize (not an HTTP policy route; enforced in `mcp-server.ts`) | — | 200, standing `agent-admin` session | 200, normal session on the key's decks (403 outside them) | 401 uniform envelope, no session |
+| `POST /api/trusted-session/mcp/connect-deck` | `requireTrustedWriter` | 200 (creates the session; body `standingAdminSecret` marks standing admin on bearer-free binds) | via `/mcp` only (the MCP server sends the box secret it read itself) | 403 `DASHBOARD_REQUIRED`, no session created — with or without a body `grantId` |
+| `GET /api/launch/decks` | `requireAgentGrantOrDashboard` | 200, every deck | 200, only the key's decks | 401 `GRANT_REQUIRED` |
+| `GET /api/launch/decks/:id/playbooks` | `requireAgentGrantOrDashboard` | 200 | 200 on the key's decks, 403 `RESOURCE_OUT_OF_SCOPE` elsewhere | 401 `GRANT_REQUIRED` |
+
+Session recovery from a stale session id follows the same rule: a bearer-free recovery requires the correct admin secret — even when no deck would resolve (the NOT-101 404, which echoes the session id plus instance metadata, is only for proved callers whose session cannot be recovered) — and a key recovery recovers only its own grant's deck. The admin secret is **not** re-checked on later requests of a live session. On the launch routes a presented key resolves before the standing-admin header, so a key plus the admin secret lists only the key's decks there too.
+
 ## CSRF and hosted same-origin
 
 | Control | Applies to | Behavior | Tests |
@@ -84,6 +97,7 @@ NOT-1435: a key (client grant, `adg_…`) carries a **label and a deck list only
 | Collection warnings internal fault → 5xx | `client-scope.test.ts` — `clientScopeFailureResponse`; `auth-matrix.test.ts` — decks 5xx |
 | Principal-aware client scope | `client-scope.test.ts` — NOT-773 |
 | Policy registry enumeration | `route-policy-registry.test.ts` |
+| Connection proof (NOT-1439): `/mcp` table, connect-deck policy, launch proof | `standing-admin.http.test.ts` — `NOT-1439: connection proof table`; `trusted-session.launch.test.ts` — `NOT-1439: connect-deck without the admin secret…`; `route-policy-registry.test.ts` — `NOT-1439`; `launch.test.ts` — `NOT-1439` cases |
 | Legacy execution routes | `agent-runs.test.ts` covers the retirement response and authorization boundaries. |
 | Elevation approve cookie path | `auth-matrix.test.ts` — `elevation request → dashboard approve → deck creation succeeds` |
 | Elevation approve without dashboard | `trusted-session.launch.test.ts` — `approval fails explicitly without a dashboard session` |

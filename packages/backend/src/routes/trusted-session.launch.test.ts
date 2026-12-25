@@ -14,14 +14,26 @@ import { dashboardAuthHeaders } from '../test/auth-fixtures';
 
 describe('trusted-session launch routes (NOT-105)', () => {
   const servers: Array<Awaited<ReturnType<typeof Fastify>>> = [];
+  // NOT-1439: connect-deck requires the admin secret (requireTrustedWriter);
+  // every direct inject below sends it as a Bearer, as /mcp does.
+  const CONNECT_SECRET = 'not703-standing-admin-test-secret-0123456789';
+  let savedConnectSecret: string | undefined;
 
   afterEach(async () => {
     while (servers.length) {
       await servers.pop()?.close();
     }
+    if (savedConnectSecret === undefined) {
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
+    } else {
+      process.env.AGENT_DECK_ADMIN_SECRET = savedConnectSecret;
+    }
+    savedConnectSecret = undefined;
   });
 
   async function buildApp() {
+    savedConnectSecret ??= process.env.AGENT_DECK_ADMIN_SECRET;
+    process.env.AGENT_DECK_ADMIN_SECRET = CONNECT_SECRET;
     const db = new DatabaseManager(':memory:');
     const boundDeck = await db.createDeck({ name: 'bound' });
     const otherDeck = await db.createDeck({ name: 'other' });
@@ -45,6 +57,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
     const response = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: boundDeck.id },
     });
     expect(response.statusCode).toBe(200);
@@ -64,6 +77,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
     const response = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: '00000000-0000-4000-8000-000000000099' },
     });
     expect(response.statusCode).toBe(404);
@@ -80,6 +94,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
     const unknownName = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: 'no-such-deck' },
     });
     expect(unknownName.statusCode).toBe(404);
@@ -90,6 +105,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
     const ambiguous = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: 'bound' },
     });
     expect(ambiguous.statusCode).toBe(404);
@@ -101,11 +117,13 @@ describe('trusted-session launch routes (NOT-105)', () => {
     const first = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: boundDeck.id, mcpSessionId: 'mcp-reuse' },
     });
     const second = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: boundDeck.id, mcpSessionId: 'mcp-reuse' },
     });
     expect(first.statusCode).toBe(200);
@@ -118,6 +136,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
     const byName = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: 'bound', mcpSessionId: 'mcp-reuse' },
     });
     expect(byName.statusCode).toBe(200);
@@ -130,16 +149,41 @@ describe('trusted-session launch routes (NOT-105)', () => {
     await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: boundDeck.id, mcpSessionId: 'mcp-deck-fixed' },
     });
 
     const response = await fastify.inject({
       method: 'POST',
       url: '/api/trusted-session/mcp/connect-deck',
+      headers: { authorization: `Bearer ${CONNECT_SECRET}` },
       payload: { deckId: otherDeck.id, mcpSessionId: 'mcp-deck-fixed' },
     });
     expect(response.statusCode).toBe(401);
     expect(response.json()).toMatchObject({ error_code: 'GRANT_REQUIRED' });
+  });
+
+  it('NOT-1439: connect-deck without the admin secret creates no session, with or without grantId', async () => {
+    const { fastify, db, boundDeck } = await buildApp();
+    const rowCount = () =>
+      (db.getSqliteDatabase().prepare('SELECT COUNT(*) AS n FROM runtime_sessions').get() as { n: number }).n;
+    const before = rowCount();
+    for (const payload of [
+      { deckId: boundDeck.id, mcpSessionId: 'mcp-no-proof' },
+      { deckId: boundDeck.id, mcpSessionId: 'mcp-no-proof-grant', grantId: 'ag_test00000000000000000000000001' },
+    ]) {
+      const response = await fastify.inject({
+        method: 'POST',
+        url: '/api/trusted-session/mcp/connect-deck',
+        payload,
+      });
+      expect(response.statusCode).toBe(403);
+      expect(response.json()).toMatchObject({ error_code: 'DASHBOARD_REQUIRED' });
+    }
+    expect(rowCount()).toBe(before);
+    expect(resolveRoutePolicy('POST', '/api/trusted-session/mcp/connect-deck')).toBe(
+      'requireTrustedWriter',
+    );
   });
 
   it('bind-workspace launch session: same deck any path succeeds with deckFixed', async () => {
@@ -276,6 +320,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
         const response = await fastify.inject({
           method: 'POST',
           url: '/api/trusted-session/mcp/connect-deck',
+          headers: { authorization: `Bearer ${ADMIN_SECRET}` },
           payload: {
             deckId: boundDeck.id,
             mcpSessionId: 'mcp-standing-ok',
@@ -303,6 +348,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
         const response = await fastify.inject({
           method: 'POST',
           url: '/api/trusted-session/mcp/connect-deck',
+          headers: { authorization: `Bearer ${ADMIN_SECRET}` },
           payload: {
             deckId: boundDeck.id,
             mcpSessionId: 'mcp-standing-wrong',
@@ -330,6 +376,7 @@ describe('trusted-session launch routes (NOT-105)', () => {
         const response = await fastify.inject({
           method: 'POST',
           url: '/api/trusted-session/mcp/connect-deck',
+          headers: { authorization: `Bearer ${ADMIN_SECRET}` },
           payload: {
             deckId: boundDeck.id,
             mcpSessionId: 'mcp-standing-grant',

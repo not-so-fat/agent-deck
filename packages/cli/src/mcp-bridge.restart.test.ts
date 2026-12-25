@@ -8,9 +8,13 @@
  * the bridge never has to do anything.
  */
 import { PassThrough } from 'node:stream';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import path from 'node:path';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+
+import { AGENT_DECK_STANDING_ADMIN_HEADER } from '@agent-deck/shared';
 
 import { AgentDeckMCPServer } from '../../backend/src/mcp-server';
 import { McpStdioHttpBridge } from './mcp-bridge';
@@ -25,6 +29,35 @@ type JsonRpcMessage = {
 
 /** Backend URL that refuses connections — deck lookups are not under test here. */
 const UNREACHABLE_BACKEND = 'http://127.0.0.1:1';
+
+/**
+ * NOT-1439: a bearer-free connection must prove the box admin secret.
+ * Seed the suite-home secret file deterministically — the bridge and
+ * the in-process server both read it from `$AGENT_DECK_HOME` — instead
+ * of relying on another test file having created it first (file
+ * execution order). An existing file wins and is returned as-is,
+ * matching `suiteAdminSecret` in setup.test.ts.
+ */
+function suiteAdminSecret(): string {
+  const home = process.env.AGENT_DECK_HOME;
+  if (!home) {
+    return '';
+  }
+  const secretPath = path.join(home, 'admin-secret');
+  try {
+    fs.writeFileSync(secretPath, 'not1439-restart-test-admin-secret-0123456789ab\n', {
+      flag: 'wx',
+      mode: 0o600,
+    });
+  } catch {
+    // another run created it first — read below
+  }
+  try {
+    return fs.readFileSync(secretPath, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
 
 async function findFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -143,6 +176,9 @@ describe('MCP bridge survives a server restart', () => {
   beforeAll(() => {
     // The bridge sends no launch-deck header; the deck launch path is tested elsewhere.
     process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER = '1';
+    // NOT-1439: prove the admin secret (seeded suite-home file) so the
+    // bridge's bearer-free initialize is an admin session, not a 401.
+    suiteAdminSecret();
   });
 
   afterEach(async () => {
@@ -232,13 +268,17 @@ describe('MCP bridge survives a server restart', () => {
     });
 
     // Exactly what a wedged supergateway does: keep POSTing a session id from a
-    // process that is gone, and never re-initialize.
+    // process that is gone, and never re-initialize. NOT-1439: the caller
+    // still proves the admin secret — the 404/unresolved-tally path is for
+    // proved callers; no proof at all gets the uniform 401 (covered by the
+    // backend standing-admin proof table).
     const response = await fetch(`http://127.0.0.1:${wedgedPort}/mcp`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
         'mcp-session-id': 'session-from-a-previous-process',
+        [AGENT_DECK_STANDING_ADMIN_HEADER]: suiteAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
     });
@@ -352,6 +392,8 @@ describe('MCP bridge session lifecycle over real HTTP (NOT-191)', () => {
 
   beforeAll(() => {
     process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER = '1';
+    // NOT-1439: prove the admin secret (seeded suite-home file), as above.
+    suiteAdminSecret();
   });
 
   afterEach(async () => {

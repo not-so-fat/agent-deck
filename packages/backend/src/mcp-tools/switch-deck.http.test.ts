@@ -169,6 +169,10 @@ describe('MCP request-only switch_deck (NOT-209)', () => {
 
     const headersA = { [AGENT_DECK_DECK_ID_HEADER]: deckA.id };
     const sessionId = await openSession(started.port, 1, headersA);
+    // NOT-1439: the connection proved the admin secret (standing-admin,
+    // which lists every deck); exit to the normal mode this case asserts.
+    const exited = await callToolMcpResult(started.port, sessionId, 'exit_admin_mode', {}, 90, headersA);
+    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
 
     const requested = await callToolMcpResult(
       started.port,

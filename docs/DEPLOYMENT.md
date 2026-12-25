@@ -40,6 +40,18 @@ The image fixes `AGENT_DECK_HOME=/data`. The MCP role additionally uses
 `AGENT_DECK_BACKEND_URL=http://backend:8000`; that control hop is service-network-only and
 must not be routed over the public internet.
 
+Connection proof (NOT-1439, breaking on upgrade): an `/mcp` initialize without a key
+must present the admin secret (`x-agent-deck-standing-admin` header) or it is refused
+with the uniform 401 and no session — in hosted mode `AGENT_DECK_MCP_REQUIRE_BEARER=1`
+still refuses secret-only connections, so hosted clients connect with a key. Both roles
+share `/data`, so the MCP role reads the same `admin-secret` file the backend verifies
+with, and sends that secret to `POST /api/trusted-session/mcp/connect-deck` (now
+`requireTrustedWriter`) when it creates a session. `GET /api/launch/decks` and
+`/api/launch/decks/:id/playbooks` likewise require the admin secret (every deck) or a
+key (only its decks). Upgrade step for existing clients: re-run `agent-deck setup`
+(and `agent-deck use <deck>` in pinned folders) so entries present the secret, issue a
+key for key-only clients, then reload MCP in the host; headerless entries now get 401.
+
 ## Host-local service selection (`host-services.json`, NOT-1114)
 
 The service and deck cards in `/data/services` and `/data/decks` are shared across hosts

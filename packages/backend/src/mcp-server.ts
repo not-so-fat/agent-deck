@@ -58,6 +58,7 @@ import {
 import { RequestLimiter } from './auth/request-limiter';
 import { AuditStore, auditDeckTarget, type AuditActor } from './audit/store';
 import { TrustedSessionStore } from './trusted-session/store';
+import { readAdminSecretSync, verifyAdminSecret } from './trusted-session/admin-secret';
 import { validateAssignmentWorkspace } from './deck-assignment-validation';
 
 function readWorkspaceRootHeader(req: Request): string | undefined {
@@ -176,6 +177,30 @@ function readStandingAdminSecretHeader(req: Request): string | undefined {
 function standingAdminSecretField(req: Request): { standingAdminSecret: string } | Record<string, never> {
   const secret = readStandingAdminSecretHeader(req);
   return secret ? { standingAdminSecret: secret } : {};
+}
+
+/**
+ * NOT-1439: the 401 message for a connection showing neither a key nor
+ * the admin secret. Same envelope as a bad key (`sendGrantRequired`)
+ * apart from this text, which names the fix in Deck's terms.
+ */
+export const NO_PROOF_MESSAGE =
+  'GRANT_REQUIRED: connect with the admin secret (run `agent-deck setup`) or with a key';
+
+/**
+ * NOT-1439: whether this request presents the box's admin secret in the
+ * standing-admin header. Verified locally against the same env/file
+ * secret the backend verifies with — the MCP server and the backend run
+ * on the same box and share that secret — in constant time. A missing
+ * secret on the box proves nothing, so the answer is false.
+ */
+function hasCorrectStandingAdmin(req: Request): boolean {
+  const presented = readStandingAdminSecretHeader(req);
+  if (!presented) {
+    return false;
+  }
+  const expected = readAdminSecretSync();
+  return Boolean(expected && verifyAdminSecret(presented, expected));
 }
 
 /**
@@ -2155,7 +2180,13 @@ export class AgentDeckMCPServer {
       const principal = this.authenticateGrant(bearer);
       return principal ? `grant:${principal.grantId}` : null;
     }
-    return isBearerGrantRequired() ? null : 'local';
+    if (isBearerGrantRequired()) {
+      return null;
+    }
+    // NOT-1439: the bearer-free (`local`) owner now requires the correct
+    // admin secret, matching the initialize/recovery proof rule — an
+    // alias installed under proof is only served to a caller showing it.
+    return hasCorrectStandingAdmin(req) ? 'local' : null;
   }
 
   /**
@@ -2256,6 +2287,31 @@ export class AgentDeckMCPServer {
   }
 
   /**
+   * NOT-1439: the 401 for a connection showing neither a key nor the
+   * admin secret. Byte-identical headers and body shape to
+   * {@link sendGrantRequired} apart from the message text naming the fix.
+   */
+  private sendNoProof(res: Response): void {
+    res.status(401).set('WWW-Authenticate', 'Bearer').json({
+      jsonrpc: '2.0',
+      error: { code: -32001, message: NO_PROOF_MESSAGE },
+      id: null,
+    });
+  }
+
+  /**
+   * NOT-1439: the Authorization header for backend `connect-deck` calls.
+   * That route requires the admin secret (`requireTrustedWriter`), and
+   * this server is its caller: bearer-free binds send the secret the
+   * client presented, key sessions send the box secret read locally.
+   * Never logged or echoed.
+   */
+  private connectDeckHeaders(secret: string | undefined): Record<string, string> {
+    const bearer = secret ?? readAdminSecretSync();
+    return bearer ? { authorization: `Bearer ${bearer}` } : {};
+  }
+
+  /**
    * NOT-318: authenticated but outside the grant allowlist. Only reachable
    * post-auth, so it oracles the allowlist solely to the already-
    * authenticated owner. Transport kept.
@@ -2289,7 +2345,13 @@ export class AgentDeckMCPServer {
   ): Promise<void> {
     const response = await fetch(`${this.backendUrl}/api/trusted-session/mcp/connect-deck`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        // NOT-1439: connect-deck requires the admin secret; a key session
+        // sends the box secret this server read itself (never the key).
+        ...this.connectDeckHeaders(undefined),
+      },
       body: JSON.stringify({
         deckId,
         mcpSessionId: sessionId,
@@ -2470,7 +2532,12 @@ export class AgentDeckMCPServer {
     const executionWorkspace = this.readLaunchExecutionWorkspace(req);
     const response = await fetch(`${this.backendUrl}/api/trusted-session/mcp/connect-deck`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        // NOT-1439: connect-deck requires the admin secret this client presented.
+        ...this.connectDeckHeaders(readStandingAdminSecretHeader(req)),
+      },
       body: JSON.stringify({
         deckId,
         mcpSessionId: sessionId,
@@ -2525,7 +2592,15 @@ export class AgentDeckMCPServer {
     const executionWorkspace = principal ? undefined : this.readLaunchExecutionWorkspace(req);
     const response = await fetch(`${this.backendUrl}/api/trusted-session/mcp/connect-deck`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        // NOT-1439: grant recovery sends the box secret read locally;
+        // bearer-free recovery sends the presented secret.
+        ...this.connectDeckHeaders(
+          principal ? undefined : readStandingAdminSecretHeader(req),
+        ),
+      },
       body: JSON.stringify({
         mcpSessionId: sessionId,
         recoverFromMcpSessionId: presentedSessionId,
@@ -3159,6 +3234,21 @@ export class AgentDeckMCPServer {
       // (observed: Cursor, Muse) are served on a recovered session instead.
       // Anything recovery refuses keeps the NOT-101 404 below.
       if (sessionIdHeader) {
+        // NOT-1439: recovery from a stale id follows the initialize rule
+        // for bearer-free callers — no key and no correct admin secret
+        // is the uniform 401, whether or not the request would resolve
+        // a deck (header, folder pin, or default). The NOT-101 404 below
+        // (which echoes the session id plus instance metadata) is only
+        // for proved callers whose session cannot be recovered. Bearer
+        // callers keep the grant recovery paths.
+        if (
+          !readBearerToken(req) &&
+          !bearerRequired &&
+          !hasCorrectStandingAdmin(req)
+        ) {
+          this.sendNoProof(res);
+          return;
+        }
         if (await this.tryRecoverStaleSession(req, res, sessionIdHeader)) {
           return;
         }
@@ -3187,6 +3277,17 @@ export class AgentDeckMCPServer {
     }
     if (bearerRequired) {
       this.sendGrantRequired(res);
+      return;
+    }
+
+    // NOT-1439: a bearer-free initialize must prove the admin secret —
+    // in every deck-resolution path (named deck, folder pin, default
+    // deck, or no deck at all). Missing or wrong proof is the uniform
+    // 401 (bad-key shape, fix named in the message), no session id, and
+    // nothing stored: this runs before any backend bind or session
+    // record. A correct secret keeps today's standing-admin bind.
+    if (!hasCorrectStandingAdmin(req)) {
+      this.sendNoProof(res);
       return;
     }
 
@@ -3426,6 +3527,15 @@ export class AgentDeckMCPServer {
 
     let recoveredDeck: string;
     if (overrideDeck) {
+      // NOT-1439: an approved-deck recovery is a new session bind, so it
+      // follows the initialize proof rule even when the request carries
+      // no deck-resolving header for the call-site gate to see.
+      if (!hasCorrectStandingAdmin(req)) {
+        await this.disconnectTrustedSession(freshSessionId, req).catch(() => {});
+        this.sessionBinding.clearSession(freshSessionId);
+        this.sendNoProof(res);
+        return true;
+      }
       recoveredDeck = overrideDeck;
     } else {
       const { launchDeck, manifestDeck, defaultDeck, effectiveDeck } = this.resolveHeaderDeck(req);

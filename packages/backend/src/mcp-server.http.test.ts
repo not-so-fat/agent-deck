@@ -35,6 +35,7 @@ import {
   installStrictConsoleCapture,
   openSession,
   startMcpServer,
+  withTestAdminSecret,
 } from './mcp-tools/test-harness';
 import { AuditStore } from './audit/store';
 import { ClientGrantStore } from './auth/client-grants';
@@ -101,6 +102,8 @@ async function postInitialize(port: number, id = 1) {
     headers: {
       'Content-Type': 'application/json',
       Accept: MCP_ACCEPT,
+      // NOT-1439: bearer-free initializes prove the test admin secret.
+      ...withTestAdminSecret(),
     },
     body: JSON.stringify(initializePayload(id)),
   });
@@ -113,6 +116,7 @@ async function listTools(port: number, sessionId: string, id: number) {
       'Content-Type': 'application/json',
       Accept: MCP_ACCEPT,
       'mcp-session-id': sessionId,
+      ...withTestAdminSecret(),
     },
     body: JSON.stringify({
       jsonrpc: '2.0',
@@ -310,6 +314,9 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': 'session-from-a-previous-process',
+        // NOT-1439: proved (admin secret) but unresolvable — the NOT-101
+        // 404 signal is for proved callers; no proof gets the uniform 401.
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 60, method: 'tools/list', params: {} }),
     });
@@ -341,6 +348,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': 'stale-but-re-initializing',
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify(initializePayload(61)),
     });
@@ -358,6 +366,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': 'another-orphan',
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 70, method: 'tools/list', params: {} }),
     });
@@ -381,6 +390,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': lost,
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 80, method: 'tools/list', params: {} }),
     });
@@ -411,6 +421,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'x-agent-deck-recovered-session': lost,
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify(initializePayload(82)),
     });
@@ -434,6 +445,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
           'Content-Type': 'application/json',
           Accept: MCP_ACCEPT,
           'mcp-session-id': lost,
+          ...withTestAdminSecret(),
         },
         body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list', params: {} }),
       });
@@ -447,6 +459,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'x-agent-deck-recovered-session': lost,
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify(initializePayload(101)),
     });
@@ -486,6 +499,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': sessionId,
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 91, method: 'tools/list', params: {} }),
     });
@@ -694,7 +708,7 @@ describe('session badge flow (stub backend)', () => {
       lastTouchAtMs: Map<string, number>;
       lastClientActivityAtMs: Map<string, number>;
     };
-    const deckHeaders = { [AGENT_DECK_DECK_ID_HEADER]: STUB_DECK_ID };
+    const deckHeaders = withTestAdminSecret({ [AGENT_DECK_DECK_ID_HEADER]: STUB_DECK_ID });
     const init = await fetch(`http://127.0.0.1:${badgePort}/mcp`, {
       method: 'POST',
       headers: {
@@ -967,6 +981,7 @@ describe('live-display keep-alive (NOT-309)', () => {
           'Content-Type': 'application/json',
           Accept: MCP_ACCEPT,
           [AGENT_DECK_BRIDGE_LIVENESS_HEADER]: AGENT_DECK_BRIDGE_LIVENESS_V1,
+          ...withTestAdminSecret(),
         },
         body: JSON.stringify(initializePayload(320)),
       });
@@ -1609,6 +1624,10 @@ describe('pinned playbook version over MCP (NOT-537)', () => {
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    // Session recovery/initialize registers live-display; without the
+    // registry every registration 403s ("Cannot read properties of
+    // undefined (reading 'upsert')") and spams stderr under the flood.
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
@@ -1639,10 +1658,10 @@ describe('pinned playbook version over MCP (NOT-537)', () => {
   }
 
   function headersFor(deckId: string, pin?: string) {
-    return {
+    return withTestAdminSecret({
       [AGENT_DECK_DECK_ID_HEADER]: deckId,
       ...(pin ? { [AGENT_DECK_PLAYBOOK_PIN_HEADER]: pin } : {}),
-    };
+    });
   }
 
   it('returns the pinned version in a pinned session and the live body otherwise', async () => {
@@ -1904,6 +1923,10 @@ describe('folder-assignment deck binding (NOT-562)', () => {
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    // Session recovery/initialize registers live-display; without the
+    // registry every registration 403s ("Cannot read properties of
+    // undefined (reading 'upsert')") and spams stderr under the flood.
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
@@ -1956,10 +1979,10 @@ describe('folder-assignment deck binding (NOT-562)', () => {
   }
 
   function workspaceHeaders(dir: string, deckId?: string): Record<string, string> {
-    return {
+    return withTestAdminSecret({
       [AGENT_DECK_WORKSPACE_HEADER]: dir,
       ...(deckId ? { [AGENT_DECK_DECK_ID_HEADER]: deckId } : {}),
-    };
+    });
   }
 
   async function postInitializeWithHeaders(
@@ -1972,7 +1995,7 @@ describe('folder-assignment deck binding (NOT-562)', () => {
       headers: {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
-        ...headers,
+        ...withTestAdminSecret(headers),
       },
       body: JSON.stringify(initializePayload(id)),
     });
@@ -1990,7 +2013,7 @@ describe('folder-assignment deck binding (NOT-562)', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': sessionId,
-        ...headers,
+        ...withTestAdminSecret(headers),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list', params: {} }),
     });
@@ -2277,6 +2300,10 @@ describe('stale session recovery (NOT-569)', () => {
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    // Session recovery/initialize registers live-display; without the
+    // registry every registration 403s ("Cannot read properties of
+    // undefined (reading 'upsert')") and spams stderr under the flood.
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
@@ -2329,10 +2356,10 @@ describe('stale session recovery (NOT-569)', () => {
   }
 
   function workspaceHeaders(dir: string, deckId?: string): Record<string, string> {
-    return {
+    return withTestAdminSecret({
       [AGENT_DECK_WORKSPACE_HEADER]: dir,
       ...(deckId ? { [AGENT_DECK_DECK_ID_HEADER]: deckId } : {}),
-    };
+    });
   }
 
   type RawMcpResponse = {
@@ -2352,7 +2379,7 @@ describe('stale session recovery (NOT-569)', () => {
       headers: {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
-        ...headers,
+        ...withTestAdminSecret(headers),
       },
       body: JSON.stringify(payload),
     });
@@ -3255,11 +3282,34 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
   async function postMcp(port: number, payload: unknown, headers: Record<string, string>) {
     const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...withTestAdminSecret(headers) },
       body: JSON.stringify(payload),
     });
     const body = (await response.json().catch(() => null)) as any;
     return { status: response.status, sessionHeader: response.headers.get('mcp-session-id'), body };
+  }
+
+  // NOT-1439: a bearer-free connection proves the admin secret and lands
+  // standing-admin; these idle-expiry cases exercise the normal-mode
+  // header-rebind path, reached here by downgrading the runtime session
+  // in the store (the exit_admin_mode tool would itself protect the
+  // session from the short sweep) and refreshing the MCP binding mode.
+  async function openNormalSession(
+    store: TrustedSessionStore,
+    port: number,
+    id: number,
+    headers: Record<string, string>,
+  ): Promise<string> {
+    const sessionId = await openSession(port, id, headers);
+    const runtime = store.findActiveRuntimeSessionByMcpSessionId(sessionId);
+    expect(runtime).toBeTruthy();
+    store.downgradeSessionToNormal(runtime!.sessionId);
+    const refreshed = await postMcp(port, getBindingCall(id + 9000), {
+      'mcp-session-id': sessionId,
+      ...headers,
+    });
+    expect(refreshed.status).toBe(200);
+    return sessionId;
   }
 
   function binding(body: any): Record<string, unknown> {
@@ -3285,7 +3335,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     // The folder pins alpha; this session was launched on beta by header.
     const workspace = makeWorkspace({ deckId: deckA.id, deckName: deckA.name });
     const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
-    const sessionId = await openSession(port, 1, headers);
+    const sessionId = await openNormalSession(ctx.store, port, 1, headers);
     const before = binding((await postMcp(port, getBindingCall(2), { 'mcp-session-id': sessionId, ...headers })).body);
     expect(before.effective_deck_id).toBe(deckB.id);
     const originalRuntime = store.findActiveRuntimeSessionByMcpSessionId(sessionId)?.sessionId;
@@ -3304,10 +3354,12 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     expect(after.effective_deck_name).toBe('beta');
     expect(after.workspaceRoot).toBe(before.workspaceRoot);
     // Run ownership is deck + workspace, so it carries over; the replacement
-    // runtime session is fresh and starts in normal mode (nothing revived).
+    // runtime session is fresh (NOT-1439: it re-proves the admin secret the
+    // client presents, so it starts standing-admin rather than reviving the
+    // exited normal mode).
     const liveId = [...(internals.recoveredSessionAlias.get(sessionId)?.values() ?? [])][0];
     expect(liveId).toBeTruthy();
-    expect(internals.sessionBinding.getMode(liveId!)).toBe('normal');
+    expect(internals.sessionBinding.getMode(liveId!)).toBe('agent-admin');
     expect(internals.sessionBinding.getRuntimeSessionId(liveId!)).not.toBe(originalRuntime);
 
     // Later calls keep the same binding through the alias.
@@ -3321,7 +3373,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     const { deckA, deckB, port } = ctx;
     const workspace = makeWorkspace({ deckId: deckA.id, deckName: deckA.name });
     const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
-    const sessionId = await openSession(port, 1, headers);
+    const sessionId = await openNormalSession(ctx.store, port, 1, headers);
     // A user default deck exists too — it must never be used for this id.
     await setDefaultDeck(ctx.backendUrl, ctx.store, deckA.id);
     const headerlessProbe = await openSession(port, 30);
@@ -3365,7 +3417,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     const { backendUrl, deckA, deckB, port, internals, store } = ctx;
     const workspace = makeWorkspace({ deckId: deckA.id, deckName: deckA.name });
     const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
-    const sessionId = await openSession(port, 1, headers);
+    const sessionId = await openNormalSession(ctx.store, port, 1, headers);
     await setDefaultDeck(backendUrl, store, deckA.id);
 
     await expireAfter(ctx, 2 * HOUR_MS);
@@ -3416,7 +3468,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
   it('fails closed after both the idle binding and recent close records roll over', async () => {
     const ctx = await setup();
     const { port, deckA, deckB, internals } = ctx;
-    const id = await openSession(port, 1, { [AGENT_DECK_DECK_ID_HEADER]: deckA.id });
+    const id = await openNormalSession(ctx.store, port, 1, { [AGENT_DECK_DECK_ID_HEADER]: deckA.id });
     await expireAfter(ctx, 2 * HOUR_MS);
     for (let i = 0; i < 10_001; i++) {
       internals.rememberIdleExpired(`idle-${i}`, { deckId: deckA.id, workspaceRoot: undefined });
@@ -3436,7 +3488,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     const ctx = await setup();
     const { backendUrl, deckA, deckB, port, internals, store } = ctx;
     const headers = { [AGENT_DECK_DECK_ID_HEADER]: deckA.id };
-    const sessionId = await openSession(port, 1, headers);
+    const sessionId = await openNormalSession(ctx.store, port, 1, headers);
     await expireAfter(ctx, 2 * HOUR_MS);
     const resumed = await postMcp(port, getBindingCall(2), { 'mcp-session-id': sessionId, ...headers });
     expect(resumed.status).toBe(200);
@@ -3464,7 +3516,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
 
     for (let i = 0; i < 10_001; i++) {
       internals.rememberIdleExpired(`idle-${i}`, { deckId: deckB.id, workspaceRoot: undefined });
-      if (i < 201) internals.rememberRecoveryAlias({ headers: {} }, `restart-${i}`, `live-${i}`);
+      if (i < 201) internals.rememberRecoveryAlias({ headers: withTestAdminSecret() }, `restart-${i}`, `live-${i}`);
     }
     expect(internals.idleExpiredRebinds.has(sessionId)).toBe(true);
     expect(internals.recoveredSessionAlias.has(sessionId)).toBe(true);
@@ -3603,7 +3655,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     // still equals what the headers rebuild, so it takes the short TTL.
     const workspace = makeWorkspace();
     const headers = { [AGENT_DECK_WORKSPACE_HEADER]: workspace, [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
-    const sameFolder = await openSession(port, 1, headers);
+    const sameFolder = await openNormalSession(ctx.store, port, 1, headers);
     const bound = await callToolMcpResult(
       port, sameFolder, 'bind_workspace', { workspaceRoot: `${workspace}/`, deckId: deckB.id }, 2, headers,
     );
@@ -3632,7 +3684,7 @@ describe('idle-expiry continuity over HTTP (NOT-959)', () => {
     const ctx = await setup();
     const { deckB, port, internals, authGate } = ctx;
     const headers = { [AGENT_DECK_WORKSPACE_HEADER]: makeWorkspace(), [AGENT_DECK_DECK_ID_HEADER]: deckB.id };
-    const sessionId = await openSession(port, 1, headers);
+    const sessionId = await openNormalSession(ctx.store, port, 1, headers);
     const start = ctx.clock.now;
 
     // Two concurrent tool calls, both parked inside follow-up authentication.

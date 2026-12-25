@@ -2,6 +2,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 
 import {
   AGENT_DECK_SESSION_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
   type AgentSessionMode,
   type RuntimeSession,
   type TrustedSessionErrorCode,
@@ -129,6 +130,21 @@ export async function requireTrustedWriterBearer(request: FastifyRequest): Promi
   if (!bearer || !expected || !verifyAdminSecret(bearer, expected)) {
     throw new TrustedAuthError('DASHBOARD_REQUIRED', 'Trusted writer authentication required');
   }
+}
+
+/**
+ * NOT-1439: whether the request presents the box's admin secret in the
+ * `x-agent-deck-standing-admin` header (the same proof `/mcp` clients
+ * send). Verified in constant time; never logged or echoed.
+ */
+export async function hasCorrectStandingAdminHeader(request: FastifyRequest): Promise<boolean> {
+  const presented = request.headers[AGENT_DECK_STANDING_ADMIN_HEADER];
+  const secret = typeof presented === 'string' ? presented : '';
+  if (!secret) {
+    return false;
+  }
+  const expected = await readAdminSecretFromEnvOrFile();
+  return Boolean(expected && verifyAdminSecret(secret, expected));
 }
 
 export function enforcePolicy(policy: AuthPolicy, principal: RequestPrincipal): void {

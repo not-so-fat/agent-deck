@@ -22,10 +22,37 @@ import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_HOST_SESSION_ID_HEADER,
   AGENT_DECK_RECOVERED_SESSION_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
+  resolveAgentDeckHome,
 } from '@agent-deck/shared';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { resolveHostSessionId } from './host-session';
+
+/**
+ * NOT-1439: the box admin secret, read synchronously (env override
+ * first, then the secret file — the same precedence the daemon
+ * verifies with) so bridge requests can prove it when the launch
+ * headers carry neither a key nor the standing-admin header. Null
+ * when no usable secret exists; nothing is created here.
+ */
+function readBoxAdminSecretSync(): string | null {
+  const fromEnv = process.env.AGENT_DECK_ADMIN_SECRET?.trim();
+  if (fromEnv && fromEnv.length >= 32) {
+    return fromEnv;
+  }
+  try {
+    const trimmed = readFileSync(
+      path.join(resolveAgentDeckHome(), 'admin-secret'),
+      'utf8',
+    ).trim();
+    return trimmed.length >= 32 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
 
 /** JSON-RPC message as it crosses the bridge — we route on shape, not on schema. */
 type JsonRpcMessage = {
@@ -672,9 +699,27 @@ export class McpStdioHttpBridge {
     };
   }
 
+  /**
+   * NOT-1439: the standing-admin proof for this bridge's requests. The
+   * launcher already presents it in the launch headers; when it does
+   * not (and no Bearer key is present), read the box secret so the
+   * connection is not refused for showing neither proof.
+   */
+  private standingAdminHeader(): Record<string, string> {
+    if (
+      readHeader(this.launchHeaders, AGENT_DECK_STANDING_ADMIN_HEADER) !== undefined ||
+      readHeader(this.launchHeaders, 'authorization') !== undefined
+    ) {
+      return {};
+    }
+    const secret = readBoxAdminSecretSync();
+    return secret ? { [AGENT_DECK_STANDING_ADMIN_HEADER]: secret } : {};
+  }
+
   private requestHeaders(): Record<string, string> {
     const headers: Record<string, string> = {
       ...this.launchHeaders,
+      ...this.standingAdminHeader(),
       'Content-Type': 'application/json',
       Accept: MCP_ACCEPT,
       // NOT-191: marks this bridge as heartbeat-capable so the server can
@@ -1232,6 +1277,7 @@ export class McpStdioHttpBridge {
         method: 'GET',
         headers: {
           ...this.launchHeaders,
+          ...this.standingAdminHeader(),
           Accept: 'text/event-stream',
           [SESSION_HEADER]: sessionId!,
           [AGENT_DECK_BRIDGE_LIVENESS_HEADER]: AGENT_DECK_BRIDGE_LIVENESS_V1,

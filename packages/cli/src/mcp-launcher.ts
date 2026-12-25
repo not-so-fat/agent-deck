@@ -17,11 +17,13 @@ import { PLAYBOOK_PIN_ENV_VAR } from '@agent-deck/backend/agent-run';
 import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_PLAYBOOK_PIN_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   assertTestOwnedPath,
   formatPlaybookPin,
   normalizePlaybookPin,
 } from '@agent-deck/shared';
+import { readAdminSecret } from './admin-secret';
 import { openAdminElevationApproval } from './admin-elevation';
 import {
   openDashboardInBrowser,
@@ -100,6 +102,13 @@ export async function resolveMcpLaunchPlan(
   // value is dropped, so only a well-formed pin ever travels.
   const pin = normalizePlaybookPin(process.env[PLAYBOOK_PIN_ENV_VAR]);
   const pinHeader = pin ? `${AGENT_DECK_PLAYBOOK_PIN_HEADER}: ${formatPlaybookPin(pin)}` : undefined;
+  // NOT-1439: a bearer-free connection must prove the admin secret, so
+  // the launcher presents the box secret when one is readable (never
+  // created here — setup/daemon own creation).
+  const adminSecret = await readAdminSecret();
+  const standingHeader = adminSecret
+    ? `${AGENT_DECK_STANDING_ADMIN_HEADER}: ${adminSecret}`
+    : undefined;
   if (!assignment) {
     return {
       workspaceRoot,
@@ -107,6 +116,7 @@ export async function resolveMcpLaunchPlan(
       headers: [
         `${AGENT_DECK_WORKSPACE_HEADER}: ${workspaceRoot}`,
         ...(pinHeader ? [pinHeader] : []),
+        ...(standingHeader ? [standingHeader] : []),
       ],
       unassigned: true,
     };
@@ -133,6 +143,7 @@ export async function resolveMcpLaunchPlan(
       `${AGENT_DECK_DECK_ID_HEADER}: ${assignment.deckId}`,
       `${AGENT_DECK_WORKSPACE_HEADER}: ${workspaceRoot}`,
       ...(pinHeader ? [pinHeader] : []),
+      ...(standingHeader ? [standingHeader] : []),
     ],
   };
 }

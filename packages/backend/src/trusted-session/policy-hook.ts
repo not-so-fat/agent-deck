@@ -4,6 +4,7 @@ import { authenticateRunGrant } from '../agent-run-api/auth';
 import { parseBearerToken } from '../lib/http-auth';
 import {
   enforcePolicy,
+  hasCorrectStandingAdminHeader,
   requireTrustedWriterBearer,
   resolveDashboardPrincipal,
   resolveRequestPrincipal,
@@ -113,7 +114,10 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
       if (bearer) {
         // A presented bearer must authenticate as a live grant — invalid
         // or revoked tokens are rejected here with no fallback to the
-        // session header, matching the MCP grant listener.
+        // session header, matching the MCP grant listener. NOT-1439: the
+        // bearer is resolved before the standing-admin header, so a key
+        // plus the admin secret is a key session scoped to the key's
+        // decks (the secret is ignored), exactly as on /mcp.
         const grant = fastify.grantStore?.authenticateToken(bearer) ?? null;
         if (!grant) {
           return sendTrustedAuthError(
@@ -122,6 +126,13 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
           );
         }
         request.requestPrincipal = { kind: 'grant', grant };
+        return;
+      }
+      // NOT-1439: with no bearer, the admin secret presented in the
+      // standing-admin header is dashboard-equivalent proof — it lists
+      // every deck on the launch routes.
+      if (await hasCorrectStandingAdminHeader(request)) {
+        request.requestPrincipal = { kind: 'dashboard' };
         return;
       }
       // No bearer: fall through to agent-session resolution below.
