@@ -36,11 +36,22 @@ const tmpDirs: string[] = [];
 
 // NOT-1439: a leaked AGENT_DECK_ADMIN_SECRET from an earlier file in
 // this worker would add the standing-admin header to every plan; these
-// cases assert the exact header list with no readable box secret.
+// cases assert the exact header list with no readable box secret. The
+// env scrub alone is not enough — `readAdminSecret` falls back to
+// `$AGENT_DECK_HOME/admin-secret`, and the suite home is shared across
+// test files (setup/use ensure a secret there), so point the home at a
+// fresh empty dir for each case and restore the suite home afterwards.
 let previousAdminSecret: string | undefined;
+let suiteAgentDeckHome: string | undefined;
 beforeEach(() => {
   previousAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
   delete process.env.AGENT_DECK_ADMIN_SECRET;
+  suiteAgentDeckHome = process.env.AGENT_DECK_HOME;
+  const isolatedHome = fs.mkdtempSync(
+    path.join(os.tmpdir(), 'agent-deck-launcher-home-'),
+  );
+  tmpDirs.push(isolatedHome);
+  process.env.AGENT_DECK_HOME = isolatedHome;
 });
 
 afterEach(() => {
@@ -48,6 +59,11 @@ afterEach(() => {
     delete process.env.AGENT_DECK_ADMIN_SECRET;
   } else {
     process.env.AGENT_DECK_ADMIN_SECRET = previousAdminSecret;
+  }
+  if (suiteAgentDeckHome === undefined) {
+    delete process.env.AGENT_DECK_HOME;
+  } else {
+    process.env.AGENT_DECK_HOME = suiteAgentDeckHome;
   }
   vi.restoreAllMocks();
   clearKeychainAssignment.mockClear();
@@ -126,6 +142,46 @@ describe('mcp-launch assignment headers', () => {
     expect(plan.headers).toContain(
       `x-agent-deck-standing-admin: not1439-launcher-test-secret-0123456789ab`,
     );
+  });
+
+  // The env scrub above is not enough: `readAdminSecret` falls back to
+  // `$AGENT_DECK_HOME/admin-secret`, and the suite home is shared across
+  // test files — setup/use suites ensure a secret there, so in CI (where
+  // they run before this file) it used to leak the standing-admin header
+  // into every exact-header assertion below.
+  it('NOT-1439: a secret file in the suite home does not leak into the launch plan', async () => {
+    expect(suiteAgentDeckHome).toBeTruthy();
+    const secretPath = path.join(suiteAgentDeckHome as string, 'admin-secret');
+    let created = false;
+    try {
+      fs.writeFileSync(secretPath, 'leaked-suite-home-secret-0123456789abcdef\n', {
+        flag: 'wx',
+        mode: 0o600,
+      });
+      created = true;
+    } catch {
+      // A secret file already exists there — the launcher would read that
+      // one instead, which fails this case the same way.
+    }
+    try {
+      const workspace = makeWorkspace();
+      await writeAssignment(workspace, {
+        deckId: 'deck-v3',
+        deckName: 'dev',
+        mcpUrl: 'http://127.0.0.1:1110/mcp',
+      });
+
+      const plan = await resolveMcpLaunchPlan(workspace, endpoint);
+      expect(plan.headers.join('\n')).not.toMatch(/x-agent-deck-standing-admin/i);
+      expect(plan.headers).toEqual([
+        `${AGENT_DECK_DECK_ID_HEADER}: deck-v3`,
+        `${AGENT_DECK_WORKSPACE_HEADER}: ${workspace}`,
+      ]);
+    } finally {
+      if (created) {
+        fs.rmSync(secretPath, { force: true });
+      }
+    }
   });
 
   // What the bridge calls before it replays a handshake (NOT-101): an approved
