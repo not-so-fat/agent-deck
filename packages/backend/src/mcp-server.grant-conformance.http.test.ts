@@ -263,16 +263,21 @@ describe('MCP remote grant conformance over real HTTP (NOT-318)', () => {
   let savedSkipDeckHeader: string | undefined;
   let savedSkipAdmin: string | undefined;
   let savedStubSync: string | undefined;
+  let savedAdminSecret: string | undefined;
 
   beforeEach(() => {
     savedBearerFlag = process.env[MCP_REQUIRE_BEARER_ENV_VAR];
     savedSkipDeckHeader = process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER;
     savedSkipAdmin = process.env.AGENT_DECK_MCP_SKIP_ADMIN_CHECK;
     savedStubSync = process.env.AGENT_DECK_STUB_SYNC;
+    savedAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
     process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
     process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER = '0';
     process.env.AGENT_DECK_MCP_SKIP_ADMIN_CHECK = '0';
     process.env.AGENT_DECK_STUB_SYNC = 'off';
+    // NOT-1439: connect-deck requires the admin secret; the MCP server
+    // reads the box secret from here when a key session binds.
+    process.env.AGENT_DECK_ADMIN_SECRET = 'not1439-grant-conformance-admin-secret-0123456789';
   });
 
   afterEach(async () => {
@@ -304,6 +309,11 @@ describe('MCP remote grant conformance over real HTTP (NOT-318)', () => {
       delete process.env.AGENT_DECK_STUB_SYNC;
     } else {
       process.env.AGENT_DECK_STUB_SYNC = savedStubSync;
+    }
+    if (savedAdminSecret === undefined) {
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
+    } else {
+      process.env.AGENT_DECK_ADMIN_SECRET = savedAdminSecret;
     }
   });
 

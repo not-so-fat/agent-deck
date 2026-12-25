@@ -1,7 +1,34 @@
+import { AGENT_DECK_STANDING_ADMIN_HEADER } from '@agent-deck/shared';
+
 import { AgentDeckMCPServer } from '../mcp-server';
 import type { McpToolProfile } from './profile';
 
 export const MCP_ACCEPT = 'application/json, text/event-stream';
+
+/**
+ * NOT-1439: the shared test admin secret. A bearer-free initialize must
+ * prove the admin secret, so every harness request sends it (unless the
+ * caller already presents a standing-admin header or a Bearer key) and
+ * the in-process servers verify against it via the env. Files that set
+ * their own `AGENT_DECK_ADMIN_SECRET` keep theirs.
+ */
+export const TEST_MCP_ADMIN_SECRET = 'not1439-test-admin-secret-0123456789abcdef';
+
+export function withTestAdminSecret(
+  extraHeaders?: Record<string, string>,
+): Record<string, string> {
+  process.env.AGENT_DECK_ADMIN_SECRET ??= TEST_MCP_ADMIN_SECRET;
+  const headers = { ...(extraHeaders ?? {}) };
+  const keys = Object.keys(headers).map((key) => key.toLowerCase());
+  if (
+    keys.includes(AGENT_DECK_STANDING_ADMIN_HEADER) ||
+    keys.includes('authorization')
+  ) {
+    return headers;
+  }
+  headers[AGENT_DECK_STANDING_ADMIN_HEADER] = process.env.AGENT_DECK_ADMIN_SECRET;
+  return headers;
+}
 
 export function initializePayload(id = 1, clientName = 'vitest') {
   return {
@@ -40,7 +67,7 @@ export async function postInitialize(
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
-    ...extraHeaders,
+    ...withTestAdminSecret(extraHeaders),
   };
   return fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
@@ -59,7 +86,7 @@ export async function listTools(
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
     'mcp-session-id': sessionId,
-    ...extraHeaders,
+    ...withTestAdminSecret(extraHeaders),
   };
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
@@ -94,7 +121,7 @@ export async function callToolMcpResult(
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
     'mcp-session-id': sessionId,
-    ...extraHeaders,
+    ...withTestAdminSecret(extraHeaders),
   };
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',

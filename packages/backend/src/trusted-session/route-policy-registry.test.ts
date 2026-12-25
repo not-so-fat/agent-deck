@@ -62,4 +62,14 @@ describe('HTTP route policy registry', () => {
     expect(resolveRoutePolicy('POST', '/api/credentials')).toBe('requireDashboard');
     expect(resolveRoutePolicy('DELETE', '/api/playbooks/pb_123')).toBe('requireDashboard');
   });
+
+  it('NOT-1439: connect-deck requires a trusted writer; launch discovery requires proof', () => {
+    expect(resolveRoutePolicy('POST', '/api/trusted-session/mcp/connect-deck')).toBe(
+      'requireTrustedWriter',
+    );
+    expect(resolveRoutePolicy('GET', '/api/launch/decks')).toBe('requireAgentGrantOrDashboard');
+    expect(resolveRoutePolicy('GET', '/api/launch/decks/deck_123/playbooks')).toBe(
+      'requireAgentGrantOrDashboard',
+    );
+  });
 });

@@ -24,17 +24,24 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/scope\/display$/, policy: 'allowPublic' },
   { methods: ['GET'], pattern: /^\/api\/scope\/bindings$/, policy: 'allowPublic' },
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/admin\/challenges$/, policy: 'allowPublic' },
-  { methods: ['POST'], pattern: /^\/api\/trusted-session\/mcp\/connect-deck$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/trusted-session\/mcp\/disconnect-deck$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/bootstrap\/session$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/sign-in$/, policy: 'allowPublic' },
-  { methods: ['GET'], pattern: /^\/api\/launch\/decks$/, policy: 'allowPublic' },
-  { methods: ['GET'], pattern: /^\/api\/launch\/decks\/[^/]+\/playbooks$/, policy: 'allowPublic' },
+  // NOT-1439: launch discovery requires proof — the admin secret (Bearer
+  // or standing-admin header) lists every deck; a key lists only its
+  // decks (the handler scopes by principal); neither is refused 401.
+  { methods: ['GET'], pattern: /^\/api\/launch\/decks$/, policy: 'requireAgentGrantOrDashboard' },
+  { methods: ['GET'], pattern: /^\/api\/launch\/decks\/[^/]+\/playbooks$/, policy: 'requireAgentGrantOrDashboard' },
   // NOT-257: canonical MCP client connection endpoint (no secrets — host/port only).
   { methods: ['GET'], pattern: /^\/api\/mcp\/endpoint$/, policy: 'allowPublic' },
 
   // Trusted writer (admin secret bearer only — enforced in policy hook)
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/bootstrap\/nonce$/, policy: 'requireTrustedWriter' },
+  // NOT-1439: creating an MCP session requires the admin secret. The MCP
+  // server is the caller and sends it as a Bearer token (the presented
+  // standing secret for bearer-free binds, the box secret it read itself
+  // for key sessions); a caller without it is refused before the handler.
+  { methods: ['POST'], pattern: /^\/api\/trusted-session\/mcp\/connect-deck$/, policy: 'requireTrustedWriter' },
 
   // Agent resource (runtime session)
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/runtime-session$/, policy: 'requireAgentResource' },

@@ -655,11 +655,17 @@ export async function registerTrustedSessionRoutes(fastify: FastifyInstance) {
             ...(executionWorkspace ? { executionWorkspace } : {}),
           });
         }
-        // NOT-703: a launch session proving the box's admin secret gets
-        // standing deck-admin for its lifetime. Grant sessions never qualify
-        // (the field is ignored for them), and a wrong, empty, or missing
-        // secret is not an error — the session simply stays `normal`. The
-        // value is verified in constant time and never logged or echoed.
+        // NOT-703/NOT-1439: a launch session proving the box's admin
+        // secret gets standing deck-admin for its lifetime. Grant sessions
+        // never qualify (the field is ignored for them). Reaching this
+        // handler at all now requires the admin secret as a Bearer token
+        // (the `requireTrustedWriter` route policy — the MCP server sends
+        // the presented secret for bearer-free binds and the box secret it
+        // read itself for key sessions), so a caller without the secret
+        // is refused in the policy hook and creates no session, with or
+        // without a `grantId`. A wrong body field beside a correct Bearer
+        // simply leaves the session `normal`. The value is verified in
+        // constant time and never logged or echoed.
         const standingCandidate =
           !grantId && typeof request.body.standingAdminSecret === 'string'
             ? request.body.standingAdminSecret

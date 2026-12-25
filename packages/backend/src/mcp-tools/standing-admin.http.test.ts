@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_STANDING_ADMIN_HEADER,
+  AGENT_DECK_WORKSPACE_HEADER,
   buildAgentDeckEntry,
   generateId,
 } from '@agent-deck/shared';
@@ -40,6 +41,7 @@ import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import {
   callToolMcpResult,
+  MCP_ACCEPT,
   openSession,
   postInitialize,
   startMcpServer,
@@ -303,7 +305,13 @@ describe('MCP standing deck-admin (NOT-703)', () => {
 
   it('dashboard-approved elevation unlocks the same unfiltered list_collection', async () => {
     const ctx = await setup();
-    const session = await open(ctx, launchHeaders(ctx.deckA.id));
+    // NOT-1439: a bearer-free session now proves the admin secret at
+    // connect, so the normal-mode starting point is a standing session
+    // that exited admin mode.
+    const session = await open(ctx, standingHeaders(ctx.deckA.id));
+    expect(runtimeMode(ctx, session.id)).toBe('agent-admin');
+    const exited = await call(ctx, session, 'exit_admin_mode', {});
+    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
     expect(runtimeMode(ctx, session.id)).toBe('normal');
 
     const denied = await call(ctx, session, 'list_collection', {});
@@ -329,36 +337,26 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(segments.playbooks).toHaveLength(2);
   });
 
-  it('wrong secret: session stays normal and list_collection answers ADMIN_REQUIRED', async () => {
+  it('wrong secret: initialize is refused 401 with no session (NOT-1439)', async () => {
     const ctx = await setup();
-    const session = await open(
-      ctx,
-      launchHeaders(ctx.deckA.id, {
-        [AGENT_DECK_STANDING_ADMIN_HEADER]: 'wrong-secret-value-that-does-not-match-00',
-      }),
-    );
-
-    expect(runtimeMode(ctx, session.id)).toBe('normal');
-    const collection = await call(ctx, session, 'list_collection', {});
-    expect(collection.isError).toBe(true);
-    expect(collection.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
-
-    const decks = await call(ctx, session, 'get_decks', {});
-    expect(decks.isError).toBe(false);
-    expect(decks.data).toMatchObject([{ id: ctx.deckA.id }]);
+    rpcId += 1;
+    const init = await postInitialize(ctx.port, rpcId, 'vitest', launchHeaders(ctx.deckA.id, {
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: 'wrong-secret-value-that-does-not-match-00',
+    }));
+    expect(init.status).toBe(401);
+    expect(init.headers.get('mcp-session-id')).toBeNull();
+    await init.json();
   });
 
-  it('empty secret: session stays normal and list_collection answers ADMIN_REQUIRED', async () => {
+  it('empty secret: initialize is refused 401 with no session (NOT-1439)', async () => {
     const ctx = await setup();
-    const session = await open(
-      ctx,
-      launchHeaders(ctx.deckA.id, { [AGENT_DECK_STANDING_ADMIN_HEADER]: '' }),
-    );
-
-    expect(runtimeMode(ctx, session.id)).toBe('normal');
-    const collection = await call(ctx, session, 'list_collection', {});
-    expect(collection.isError).toBe(true);
-    expect(collection.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+    rpcId += 1;
+    const init = await postInitialize(ctx.port, rpcId, 'vitest', launchHeaders(ctx.deckA.id, {
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: '',
+    }));
+    expect(init.status).toBe(401);
+    expect(init.headers.get('mcp-session-id')).toBeNull();
+    await init.json();
   });
 
   it('grant session: header is ignored, list_collection answers ADMIN_REQUIRED, session stays normal', async () => {
@@ -630,7 +628,12 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       { name: 'list_keys', args: {} },
     ];
 
-    const normal = await open(ctx, launchHeaders(ctx.deckA.id));
+    // NOT-1439: the non-admin bearer-free session is a standing session
+    // that exited admin mode.
+    const normal = await open(ctx, standingHeaders(ctx.deckA.id));
+    const exited = await call(ctx, normal, 'exit_admin_mode', {});
+    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
+    expect(runtimeMode(ctx, normal.id)).toBe('normal');
     for (const { name, args } of attempts) {
       const denied = await call(ctx, normal, name, args);
       expect(denied.isError, `${name}: ${JSON.stringify(denied.data)}`).toBe(true);
@@ -666,7 +669,12 @@ describe('MCP standing deck-admin (NOT-703)', () => {
 
     const connect = await fetch(`${ctx.backendUrl}/api/trusted-session/mcp/connect-deck`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        // NOT-1439: connect-deck requires the admin secret as a Bearer.
+        authorization: `Bearer ${ADMIN_SECRET}`,
+      },
       body: JSON.stringify({
         deckId: ctx.deckA.id,
         mcpSessionId: 'mcp-standing-leak-probe',
@@ -720,6 +728,246 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const collection = await call(ctx, session, 'list_collection', {});
     expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
     expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
+  });
+
+  // NOT-1439: one table for the connection-proof rule — a connection that
+  // shows neither a key nor the admin secret is refused (401, no session),
+  // in every deck-resolution path; the admin secret makes an admin
+  // session; a key makes a normal session on its decks only.
+  it('NOT-1439: connection proof table (neither / admin secret / key / stale id)', async () => {
+    const ctx = await setup();
+    const runtimeRows = () =>
+      (
+        ctx.db
+          .getSqliteDatabase()
+          .prepare('SELECT COUNT(*) AS n FROM runtime_sessions')
+          .get() as { n: number }
+      ).n;
+    let seq = 5000;
+    const rawPost = async (payload: unknown, headers: Record<string, string>) => {
+      seq += 1;
+      return fetch(`http://127.0.0.1:${ctx.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+        body: JSON.stringify(payload),
+      });
+    };
+    const initPayload = () => ({
+      jsonrpc: '2.0',
+      id: seq + 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'vitest-not1439', version: '1.0.0' },
+      },
+    });
+    const envelope = (body: unknown) => {
+      const parsed = body as { jsonrpc?: string; error?: { code?: number; message?: string }; id?: unknown };
+      return { ...parsed, error: { ...parsed.error, message: '' } };
+    };
+    const grantA = ctx.grantStore.issueGrant({
+      label: 'not1439-key',
+      defaultDeck: ctx.deckA.id,
+      allowedDecks: [ctx.deckA.id],
+    });
+    const pinWorkspace = makeDir('ad-not1439-pin-');
+    fs.mkdirSync(path.join(pinWorkspace, '.agent-deck'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pinWorkspace, '.agent-deck', 'use.json'),
+      JSON.stringify({ version: 3, deckId: ctx.deckA.id, deckName: 'alpha' }),
+    );
+
+    // Row 0 (envelope oracle): a bad key's uniform 401.
+    const badKey = await rawPost(initPayload(), { authorization: 'Bearer adg_nope_wrong' });
+    expect(badKey.status).toBe(401);
+    const badKeyBody = await badKey.json();
+    expect(badKey.headers.get('www-authenticate')).toBe('Bearer');
+
+    type Row = {
+      name: string;
+      run: () => Promise<void>;
+    };
+    const expectNoProof401 = async (response: Response) => {
+      expect(response.status).toBe(401);
+      expect(response.headers.get('www-authenticate')).toBe('Bearer');
+      expect(response.headers.get('mcp-session-id')).toBeNull();
+      const body = await response.json();
+      // Byte-identical to the bad-key envelope apart from the message text.
+      expect(envelope(body)).toEqual(envelope(badKeyBody));
+      expect(String((body as { error: { message: string } }).error.message)).toContain('agent-deck setup');
+      expect(String((body as { error: { message: string } }).error.message)).toContain('key');
+    };
+    const rows: Row[] = [
+      {
+        name: 'no key + no admin secret, deck A header -> 401, no session row',
+        run: async () => {
+          const before = runtimeRows();
+          await expectNoProof401(
+            await rawPost(initPayload(), { [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id }),
+          );
+          expect(runtimeRows()).toBe(before);
+        },
+      },
+      {
+        name: 'no key + wrong admin secret, deck A header -> 401, no session row',
+        run: async () => {
+          const before = runtimeRows();
+          await expectNoProof401(
+            await rawPost(initPayload(), {
+              [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+              [AGENT_DECK_STANDING_ADMIN_HEADER]: 'wrong-secret-value-that-does-not-match-00',
+            }),
+          );
+          expect(runtimeRows()).toBe(before);
+        },
+      },
+      {
+        name: 'no key + no admin secret, folder pin would resolve -> 401',
+        run: async () => {
+          await expectNoProof401(
+            await rawPost(initPayload(), { [AGENT_DECK_WORKSPACE_HEADER]: pinWorkspace }),
+          );
+        },
+      },
+      {
+        name: 'no key + correct admin secret, deck A -> admin session, admin-only tool works',
+        run: async () => {
+          const init = await rawPost(initPayload(), {
+            [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+            [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+          });
+          expect(init.status).toBe(200);
+          await init.json();
+          const sessionId = init.headers.get('mcp-session-id');
+          expect(sessionId).toBeTruthy();
+          expect(runtimeMode(ctx, sessionId!)).toBe('agent-admin');
+          const collection = await callToolMcpResult(
+            ctx.port,
+            sessionId!,
+            'list_collection',
+            {},
+            (seq += 1),
+            {
+              [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+              [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+            },
+          );
+          expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
+        },
+      },
+      {
+        name: 'key listing A binds A',
+        run: async () => {
+          const init = await rawPost(initPayload(), {
+            authorization: `Bearer ${grantA.token}`,
+            [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+          });
+          expect(init.status).toBe(200);
+          await init.json();
+          const sessionId = init.headers.get('mcp-session-id');
+          expect(sessionId).toBeTruthy();
+          expect(runtimeMode(ctx, sessionId!)).toBe('normal');
+        },
+      },
+      {
+        name: 'key listing A with deck B header -> 403, no session',
+        run: async () => {
+          const init = await rawPost(initPayload(), {
+            authorization: `Bearer ${grantA.token}`,
+            [AGENT_DECK_DECK_ID_HEADER]: ctx.deckB.id,
+          });
+          expect(init.status).toBe(403);
+          expect(init.headers.get('mcp-session-id')).toBeNull();
+          await init.json();
+        },
+      },
+      {
+        name: 'key + correct admin secret is a key session (admin tool ADMIN_REQUIRED)',
+        run: async () => {
+          const headers = {
+            authorization: `Bearer ${grantA.token}`,
+            [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+            [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+          };
+          const init = await rawPost(initPayload(), headers);
+          expect(init.status).toBe(200);
+          await init.json();
+          const sessionId = init.headers.get('mcp-session-id');
+          expect(sessionId).toBeTruthy();
+          expect(runtimeMode(ctx, sessionId!)).toBe('normal');
+          const collection = await callToolMcpResult(
+            ctx.port,
+            sessionId!,
+            'list_collection',
+            {},
+            (seq += 1),
+            headers,
+          );
+          expect(collection.isError).toBe(true);
+          expect(collection.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+        },
+      },
+      {
+        name: 'stale session id + no proof -> 401',
+        run: async () => {
+          const response = await rawPost(
+            { jsonrpc: '2.0', id: seq + 1, method: 'tools/list', params: {} },
+            {
+              'mcp-session-id': 'not1439-stale-no-proof',
+              [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+            },
+          );
+          await expectNoProof401(response);
+        },
+      },
+      {
+        name: 'stale session id + correct admin secret recovers',
+        run: async () => {
+          const response = await rawPost(
+            {
+              jsonrpc: '2.0',
+              id: seq + 1,
+              method: 'tools/call',
+              params: { name: 'get_bound_deck', arguments: {} },
+            },
+            {
+              'mcp-session-id': 'not1439-stale-with-proof',
+              [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+              [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+            },
+          );
+          expect(response.status).toBe(200);
+          const body = (await response.json()) as {
+            result?: { isError?: boolean; content?: Array<{ text?: string }> };
+          };
+          expect(body.result?.isError).not.toBe(true);
+          const data = JSON.parse(body.result?.content?.[0]?.text ?? '{}') as { id?: string };
+          expect(data.id).toBe(ctx.deckA.id);
+        },
+      },
+      {
+        name: 'AGENT_DECK_MCP_REQUIRE_BEARER=1 + admin secret + no key -> still refused',
+        run: async () => {
+          process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+          try {
+            const init = await rawPost(initPayload(), {
+              [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+              [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+            });
+            expect(init.status).toBe(401);
+            expect(init.headers.get('mcp-session-id')).toBeNull();
+            await init.json();
+          } finally {
+            delete process.env[MCP_REQUIRE_BEARER_ENV_VAR];
+          }
+        },
+      },
+    ];
+    expect(rows.length).toBeLessThanOrEqual(10);
+    for (const row of rows) {
+      await row.run();
+    }
   });
 
 });

@@ -4,6 +4,7 @@ import { authenticateRunGrant } from '../agent-run-api/auth';
 import { parseBearerToken } from '../lib/http-auth';
 import {
   enforcePolicy,
+  hasCorrectStandingAdminHeader,
   requireTrustedWriterBearer,
   resolveDashboardPrincipal,
   resolveRequestPrincipal,
@@ -107,6 +108,13 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
       const owner = await resolveDashboardPrincipal(request, fastify.trustedSessionStore);
       if (owner) {
         request.requestPrincipal = owner;
+        return;
+      }
+      // NOT-1439: the admin secret presented in the standing-admin header
+      // is the same proof as the admin Bearer — it lists every deck on
+      // the launch routes.
+      if (await hasCorrectStandingAdminHeader(request)) {
+        request.requestPrincipal = { kind: 'dashboard' };
         return;
       }
       const bearer = parseBearerToken(request);
