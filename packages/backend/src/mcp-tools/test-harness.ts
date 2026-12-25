@@ -94,7 +94,7 @@ export async function listTools(
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
     'mcp-session-id': sessionId,
-    ...withTestAdminHeader(extraHeaders),
+    ...extraHeaders,
   };
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
@@ -129,7 +129,7 @@ export async function callToolMcpResult(
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
     'mcp-session-id': sessionId,
-    ...withTestAdminHeader(extraHeaders),
+    ...extraHeaders,
   };
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
@@ -273,13 +273,30 @@ export async function openSession(
   id = 1,
   extraHeaders?: Record<string, string>,
 ): Promise<string> {
-  const init = await postInitialize(port, id, 'vitest', extraHeaders);
+  const effectiveHeaders = withTestAdminHeader(extraHeaders);
+  const injectedProof =
+    effectiveHeaders[AGENT_DECK_STANDING_ADMIN_HEADER] !== undefined &&
+    !(extraHeaders && Object.keys(extraHeaders).some((key) => key.toLowerCase() === AGENT_DECK_STANDING_ADMIN_HEADER));
+  const init = await postInitialize(port, id, 'vitest', effectiveHeaders);
   const sessionId = init.headers.get('mcp-session-id');
   if (!sessionId) {
     throw new Error(`Missing mcp-session-id (status=${init.status})`);
   }
+  await init.text();
   if (extraHeaders) {
-    await waitForTrustedSession(port, sessionId, id, extraHeaders);
+    await waitForTrustedSession(port, sessionId, id, effectiveHeaders);
+  }
+  if (injectedProof) {
+    // NOT-1439: the helper proved the admin secret to establish the
+    // session; suites that connected with nothing keep their normal
+    // (non-admin) premise by exiting standing admin immediately.
+    // Sessions that presented a key or an explicit secret keep theirs.
+    // Best effort: unassigned sessions have no exit_admin_mode tool.
+    try {
+      await callToolMcpResult(port, sessionId, 'exit_admin_mode', {}, id + 5000, effectiveHeaders);
+    } catch {
+      // Unassigned/tool-less sessions simply stay as they are.
+    }
   }
   return sessionId;
 }

@@ -28,6 +28,7 @@ import { registerScopeRoutes } from '../routes/scope';
 import { registerTrustedSessionRoutes } from '../routes/trusted-session';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
+import { TEST_ADMIN_SECRET, withTestAdminHeader } from './test-harness';
 
 const MCP_ACCEPT = 'application/json, text/event-stream';
 
@@ -84,6 +85,7 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     'AGENT_DECK_HOME',
     'AGENT_DECK_HOSTED_MODE',
     MCP_REQUIRE_BEARER_ENV_VAR,
+    'AGENT_DECK_ADMIN_SECRET',
   ];
 
   beforeEach(() => {
@@ -95,6 +97,7 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     process.env.AGENT_DECK_STUB_SYNC = 'off';
     delete process.env.AGENT_DECK_HOSTED_MODE;
     delete process.env[MCP_REQUIRE_BEARER_ENV_VAR];
+    process.env.AGENT_DECK_ADMIN_SECRET = TEST_ADMIN_SECRET;
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'not634-home-'));
     tmpDirs.push(home);
     process.env.AGENT_DECK_HOME = home;
@@ -194,7 +197,9 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
   ): Promise<RawMcpResponse> {
     const response = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+      // NOT-1439: present the shared test admin proof (skipped when the
+      // caller presents a key or an explicit standing header).
+      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...withTestAdminHeader(headers) },
       body: JSON.stringify(payload),
     });
     const body = (await response.json().catch(() => null)) as any;
@@ -205,10 +210,22 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     headers: Record<string, string>,
     presentedSessionId?: string,
   ): Promise<RawMcpResponse> {
-    return post(initializePayload(1), {
+    const result = await post(initializePayload(1), {
       ...headers,
       ...(presentedSessionId ? { 'mcp-session-id': presentedSessionId } : {}),
     });
+    // NOT-1439: when the shared helper injected the proof, exit standing
+    // admin so these recovery cases keep their normal-mode premise.
+    const keys = Object.keys(headers).map((key) => key.toLowerCase());
+    const injected =
+      !keys.includes('authorization') && !keys.includes('x-agent-deck-standing-admin');
+    if (injected && result.status === 200 && result.sessionHeader) {
+      await post(toolsCall('exit_admin_mode', {}, 11), {
+        ...headers,
+        'mcp-session-id': result.sessionHeader,
+      });
+    }
+    return result;
   }
 
   async function openSession(headers: Record<string, string>): Promise<string> {
@@ -226,6 +243,19 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
       ...headers,
       'mcp-session-id': sessionId,
     });
+    if (raw.status === 200 && raw.body?.result) {
+      // NOT-1439: a stale-id recovery presents the helper proof, which
+      // would make the recovered session standing admin; exit it so the
+      // recovery cases keep their normal-mode premise (recovery itself
+      // never restores a prior elevation — see the lease-expiry case).
+      const keys = Object.keys(headers).map((key) => key.toLowerCase());
+      if (!keys.includes('authorization') && !keys.includes('x-agent-deck-standing-admin')) {
+        await post(toolsCall('exit_admin_mode', {}, 12), {
+          ...headers,
+          'mcp-session-id': sessionId,
+        }).catch(() => undefined);
+      }
+    }
     return raw.status === 200 && raw.body?.result ? { ...raw, data: toolData(raw.body) } : raw;
   }
 
