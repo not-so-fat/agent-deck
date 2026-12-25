@@ -445,6 +445,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
           'Content-Type': 'application/json',
           Accept: MCP_ACCEPT,
           'mcp-session-id': lost,
+          ...withTestAdminSecret(),
         },
         body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list', params: {} }),
       });
@@ -498,6 +499,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': sessionId,
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 91, method: 'tools/list', params: {} }),
     });

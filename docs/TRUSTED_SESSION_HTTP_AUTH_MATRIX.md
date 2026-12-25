@@ -74,7 +74,7 @@ A connection proves itself one of two ways: the **admin secret** (`x-agent-deck-
 | `GET /api/launch/decks` | `requireAgentGrantOrDashboard` | 200, every deck | 200, only the key's decks | 401 `GRANT_REQUIRED` |
 | `GET /api/launch/decks/:id/playbooks` | `requireAgentGrantOrDashboard` | 200 | 200 on the key's decks, 403 `RESOURCE_OUT_OF_SCOPE` elsewhere | 401 `GRANT_REQUIRED` |
 
-Session recovery from a stale session id follows the same rule: a bearer-free recovery that would bind a deck (or an approved session deck) requires the correct admin secret, and a key recovery recovers only its own grant's deck. The admin secret is **not** re-checked on later requests of a live session.
+Session recovery from a stale session id follows the same rule: a bearer-free recovery requires the correct admin secret — even when no deck would resolve (the NOT-101 404, which echoes the session id plus instance metadata, is only for proved callers whose session cannot be recovered) — and a key recovery recovers only its own grant's deck. The admin secret is **not** re-checked on later requests of a live session. On the launch routes a presented key resolves before the standing-admin header, so a key plus the admin secret lists only the key's decks there too.
 
 ## CSRF and hosted same-origin
 
