@@ -30,6 +30,63 @@ export async function ensureAdminSecret(): Promise<string> {
   return secret;
 }
 
+/**
+ * NOT-1440: modification-time cache for the admin-secret file. The secret
+ * is verified on every MCP follow-up request, so re-reading the file each
+ * time would be wasteful; a stat per read is enough to notice a replaced
+ * file (identity is path + mtime + ctime + size + inode, so an atomic
+ * rename replacement always misses). The cached value may be null (file
+ * present but unusable); a missing file is never cached.
+ */
+type AdminSecretFileCache = {
+  path: string;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  ino: number;
+  value: string | null;
+};
+
+let adminSecretFileCache: AdminSecretFileCache | null = null;
+
+function usableSecret(value: string): string | null {
+  const trimmed = value.trim();
+  return trimmed.length >= 32 ? trimmed : null;
+}
+
+function cacheHit(
+  secretPath: string,
+  stat: fsSync.Stats,
+): string | null | undefined {
+  const cache = adminSecretFileCache;
+  if (
+    cache &&
+    cache.path === secretPath &&
+    cache.mtimeMs === stat.mtimeMs &&
+    cache.ctimeMs === stat.ctimeMs &&
+    cache.size === stat.size &&
+    cache.ino === stat.ino
+  ) {
+    return cache.value;
+  }
+  return undefined;
+}
+
+function cacheStore(
+  secretPath: string,
+  stat: fsSync.Stats,
+  value: string | null,
+): void {
+  adminSecretFileCache = {
+    path: secretPath,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    ino: stat.ino,
+    value,
+  };
+}
+
 export async function readAdminSecretFromEnvOrFile(): Promise<string | null> {
   const fromEnv = process.env[ADMIN_SECRET_ENV]?.trim();
   if (fromEnv && fromEnv.length >= 32) {
@@ -38,9 +95,14 @@ export async function readAdminSecretFromEnvOrFile(): Promise<string | null> {
 
   try {
     const secretPath = await getAdminSecretPath();
-    const value = await fs.readFile(secretPath, 'utf8');
-    const trimmed = value.trim();
-    return trimmed.length >= 32 ? trimmed : null;
+    const stat = await fs.stat(secretPath);
+    const cached = cacheHit(secretPath, stat);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const value = usableSecret(await fs.readFile(secretPath, 'utf8'));
+    cacheStore(secretPath, stat, value);
+    return value;
   } catch {
     return null;
   }
@@ -59,8 +121,14 @@ export function readAdminSecretSync(): string | null {
   }
   try {
     const secretPath = path.join(resolveAgentDeckHome(), ADMIN_SECRET_FILENAME);
-    const trimmed = fsSync.readFileSync(secretPath, 'utf8').trim();
-    return trimmed.length >= 32 ? trimmed : null;
+    const stat = fsSync.statSync(secretPath);
+    const cached = cacheHit(secretPath, stat);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const value = usableSecret(fsSync.readFileSync(secretPath, 'utf8'));
+    cacheStore(secretPath, stat, value);
+    return value;
   } catch {
     return null;
   }
