@@ -31,11 +31,11 @@ run_guard 'AGENT_DECK_MCP_WORKER_HOST|AGENT_DECK_MCP_WORKER_PORT|resolveMcpWorke
 # NOT-1487: the Deck `worker-decks` CLI command, helper, and shared approval
 # store are retired — worker-deck policy now lives in the Runner dispatcher
 # and Deck only provides catalog identity and session keys. Only the
-# changelog, this list, the retirement note, and the absence test/fixtures
-# that assert the removal may name it.
+# changelog, this list, the retirement note, the absence test/fixtures, and
+# the CI/test wiring that runs the absence test may name it.
 run_guard 'worker-decks' \
   'Retired Deck worker-decks command/store belongs only in the changelog, retirement note, and absence test.' \
-  ':!CHANGELOG.md' ':!docs/RESPONSIBILITY.md' ':!scripts/check-retired-tools.sh' ':!test/worker-decks-retirement.test.js' ':!test/fixtures'
+  ':!CHANGELOG.md' ':!docs/RESPONSIBILITY.md' ':!scripts/check-retired-tools.sh' ':!test/worker-decks-retirement.test.js' ':!test/fixtures' ':!.github/workflows/ci.yml' ':!package.json'
 
 # NOT-1441: admin elevation by approval is retired — the two MCP tools, the
 # trusted-session admin approval routes, and the CLI approval auto-open are

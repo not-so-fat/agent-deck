@@ -6,10 +6,13 @@
  *  - `agent-deck --help` omits worker-decks and invoking it exits nonzero.
  *  - Catalog and session-key surfaces (`deck list`, `credential list`,
  *    default-deck resolution) still work from the built binary.
- *  - The frozen rollback export stays readable in the prior-release
- *    worker-decks.json v1 format and is untouched by the new CLI.
- *  - The landed Box command-free suite result is recorded; a missing or
- *    non-pass record blocks retirement (this test fails).
+ *  - The frozen rollback export stays readable by the actual prior-release
+ *    reader (the 4.0.0 shared worker-decks module, extracted from the base
+ *    commit in git history and executed, not a re-typed schema) and is
+ *    untouched by the new CLI.
+ *  - The landed Box command-free suite result is recorded with its real
+ *    agent-box PR, merge commit, command, and output; a missing, unlanded,
+ *    or non-pass record blocks retirement (this test fails).
  */
 const assert = require('node:assert/strict');
 const { execFileSync, spawnSync } = require('node:child_process');
@@ -106,23 +109,65 @@ test('shared dist drops worker-decks policy code but keeps catalog helpers', asy
   }
 });
 
+// Prior-release (Deck 4.0.0) base commit: the last commit still carrying the
+// shared worker-decks reader. The frozen-export test below extracts that
+// exact module from git history and executes it, so readability is proven
+// against the real prior reader, not a hand-copied schema.
+const PRIOR_RELEASE_BASE = '989ac913434b511717e6af1fd34969b48eb7d5dd';
+const PRIOR_WORKER_DECKS_MODULE = 'packages/shared/src/utils/worker-decks.ts';
+
 test('frozen rollback export remains readable by the prior release and untouched', () => {
-  // Prior-release (Deck 4.0.0) worker-decks.json v1 shape, replicated here so
-  // the fixture is checked against the format the previous release reads:
-  // { version: 1, approvals: Record<callerId, workerId[]>, updatedAt: string }.
   const raw = fs.readFileSync(frozenExport, 'utf8');
-  const parsed = JSON.parse(raw);
-  assert.equal(parsed.version, 1);
-  assert.equal(typeof parsed.updatedAt, 'string');
-  assert.ok(parsed.updatedAt.length > 0);
-  assert.equal(typeof parsed.approvals, 'object');
-  assert.ok(parsed.approvals !== null && !Array.isArray(parsed.approvals));
-  const entries = Object.entries(parsed.approvals);
-  assert.ok(entries.length > 0, 'frozen export must carry at least one caller');
-  for (const [callerId, workerIds] of entries) {
-    assert.ok(callerId.length > 0);
-    assert.ok(Array.isArray(workerIds) && workerIds.length > 0);
-    for (const workerId of workerIds) assert.equal(typeof workerId, 'string');
+
+  // The real 4.0.0 reader: `git show <base>:<module>`, written under the repo
+  // (so its `zod` import resolves) and run with type stripping. It answers
+  // for the frozen fixture, fails closed on corrupt data, and rejects a
+  // wrong-version file — exactly the prior release's behavior.
+  const priorSource = execFileSync(
+    'git',
+    ['show', `${PRIOR_RELEASE_BASE}:${PRIOR_WORKER_DECKS_MODULE}`],
+    { cwd: rootDir, encoding: 'utf8' },
+  );
+  const tmpDir = fs.mkdtempSync(path.join(rootDir, 'test', '.prior-release-'));
+  try {
+    const priorModule = path.join(tmpDir, 'worker-decks.ts');
+    fs.writeFileSync(priorModule, priorSource, 'utf8');
+    const home = path.join(tmpDir, 'home');
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, 'worker-decks.json'), raw, 'utf8');
+    const callerId = '11111111-1111-4111-8111-111111111111';
+    const script = [
+      `const m = await import(${JSON.stringify(pathToFileURL(priorModule).href)});`,
+      'const home = process.argv[1];',
+      'const callerId = process.argv[2];',
+      'const fs = await import("node:fs");',
+      'const path = await import("node:path");',
+      'const out = {',
+      '  approvals: m.readWorkerDeckApprovals(home),',
+      '  forCaller: m.approvedWorkerDeckIds(home, callerId),',
+      '};',
+      'const file = path.join(home, "worker-decks.json");',
+      'const good = fs.readFileSync(file, "utf8");',
+      'fs.writeFileSync(file, "{not json", "utf8");',
+      'out.corrupt = m.readWorkerDeckApprovals(home);',
+      'fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(good), version: 2 }), "utf8");',
+      'out.wrongVersion = m.readWorkerDeckApprovals(home);',
+      'fs.writeFileSync(file, good, "utf8");',
+      'process.stdout.write(JSON.stringify(out));',
+    ].join('\n');
+    const prior = spawnSync(
+      process.execPath,
+      ['--experimental-strip-types', '--input-type=module', '-e', script, home, callerId],
+      { cwd: rootDir, encoding: 'utf8', timeout: 60000 },
+    );
+    assert.equal(prior.status, 0, `prior-release reader failed: ${prior.stderr}`);
+    const parsed = JSON.parse(prior.stdout);
+    assert.deepEqual(parsed.approvals, JSON.parse(raw).approvals);
+    assert.deepEqual(parsed.forCaller, JSON.parse(raw).approvals[callerId]);
+    assert.deepEqual(parsed.corrupt, {}, 'corrupt file must fail closed');
+    assert.deepEqual(parsed.wrongVersion, {}, 'wrong version must fail closed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
   // The new CLI must not rewrite or delete the frozen rollback data.
@@ -147,6 +192,29 @@ test('landed Box command-free suite result is recorded (missing evidence blocks 
   assert.equal(typeof evidence.suite, 'string');
   assert.ok(evidence.suite.length > 0, 'evidence must name the Box command-free suite');
   assert.equal(evidence.result, 'pass', 'Box command-free suite must have passed before retirement');
+  // The record must name the real landed Box run (NOT-1486, agent-box PR
+  // #573), its merge commit, the exact suite command, and its output — a
+  // bare self-written "pass", or a record pointing at any other run, blocks.
+  assert.equal(evidence.agentBoxRepository, 'not-so-fat/agent-box');
+  assert.equal(evidence.agentBoxPullRequest, 573);
+  assert.equal(
+    evidence.agentBoxPullRequestUrl,
+    'https://github.com/not-so-fat/agent-box/pull/573',
+  );
+  assert.equal(
+    evidence.agentBoxMergeCommit,
+    '22a0678b3ee9d170dbbb6f5d1d94d2074d64f5a3',
+    'evidence must name the landed agent-box merge commit',
+  );
+  assert.match(evidence.agentBoxHead, /^[0-9a-f]{40}$/);
+  assert.equal(
+    evidence.command,
+    'python3 -m unittest discover -s tests -p test_worker_decks.py',
+  );
+  assert.equal(evidence.testCount, 24);
+  assert.match(evidence.output, /Ran 24 tests/);
+  assert.match(evidence.output, /\nOK\s*$/);
+  assert.equal(evidence.mergedAt, '2026-12-25T11:14:06Z');
   assert.equal(typeof evidence.recordedAt, 'string');
   assert.ok(evidence.recordedAt.length > 0);
   assert.equal(evidence.frozenExportFixture, 'test/fixtures/worker-decks-frozen-export.json');
