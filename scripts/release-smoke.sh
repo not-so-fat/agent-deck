@@ -202,21 +202,27 @@ MUSE_SETTINGS="$SMOKE_HOME/.config/muse/settings.json"
 if ! grep -q '"schema_version": 1' "$MUSE_SETTINGS"; then
   fail "Muse settings.json missing schema_version 1"
 fi
-# NOT-570/572: Muse connects over pure MCP — a headerless HTTP agent-deck entry,
-# no stdio launcher fields and no executable lookup.
+# NOT-570/572: Muse connects over pure MCP — an HTTP agent-deck entry with no
+# stdio launcher fields and no executable lookup. NOT-1427: setup presents the
+# admin secret, so the entry carries exactly the x-agent-deck-standing-admin
+# header, equal to the admin-secret file in the Agent Deck home.
 if ! node -e '
 const fs = require("fs");
 const entry = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).mcpServers?.["agent-deck"];
+const secret = fs.readFileSync(process.argv[2], "utf8").trim();
+const headers = entry?.headers ?? {};
 const ok = entry && typeof entry.url === "string" && /\/mcp$/.test(entry.url)
-  && !entry.command && !entry.args && !entry.env && !entry.headers;
+  && !entry.command && !entry.args && !entry.env
+  && Object.keys(headers).length === 1
+  && secret.length > 0 && headers["x-agent-deck-standing-admin"] === secret;
 process.exit(ok ? 0 : 1);
-' "$MUSE_SETTINGS"; then
-  fail "Muse settings.json must hold the headerless HTTP agent-deck entry (url only; no command/args/env/headers)"
+' "$MUSE_SETTINGS" "${AGENT_DECK_HOME:-$SMOKE_HOME/.agent-deck}/admin-secret"; then
+  fail "Muse settings.json must hold the HTTP agent-deck entry presenting the admin secret (url + x-agent-deck-standing-admin only; no command/args/env)"
 fi
 if grep -q 'mcp-launch' "$MUSE_SETTINGS"; then
   fail "Muse settings.json must not reference mcp-launch"
 fi
-pass "Muse settings wire the headerless HTTP agent-deck entry (no mcp-launch)"
+pass "Muse settings wire the HTTP agent-deck entry with the standing-admin header (no mcp-launch)"
 
 for skill in agent-deck-session agent-deck-playbooks agent-deck-setup agent-deck-run; do
   SKILL_PATH="$SMOKE_HOME/.config/muse/skills/$skill/SKILL.md"
