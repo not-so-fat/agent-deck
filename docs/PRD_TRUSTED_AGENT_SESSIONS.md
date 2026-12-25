@@ -29,7 +29,7 @@ Three concepts:
 
 - a folder assignment file that binds one project folder to one deck (no secret; backend stores no workspace→deck mapping);
 - a runtime MCP session that starts in normal mode and expires after inactivity;
-- an ephemeral `agent-admin` elevation for deck administration only.
+- an `agent-admin` session for deck administration only, held only by a connection that proves the admin secret at connect time (elevation by approval is retired, NOT-1441).
 
 The existing learning loop is a critical product feature, not admin work: normal agents can read bound playbooks and submit create, update, or retire suggestions with `propose_playbook_patch`; review in the dashboard remains the authority that applies them.
 
@@ -118,24 +118,24 @@ An elevated session may:
 - change its own folder’s assignment (when an assignment file exists — C4 switch rule); and
 - add, remove, or reorder existing cards only in the currently bound deck.
 
-When the bound deck is shared, a composition change intentionally affects every workspace using that deck. The agent must surface the workspace usage count and shared impact before mutation, but no additional approval is required. It may not change another folder’s assignment, binding, or runtime session; edit an unbound deck; call services outside the bound deck; read full out-of-deck records; mutate the collection; directly mutate playbooks; change tool settings or OAuth; read secrets; or approve its own elevation.
+When the bound deck is shared, a composition change intentionally affects every workspace using that deck. The agent must surface the workspace usage count and shared impact before mutation, but no additional approval is required. It may not change another folder’s assignment, binding, or runtime session; edit an unbound deck; call services outside the bound deck; read full out-of-deck records; mutate the collection; directly mutate playbooks; change tool settings or OAuth; read secrets; or elevate itself (there is no elevation flow).
 
 ### C6. Playbook learning remains available to normal agents
 
-Normal and elevated agents may read playbooks on the bound deck and call `propose_playbook_patch` to suggest creating, updating, or retiring playbooks based on user feedback. The dashboard applies reviewed suggestions. Direct playbook registration, update, deletion, or dependency mutation remains dashboard-only.
+Normal and admin agents may read playbooks on the bound deck and call `propose_playbook_patch` to suggest creating, updating, or retiring playbooks based on user feedback. The dashboard applies reviewed suggestions. Direct playbook registration, update, deletion, or dependency mutation remains dashboard-only.
 
 ### C7. Assignment write
 
 Changing a folder’s deck is an **assignment rewrite**:
 
-- Trusted writers are the CLI (`agent-deck use <deck>`), the authenticated dashboard, or an elevated MCP session under the C4 switch rule.
+- Trusted writers are the CLI (`agent-deck use <deck>`), the authenticated dashboard, or an admin MCP session (C10; the C4 elevation switch rule is retired, NOT-1441).
 - The writer updates `<folder>/.agent-deck/use.json` (v3). No secret is minted; the backend stores no workspace→deck ledger.
 - An agent or MCP caller never receives a replacement credential.
-- Peer sessions are **not** revoked solely because the assignment file changed; they pick up the new deck on their next reconnect (C4).
+- Peer sessions are **not** revoked solely because the assignment file changed; they pick up the new deck on their next reconnect.
 
 ### C8. Deck changes are persistent
 
-There is no temporary deck switch. An approved admin deck change rewrites the folder assignment (C7). The approving runtime session remains in `agent-admin` on the new deck until the C4 lease or exit conditions end elevation, so it can finish deck composition work. A future runtime session still starts in `normal` on whatever the assignment file currently names. `SESSION_REVOKED` means the runtime session was explicitly revoked or ended by session lifecycle — not an assignment rewrite.
+There is no temporary deck switch. An approved admin deck change rewrites the folder assignment (C7). The approving runtime session remains in `agent-admin` on the new deck for its session lifetime (the C4 elevation lease/exit path is retired, NOT-1441), so it can finish deck composition work. A future runtime session still starts in `normal` on whatever the assignment file currently names. `SESSION_REVOKED` means the runtime session was explicitly revoked or ended by session lifecycle — not an assignment rewrite.
 
 ### C9. Launch-selected deck (NOT-105 / NOT-108)
 
@@ -145,7 +145,7 @@ Whoever launches an MCP connection sets its deck via `x-agent-deck-deck-id`. Tru
 
 IDE `agent-deck mcp-launch` reads the folder assignment and connects with `x-agent-deck-deck-id` (+ workspace header). Unattended workers pass the deck header from their launch config without an assignment file.
 
-Deck scoping and `propose_playbook_patch` work unchanged; elevation by approval is retired (NOT-1441). `bind_workspace` with the same deck succeeds; a different deck follows the C4 switch rule (`DECK_FIXED` / `ADMIN_REQUIRED` / rewrite assignment when elevated).
+Deck scoping and `propose_playbook_patch` work unchanged; elevation by approval is retired (NOT-1441). `bind_workspace` with the same deck succeeds; a different deck answers `DECK_FIXED` for a launch-fixed connection or `ADMIN_REQUIRED` for a normal session; only an admin session may rewrite the assignment.
 
 ### C10. Standing deck-admin for loopback launch sessions (NOT-703)
 
@@ -153,11 +153,11 @@ A loopback launch MCP session that proves it holds the box's Agent Deck admin se
 
 Only bearer-free loopback launch sessions are eligible. Grant sessions ignore standing admin. A wrong, empty, or missing secret leaves the session in normal mode. The secret is never logged or echoed.
 
-The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). Standing admin lasts for the session's whole lifetime; there is no downgrade.
+The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). Standing admin lasts for the session's whole lifetime; there is no downgrade. (The retired C4 elevation lease this exemption referred to no longer exists.)
 
 Deck switching is unchanged: `switch_deck` from a standing-admin session still returns the pending-approval response, and the elevated assignment-update path (`bind-workspace` with `updateAssignment:true`) refuses standing sessions with the existing `DECK_FIXED` error (audit `deck.selection_denied`, reason `standing_admin`). Standing admin never bypasses switch approval.
 
-Standing admin grants `agent-admin`, not dashboard: collection reads are agent-admin-readable, so unfiltered `list_collection` (all three segments) and full `get_decks` succeed for standing sessions exactly as for dashboard-approved elevations. Dashboard-only mutation tools (`update_playbook`, `register_playbook`, `register_service`, …) still answer `DASHBOARD_REQUIRED`, and the credential/playbook vaults and collection mutations stay dashboard-only.
+Standing admin grants `agent-admin`, not dashboard: collection reads are agent-admin-readable, so unfiltered `list_collection` (all three segments) and full `get_decks` succeed for standing sessions. Dashboard-only mutation tools (`update_playbook`, `register_playbook`, `register_service`, …) still answer `DASHBOARD_REQUIRED`, and the credential/playbook vaults and collection mutations stay dashboard-only.
 
 ## 3. User flows
 
