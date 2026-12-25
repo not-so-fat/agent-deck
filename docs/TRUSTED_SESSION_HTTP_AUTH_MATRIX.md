@@ -70,11 +70,12 @@ A connection proves itself one of two ways: the **admin secret** (`x-agent-deck-
 | Route | Policy | Admin secret | Key (`adg_…`) | Neither |
 | --- | --- | --- | --- | --- |
 | `/mcp` initialize (not an HTTP policy route; enforced in `mcp-server.ts`) | — | 200, standing `agent-admin` session | 200, normal session on the key's decks (403 outside them) | 401 uniform envelope, no session |
+| `/mcp` follow-up on a live session (NOT-1440; enforced in `mcp-server.ts`) | — | 200 when the request carries the **current** admin secret; missing/wrong/replaced secret → 401 uniform envelope and the session is closed (`DELETE` always passes — it only ends the session) | 200 when the bearer still resolves to the session's grant (grant revalidation, unchanged) | 401 uniform envelope (bearer-free follow-up without the current secret), session closed |
 | `POST /api/trusted-session/mcp/connect-deck` | `requireTrustedWriter` | 200 (creates the session; body `standingAdminSecret` marks standing admin on bearer-free binds) | via `/mcp` only (the MCP server sends the box secret it read itself) | 403 `DASHBOARD_REQUIRED`, no session created — with or without a body `grantId` |
 | `GET /api/launch/decks` | `requireAgentGrantOrDashboard` | 200, every deck | 200, only the key's decks | 401 `GRANT_REQUIRED` |
 | `GET /api/launch/decks/:id/playbooks` | `requireAgentGrantOrDashboard` | 200 | 200 on the key's decks, 403 `RESOURCE_OUT_OF_SCOPE` elsewhere | 401 `GRANT_REQUIRED` |
 
-Session recovery from a stale session id follows the same rule: a bearer-free recovery requires the correct admin secret — even when no deck would resolve (the NOT-101 404, which echoes the session id plus instance metadata, is only for proved callers whose session cannot be recovered) — and a key recovery recovers only its own grant's deck. The admin secret is **not** re-checked on later requests of a live session. On the launch routes a presented key resolves before the standing-admin header, so a key plus the admin secret lists only the key's decks there too.
+Session recovery from a stale session id follows the same rule: a bearer-free recovery requires the correct admin secret — even when no deck would resolve (the NOT-101 404, which echoes the session id plus instance metadata, is only for proved callers whose session cannot be recovered) — and a key recovery recovers only its own grant's deck. The admin secret **is** re-checked on every later request of a live bearer-free (admin) session (NOT-1440): a follow-up with the header missing, wrong, or carrying a secret replaced in the `admin-secret` file gets the uniform 401 envelope and the session is closed, so replacing the secret ends live admin sessions at their next request and the client re-initializes with the new secret; the check is local (mtime-cached file read) and adds no backend round trip. Key sessions keep their per-request grant revalidation and are unaffected by a secret replacement. On the launch routes a presented key resolves before the standing-admin header, so a key plus the admin secret lists only the key's decks there too.
 
 ## CSRF and hosted same-origin
 
@@ -98,6 +99,7 @@ Session recovery from a stale session id follows the same rule: a bearer-free re
 | Principal-aware client scope | `client-scope.test.ts` — NOT-773 |
 | Policy registry enumeration | `route-policy-registry.test.ts` |
 | Connection proof (NOT-1439): `/mcp` table, connect-deck policy, launch proof | `standing-admin.http.test.ts` — `NOT-1439: connection proof table`; `trusted-session.launch.test.ts` — `NOT-1439: connect-deck without the admin secret…`; `route-policy-registry.test.ts` — `NOT-1439`; `launch.test.ts` — `NOT-1439` cases |
+| Per-request admin-secret re-check (NOT-1440): replaced/missing/wrong secret on follow-ups, key sessions unaffected | `standing-admin.http.test.ts` — `NOT-1440:` cases |
 | Legacy execution routes | `agent-runs.test.ts` covers the retirement response and authorization boundaries. |
 | Elevation approve cookie path | `auth-matrix.test.ts` — `elevation request → dashboard approve → deck creation succeeds` |
 | Elevation approve without dashboard | `trusted-session.launch.test.ts` — `approval fails explicitly without a dashboard session` |

@@ -2475,6 +2475,39 @@ export class AgentDeckMCPServer {
   }
 
   /**
+   * NOT-1440: re-check the admin secret on every follow-up request of a
+   * bearer-free (admin-secret) session — the mirror of
+   * {@link requireGrantFollowUp} for key sessions. The presented secret is
+   * verified locally against the current box secret (read through the
+   * mtime-cached file read, so an unchanged secret adds no backend round
+   * trip). A missing or wrong secret — including the old secret after the
+   * admin-secret file was replaced — gets the uniform 401 and closes the
+   * session, so replacing the secret ends live admin sessions at their
+   * next request; the client re-initializes with the new secret. Key
+   * sessions never reach here. Two exemptions: a DELETE only terminates
+   * the session, so it always passes (it can expose nothing), and an
+   * unassigned session is explain-only with no deck access to protect.
+   */
+  private requireAdminFollowUp(sessionId: string, req: Request, res: Response): boolean {
+    if (skipDeckHeaderAuth() || req.method === 'DELETE') {
+      return true;
+    }
+    if (this.sessionBinding.isUnassigned(sessionId)) {
+      return true;
+    }
+    if (hasCorrectStandingAdmin(req)) {
+      return true;
+    }
+    console.warn(
+      '[agent-deck] Admin-secret follow-up auth failed (session closed):',
+      `sessionId=${sessionId}`,
+    );
+    this.sendGrantRequired(res);
+    void this.startCleanupSession(sessionId, { closeTransport: true });
+    return false;
+  }
+
+  /**
    * The launch-bound workspace comes from
    * the launcher only — the workspace header on the initial launch request or
    * the host's AGENT_DECK_WORKSPACE — never from `bind_workspace` or a
@@ -3066,6 +3099,11 @@ export class AgentDeckMCPServer {
       // is unusable there — fail closed before touching the transport.
       if (isBearerGrantRequired()) {
         this.sendGrantRequired(res);
+        return;
+      }
+      // NOT-1440: a bearer-free session re-proves the current admin
+      // secret on every request; a failure answers 401 and closes it.
+      if (!this.requireAdminFollowUp(sessionId, req, res)) {
         return;
       }
       if (!(await this.requireFollowUpDeckHeader(sessionId, req, res))) {
@@ -3963,6 +4001,11 @@ export class AgentDeckMCPServer {
       }
       if (bearerRequired) {
         this.sendGrantRequired(res);
+        return false;
+      }
+      // NOT-1440: the same per-request admin-secret rule on GET
+      // (DELETE is exempt inside the helper — it only ends the session).
+      if (!this.requireAdminFollowUp(sessionId, req, res)) {
         return false;
       }
       return this.requireFollowUpDeckHeader(sessionId, req, res);

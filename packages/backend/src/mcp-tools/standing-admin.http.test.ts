@@ -62,6 +62,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     'AGENT_DECK_STUB_SYNC',
     'AGENT_DECK_WORKSPACE',
     'AGENT_DECK_ADMIN_SECRET',
+    'AGENT_DECK_HOME',
     MCP_REQUIRE_BEARER_ENV_VAR,
   ];
 
@@ -1004,6 +1005,207 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     for (const row of rows) {
       await row.run();
     }
+  });
+
+  // NOT-1440: the admin secret is re-checked on every request of a
+  // bearer-free (admin-secret) session. Raw fetches are used for the
+  // file-backed cases so the harness's env-secret injection cannot mask
+  // the file replacement.
+  const FILE_OLD_SECRET = 'not1440-old-admin-secret-file-value-0123456789abcdef';
+  const FILE_NEW_SECRET = 'not1440-new-admin-secret-file-value-0123456789abcdef-extra';
+
+  function useFileAdminSecret(ctx: Ctx, secret: string): string {
+    process.env.AGENT_DECK_HOME = ctx.home;
+    delete process.env.AGENT_DECK_ADMIN_SECRET;
+    const secretPath = path.join(ctx.home, 'admin-secret');
+    fs.writeFileSync(secretPath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
+    return secretPath;
+  }
+
+  function replaceFileAdminSecret(secretPath: string, secret: string): void {
+    fs.writeFileSync(secretPath, `${secret}\n`, { encoding: 'utf8', mode: 0o600 });
+    // Make the replacement unmissable for mtime-cached readers even on
+    // coarse-timestamp filesystems.
+    const bumped = new Date(Date.now() + 5_000);
+    fs.utimesSync(secretPath, bumped, bumped);
+  }
+
+  async function rawMcpPost(
+    ctx: Ctx,
+    payload: unknown,
+    headers: Record<string, string>,
+  ): Promise<Response> {
+    return fetch(`http://127.0.0.1:${ctx.port}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  function rawInitPayload(id: number) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'vitest-not1440', version: '1.0.0' },
+      },
+    };
+  }
+
+  function rawToolCallPayload(id: number, name: string) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name, arguments: {} },
+    };
+  }
+
+  async function expectRawToolOk(response: Response, deckId: string): Promise<void> {
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    expect(body.result?.isError, JSON.stringify(body)).not.toBe(true);
+    const data = JSON.parse(body.result?.content?.[0]?.text ?? '{}') as { id?: string };
+    expect(data.id).toBe(deckId);
+  }
+
+  it('NOT-1440: replaced admin secret ends the admin session at its next request; new connection with the new secret works', async () => {
+    const ctx = await setup();
+    const secretPath = useFileAdminSecret(ctx, FILE_OLD_SECRET);
+    const oldHeaders = {
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: FILE_OLD_SECRET,
+    };
+
+    const init = await rawMcpPost(ctx, rawInitPayload(9101), oldHeaders);
+    expect(init.status).toBe(200);
+    await init.json();
+    const sessionId = init.headers.get('mcp-session-id');
+    expect(sessionId).toBeTruthy();
+    expect(runtimeMode(ctx, sessionId!)).toBe('agent-admin');
+
+    // A successful tool call under the old secret.
+    await expectRawToolOk(
+      await rawMcpPost(ctx, rawToolCallPayload(9102, 'get_bound_deck'), {
+        'mcp-session-id': sessionId!,
+        ...oldHeaders,
+      }),
+      ctx.deckA.id,
+    );
+
+    // Replace the admin secret file; the live session still presents the old one.
+    replaceFileAdminSecret(secretPath, FILE_NEW_SECRET);
+    const rotated = await rawMcpPost(ctx, rawToolCallPayload(9103, 'get_bound_deck'), {
+      'mcp-session-id': sessionId!,
+      ...oldHeaders,
+    });
+    expect(rotated.status).toBe(401);
+    expect(rotated.headers.get('www-authenticate')).toBe('Bearer');
+    const rotatedBody = (await rotated.json()) as { error: { message: string } };
+    expect(rotatedBody.error.message).toContain('GRANT_REQUIRED');
+
+    // A later request on the same session id is not served.
+    const later = await rawMcpPost(ctx, rawToolCallPayload(9104, 'get_bound_deck'), {
+      'mcp-session-id': sessionId!,
+      ...oldHeaders,
+    });
+    expect(later.status).toBe(401);
+    await later.json();
+
+    // A new connection presenting the new secret gets an admin session.
+    const newHeaders = {
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: FILE_NEW_SECRET,
+    };
+    const newInit = await rawMcpPost(ctx, rawInitPayload(9105), newHeaders);
+    expect(newInit.status).toBe(200);
+    await newInit.json();
+    const newSessionId = newInit.headers.get('mcp-session-id');
+    expect(newSessionId).toBeTruthy();
+    expect(newSessionId).not.toBe(sessionId);
+    expect(runtimeMode(ctx, newSessionId!)).toBe('agent-admin');
+    await expectRawToolOk(
+      await rawMcpPost(ctx, rawToolCallPayload(9106, 'get_bound_deck'), {
+        'mcp-session-id': newSessionId!,
+        ...newHeaders,
+      }),
+      ctx.deckA.id,
+    );
+  });
+
+  it('NOT-1440: follow-up of an admin session with the secret header missing or wrong gets the uniform 401', async () => {
+    const ctx = await setup();
+
+    // Missing header.
+    const missingSession = await open(ctx, standingHeaders(ctx.deckA.id));
+    const ok = await call(ctx, missingSession, 'get_bound_deck', {});
+    expect(ok.isError, JSON.stringify(ok.data)).toBe(false);
+    const missing = await rawMcpPost(ctx, rawToolCallPayload(9201, 'get_bound_deck'), {
+      'mcp-session-id': missingSession.id,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+    });
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get('www-authenticate')).toBe('Bearer');
+    const missingBody = (await missing.json()) as { error: { message: string } };
+    expect(missingBody.error.message).toContain('GRANT_REQUIRED');
+
+    // Wrong header.
+    const wrongSession = await open(ctx, standingHeaders(ctx.deckA.id));
+    const wrong = await rawMcpPost(ctx, rawToolCallPayload(9202, 'get_bound_deck'), {
+      'mcp-session-id': wrongSession.id,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: 'wrong-secret-value-that-does-not-match-00',
+    });
+    expect(wrong.status).toBe(401);
+    expect(wrong.headers.get('www-authenticate')).toBe('Bearer');
+    const wrongBody = (await wrong.json()) as { error: { message: string } };
+    expect(wrongBody.error.message).toContain('GRANT_REQUIRED');
+  });
+
+  it('NOT-1440: a key session succeeds before and after the admin secret file is replaced', async () => {
+    const ctx = await setup();
+    const secretPath = useFileAdminSecret(ctx, FILE_OLD_SECRET);
+    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+    const issued = ctx.grantStore.issueGrant({
+      label: 'not1440-key',
+      defaultDeck: ctx.deckA.id,
+      allowedDecks: [ctx.deckA.id],
+    });
+    const keyHeaders = {
+      authorization: `Bearer ${issued.token}`,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+    };
+
+    const init = await rawMcpPost(ctx, rawInitPayload(9301), keyHeaders);
+    expect(init.status).toBe(200);
+    await init.json();
+    const sessionId = init.headers.get('mcp-session-id');
+    expect(sessionId).toBeTruthy();
+    expect(runtimeMode(ctx, sessionId!)).toBe('normal');
+
+    await expectRawToolOk(
+      await rawMcpPost(ctx, rawToolCallPayload(9302, 'get_bound_deck'), {
+        'mcp-session-id': sessionId!,
+        ...keyHeaders,
+      }),
+      ctx.deckA.id,
+    );
+
+    replaceFileAdminSecret(secretPath, FILE_NEW_SECRET);
+
+    await expectRawToolOk(
+      await rawMcpPost(ctx, rawToolCallPayload(9303, 'get_bound_deck'), {
+        'mcp-session-id': sessionId!,
+        ...keyHeaders,
+      }),
+      ctx.deckA.id,
+    );
+    expect(runtimeMode(ctx, sessionId!)).toBe('normal');
   });
 
 });
