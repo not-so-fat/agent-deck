@@ -22,9 +22,11 @@ import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_HOST_SESSION_ID_HEADER,
   AGENT_DECK_RECOVERED_SESSION_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
 } from '@agent-deck/shared';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
+import { readAdminSecretSync } from './admin-secret';
 import { resolveHostSessionId } from './host-session';
 
 /** JSON-RPC message as it crosses the bridge — we route on shape, not on schema. */
@@ -254,6 +256,8 @@ export class McpStdioHttpBridge {
   private url: string;
   /** Launch headers as they stand now — re-read from the assignment on recovery. */
   private launchHeaders: Record<string, string>;
+  /** NOT-1439: resolved once (env/file are fixed per process); undefined = unresolved. */
+  private standingAdminSecretCache: string | null | undefined;
   /** The deck the client is working against: launch deck, or whatever it bound to. */
   private boundDeckId: string | undefined;
   /**
@@ -693,6 +697,17 @@ export class McpStdioHttpBridge {
     const hostSessionId = resolveHostSessionId();
     if (hostSessionId) {
       headers[AGENT_DECK_HOST_SESSION_ID_HEADER] = hostSessionId;
+    }
+    // NOT-1439: a bearer-free bridge connection proves the admin secret
+    // on every request (initialize is where the server requires it).
+    // A caller that already presents the header — or a key (Bearer) —
+    // keeps exactly what it sent; the secret value is never logged.
+    const headerKeys = Object.keys(headers).map((key) => key.toLowerCase());
+    if (!headerKeys.includes('authorization') && !headerKeys.includes(AGENT_DECK_STANDING_ADMIN_HEADER)) {
+      this.standingAdminSecretCache ??= readAdminSecretSync();
+      if (this.standingAdminSecretCache) {
+        headers[AGENT_DECK_STANDING_ADMIN_HEADER] = this.standingAdminSecretCache;
+      }
     }
     return headers;
   }

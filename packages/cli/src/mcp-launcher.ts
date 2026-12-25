@@ -17,6 +17,7 @@ import { PLAYBOOK_PIN_ENV_VAR } from '@agent-deck/backend/agent-run';
 import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_PLAYBOOK_PIN_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   assertTestOwnedPath,
   formatPlaybookPin,
@@ -29,6 +30,7 @@ import {
   readDeckSwitchApproval,
 } from './dashboard-open';
 import { buildMcpUrl, type McpEndpoint } from './mcp-config';
+import { readAdminSecret } from './admin-secret';
 import { clearKeychainAssignment, readAssignment, writeAssignment } from './assignment';
 import { readCliBackendPort } from './defaults';
 import { readCurrentManagedVersion } from './managed';
@@ -100,6 +102,13 @@ export async function resolveMcpLaunchPlan(
   // value is dropped, so only a well-formed pin ever travels.
   const pin = normalizePlaybookPin(process.env[PLAYBOOK_PIN_ENV_VAR]);
   const pinHeader = pin ? `${AGENT_DECK_PLAYBOOK_PIN_HEADER}: ${formatPlaybookPin(pin)}` : undefined;
+  // NOT-1439: bearer-free launch connections prove the admin secret.
+  // Read (never ensured/logged) so a missing secret simply connects
+  // headerless and the server answers the uniform 401 naming the fix.
+  const standingSecret = await readAdminSecret();
+  const standingHeader = standingSecret
+    ? `${AGENT_DECK_STANDING_ADMIN_HEADER}: ${standingSecret}`
+    : undefined;
   if (!assignment) {
     return {
       workspaceRoot,
@@ -107,6 +116,7 @@ export async function resolveMcpLaunchPlan(
       headers: [
         `${AGENT_DECK_WORKSPACE_HEADER}: ${workspaceRoot}`,
         ...(pinHeader ? [pinHeader] : []),
+        ...(standingHeader ? [standingHeader] : []),
       ],
       unassigned: true,
     };
@@ -133,6 +143,7 @@ export async function resolveMcpLaunchPlan(
       `${AGENT_DECK_DECK_ID_HEADER}: ${assignment.deckId}`,
       `${AGENT_DECK_WORKSPACE_HEADER}: ${workspaceRoot}`,
       ...(pinHeader ? [pinHeader] : []),
+      ...(standingHeader ? [standingHeader] : []),
     ],
   };
 }

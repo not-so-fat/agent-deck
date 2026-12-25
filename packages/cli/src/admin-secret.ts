@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -38,6 +39,26 @@ export async function readAdminSecret(): Promise<string | null> {
     const secretPath = await getAdminSecretPath();
     const value = await fs.readFile(secretPath, 'utf8');
     const trimmed = value.trim();
+    return trimmed.length >= 32 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * NOT-1439: synchronous read for the stdio bridge's per-request header
+ * builder. Same env-then-file precedence as {@link readAdminSecret};
+ * null when no usable secret exists (the bridge then sends no proof
+ * header and the server answers the uniform 401 naming the fix).
+ */
+export function readAdminSecretSync(): string | null {
+  const fromEnv = process.env.AGENT_DECK_ADMIN_SECRET?.trim();
+  if (fromEnv && fromEnv.length >= 32) {
+    return fromEnv;
+  }
+  try {
+    const secretPath = path.join(resolveAgentDeckHome(), ADMIN_SECRET_FILENAME);
+    const trimmed = fsSync.readFileSync(secretPath, 'utf8').trim();
     return trimmed.length >= 32 ? trimmed : null;
   } catch {
     return null;
