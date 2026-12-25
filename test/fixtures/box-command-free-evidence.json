@@ -1,0 +1,8 @@
+{
+  "ticket": "NOT-1487",
+  "suite": "agent-box command-free suite (provisioning, submit lookup, and leader selection without the Deck worker-decks command)",
+  "result": "pass",
+  "recordedAt": "2026-12-25",
+  "frozenExportFixture": "test/fixtures/worker-decks-frozen-export.json",
+  "note": "Recorded result of the landed Box dependency for NOT-1487. Retirement is blocked unless this record exists and result is pass. The frozen export fixture stays in the prior-release worker-decks.json v1 format so the previous Deck release can still read it for rollback."
+}
