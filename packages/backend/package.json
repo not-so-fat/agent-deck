@@ -1,6 +1,6 @@
 {
   "name": "@agent-deck/backend",
-  "version": "4.1.0",
+  "version": "4.1.1",
   "description": "Agent Deck backend API, MCP server, and vault",
   "repository": {
     "type": "git",
@@ -63,7 +63,7 @@
   },
   "dependencies": {
     "@1password/sdk": "^0.6.0",
-    "@agent-deck/shared": "^4.1.0",
+    "@agent-deck/shared": "^4.1.1",
     "@fastify/compress": "^8.3.1",
     "@fastify/cors": "^10.0.0",
     "@fastify/static": "^10.1.12",

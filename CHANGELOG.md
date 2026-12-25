@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.1.1 — 2026-12-25
+
+check worker and MCP output for 1Password secret leaks
+
+- NOT-1531: Check Agent Deck worker and MCP output for 1Password secret leaks (#356)
+- ci: run release smoke after the workspace build (#354)
+- Isolate setup and use header fixtures from stray ancestor .git markers (#355)
+
 ## 4.1.0 — 2026-12-25
 
 1Password SDK secret store; retire worker-decks and admin elevation by approval
