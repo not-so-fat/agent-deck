@@ -34,7 +34,21 @@ vi.mock('./assignment', async () => {
 
 const tmpDirs: string[] = [];
 
+// NOT-1439: a leaked AGENT_DECK_ADMIN_SECRET from an earlier file in
+// this worker would add the standing-admin header to every plan; these
+// cases assert the exact header list with no readable box secret.
+let previousAdminSecret: string | undefined;
+beforeEach(() => {
+  previousAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+  delete process.env.AGENT_DECK_ADMIN_SECRET;
+});
+
 afterEach(() => {
+  if (previousAdminSecret === undefined) {
+    delete process.env.AGENT_DECK_ADMIN_SECRET;
+  } else {
+    process.env.AGENT_DECK_ADMIN_SECRET = previousAdminSecret;
+  }
   vi.restoreAllMocks();
   clearKeychainAssignment.mockClear();
   for (const dir of tmpDirs.splice(0)) {
@@ -97,6 +111,21 @@ describe('mcp-launch assignment headers', () => {
     ]);
     expect(plan.headers.join('\n')).not.toMatch(/Authorization/i);
     expect(clearKeychainAssignment).not.toHaveBeenCalled();
+  });
+
+  it('NOT-1439: presents the admin secret when one is readable', async () => {
+    process.env.AGENT_DECK_ADMIN_SECRET = 'not1439-launcher-test-secret-0123456789ab';
+    const workspace = makeWorkspace();
+    await writeAssignment(workspace, {
+      deckId: 'deck-v3',
+      deckName: 'dev',
+      mcpUrl: 'http://127.0.0.1:1110/mcp',
+    });
+
+    const plan = await resolveMcpLaunchPlan(workspace, endpoint);
+    expect(plan.headers).toContain(
+      `x-agent-deck-standing-admin: not1439-launcher-test-secret-0123456789ab`,
+    );
   });
 
   // What the bridge calls before it replays a handshake (NOT-101): an approved

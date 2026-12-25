@@ -4,9 +4,11 @@ import path from 'node:path';
 
 import {
   AGENT_DECK_DECK_ID_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   assertTestOwnedPath,
 } from '@agent-deck/shared';
+import { readAdminSecret } from './admin-secret';
 import { readAssignment } from './assignment';
 import { isTcpPortOpen, listListeningPids, probeAgentDeck } from './ports';
 import { readCliBackendPort, parseCliMcpPort } from './defaults';
@@ -286,7 +288,13 @@ export async function runDebugMcp(): Promise<number> {
   }
 
   if (probePlan.shouldProbe) {
-    const init = await probeMcpInitialize(probe.mcpUrl, probePlan.launchHeaders);
+    // NOT-1439: the probe initialize must prove the admin secret like
+    // every bearer-free connection; present the box secret when readable.
+    const adminSecret = await readAdminSecret();
+    const probeHeaders = adminSecret
+      ? { ...probePlan.launchHeaders, [AGENT_DECK_STANDING_ADMIN_HEADER]: adminSecret }
+      : probePlan.launchHeaders;
+    const init = await probeMcpInitialize(probe.mcpUrl, probeHeaders);
     if (init.ok) {
       console.log(`OK  ${init.detail} (same deck headers the host connection sends)`);
     } else {
