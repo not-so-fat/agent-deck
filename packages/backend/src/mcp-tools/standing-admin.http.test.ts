@@ -29,7 +29,6 @@ import { ClientGrantStore } from '../auth/client-grants';
 import { MCP_REQUIRE_BEARER_ENV_VAR, type AgentDeckMCPServer } from '../mcp-server';
 import { DatabaseManager } from '../models/database';
 import { LiveDisplayRegistry } from '../scope/live-display-registry';
-import { registerAgentRunRoutes } from '../routes/agent-runs';
 import { registerCredentialRoutes } from '../routes/credentials';
 import { registerDeckRoutes } from '../routes/decks';
 import { registerPlaybookRoutes } from '../routes/playbooks';
@@ -198,7 +197,6 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     });
     await fastify.register(registerTrustedSessionRoutes, { prefix: '/api/trusted-session' });
     await fastify.register(registerScopeRoutes, { prefix: '/api/scope' });
-    await fastify.register(registerAgentRunRoutes, { prefix: '/api' });
     await fastify.listen({ port: 0, host: '127.0.0.1' });
     servers.push(fastify);
     const address = fastify.server.address();
@@ -1045,6 +1043,21 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       body: JSON.stringify(payload),
     });
   }
+
+  it('ignores the retired run-token header without granting access', async () => {
+    const ctx = await setup();
+    useFileAdminSecret(ctx, FILE_OLD_SECRET);
+    const headers = { 'x-agent-deck-run-token': 'obsolete', [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id };
+    const denied = await rawMcpPost(ctx, rawInitPayload(9401), headers);
+    expect(denied.status).toBe(401);
+    expect(denied.headers.get('mcp-session-id')).toBeNull();
+    const allowed = await rawMcpPost(ctx, rawInitPayload(9402), {
+      ...headers,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: FILE_OLD_SECRET,
+    });
+    expect(allowed.status).toBe(200);
+    await allowed.json();
+  });
 
   function rawInitPayload(id: number) {
     return {

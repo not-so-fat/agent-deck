@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
-import { authenticateRunGrant } from '../agent-run-api/auth';
 import { parseBearerToken } from '../lib/http-auth';
 import {
   enforcePolicy,
@@ -136,23 +135,6 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
         return;
       }
       // No bearer: fall through to agent-session resolution below.
-    }
-
-    if (policy === 'requireRunGrantOrDashboard') {
-      const owner = await resolveDashboardPrincipal(request, fastify.trustedSessionStore);
-      if (owner) {
-        request.requestPrincipal = owner;
-        return;
-      }
-    }
-
-    if (policy === 'requireRunGrant' || policy === 'requireRunGrantOrDashboard') {
-      const grant = authenticateRunGrant(request, fastify);
-      if (grant instanceof TrustedAuthError) {
-        return sendTrustedAuthError(reply, grant);
-      }
-      request.requestPrincipal = { kind: 'grant', grant };
-      return;
     }
 
     try {

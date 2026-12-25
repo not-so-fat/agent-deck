@@ -98,13 +98,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
     pattern: /^\/api\/trusted-session\/deck-assignment\/[^/]+$/,
     policy: 'requireAgentOrDashboard',
   },
-  { methods: ['POST'], pattern: /^\/api\/trusted-session\/agent-runs$/, policy: 'requireAgentResource' },
-  { methods: ['GET'], pattern: /^\/api\/trusted-session\/agent-runs\/[^/]+$/, policy: 'requireAgentResource' },
-  {
-    methods: ['POST'],
-    pattern: /^\/api\/trusted-session\/agent-runs\/[^/]+\/cancel$/,
-    policy: 'requireAgentResource',
-  },
   { methods: ['GET'], pattern: /^\/api\/scope\/deck$/, policy: 'requireAgentResource' },
   { methods: ['POST'], pattern: /^\/api\/scope\/live-display$/, policy: 'requireAgentResource' },
   { methods: ['DELETE'], pattern: /^\/api\/scope\/live-display\/[^/]+$/, policy: 'requireAgentResource' },
@@ -161,7 +154,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/audit$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/agent-grants$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/agent-grants\/[^/]+\/revoke$/, policy: 'requireDashboard' },
-  { methods: ['POST'], pattern: /^\/api\/agent-grants\/[^/]+\/renew$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/feedback-signals$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/feedback-signals\/count$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/feedback-signals\/discard$/, policy: 'requireDashboard' },
@@ -212,16 +204,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
     pattern: /^\/api\/trusted-session\/deck-assignment\/[^/]+\/resolve$/,
     policy: 'requireDashboard',
   },
-
-  // NOT-480: agent runs — bearer grant with the explicit run capability only.
-  // NOT-481: the owner dashboard may also discover, inspect, and cancel any run.
-  { methods: ['POST'], pattern: /^\/api\/agent-runs$/, policy: 'requireRunGrant' },
-  { methods: ['GET'], pattern: /^\/api\/agent-runs\/[^/]+$/, policy: 'requireRunGrantOrDashboard' },
-  { methods: ['GET'], pattern: /^\/api\/agent-runs\/[^/]+\/events$/, policy: 'requireRunGrantOrDashboard' },
-  { methods: ['POST'], pattern: /^\/api\/agent-runs\/[^/]+\/cancel$/, policy: 'requireRunGrantOrDashboard' },
-  // NOT-486: changes and finalization belong to the creating grant only.
-  { methods: ['GET'], pattern: /^\/api\/agent-runs\/[^/]+\/changes$/, policy: 'requireRunGrant' },
-  { methods: ['POST'], pattern: /^\/api\/agent-runs\/[^/]+\/finalize$/, policy: 'requireRunGrant' },
 
   // Agent or dashboard (dual-auth routes — handler branches on principal kind)
   { methods: ['GET'], pattern: /^\/api\/decks$/, policy: 'requireAgentOrDashboard' },

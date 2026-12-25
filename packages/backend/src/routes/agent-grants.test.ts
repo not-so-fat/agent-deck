@@ -241,9 +241,7 @@ describe('owner-only agent grants (NOT-318)', () => {
     expect(listed).not.toHaveProperty('finalizationEnabled');
 
     // NOT-1393: per-run runner grants are retired. Presenting runner
-    // scope at issuance fails closed without minting anything, and the
-    // renew endpoint answers a retired 404 — the standing grant above
-    // is unaffected.
+    // scope at issuance fails closed without minting anything.
     const runnerAttempt = await fastify.inject({
       method: 'POST',
       url: '/api/agent-grants',
@@ -266,6 +264,8 @@ describe('owner-only agent grants (NOT-318)', () => {
       headers: auth,
     });
     expect(renew.statusCode).toBe(404);
+    expect(resolveRoutePolicy('POST', `/api/agent-grants/${grant.id}/renew`)).toBeNull();
+    expect(renew.json()).toEqual({ success: false, error: 'Not found' });
   });
 
   it('the capabilities route is gone: PUT answers 404 with no policy row (NOT-1435)', async () => {

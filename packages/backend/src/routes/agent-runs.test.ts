@@ -2,8 +2,7 @@
  * NOT-1313: Deck forwarding and local worker execution are retired.
  *
  * Evidence for: the MCP inventory exposes no execution tools; legacy
- * agent-run endpoints answer retired/404 with no process launches, no
- * memory checks, and no pid/run files at startup or on call; and the
+ * agent-run endpoints receive generic 404s without run files. The
  * retained worker-grant boundary still retrieves a skill (playbook),
  * records feedback, and rejects a revoked token — all without run files.
  *
@@ -30,7 +29,7 @@ import { PlaybookManager } from '../playbooks/playbook-manager';
 import { FileStoreWriter } from '../store/writer';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
-import { registerAgentRunRoutes } from './agent-runs';
+import { resolveRoutePolicy } from '../trusted-session/route-policy-registry';
 import { registerPlaybookPatchRoutes } from './playbook-patches';
 import { registerPlaybookRoutes } from './playbooks';
 
@@ -73,29 +72,6 @@ function filesUnder(root: string): string[] {
   return found;
 }
 
-/**
- * A launch-counting stand-in for the retired run service. The retired
- * routes must never touch it: registration and calls stay launch-free.
- */
-function fakeRunService() {
-  return {
-    homeDir: makeHome(),
-    reconcile: vi.fn(() => []),
-    reconcileRunnerRuns: vi.fn(async () => []),
-    liveRunIds: vi.fn(() => []),
-    shutdown: vi.fn(),
-    launch: vi.fn(async () => {
-      throw new Error('retired stub must never launch');
-    }),
-    validate: vi.fn(async () => ({ ok: true })),
-    capabilities: vi.fn(async () => []),
-    status: vi.fn(() => ({ found: false })),
-    record: vi.fn(() => null),
-    events: vi.fn(() => null),
-    cancel: vi.fn(async () => ({ kind: 'already_terminal', state: 'ended' })),
-  };
-}
-
 async function buildApp() {
   const home = makeHome();
   const db = new DatabaseManager(':memory:');
@@ -124,7 +100,6 @@ async function buildApp() {
   const playbookManager = new PlaybookManager(db, new FileStoreWriter());
   const patchManager = new PatchManager(db, playbookManager);
   const session = sessions.createRuntimeSession({ deckId: deck.id });
-  const service = fakeRunService();
 
   const fastify = Fastify();
   fastify.decorate('db', db);
@@ -136,17 +111,11 @@ async function buildApp() {
   registerHttpPolicyHook(fastify);
   await fastify.register(registerPlaybookRoutes, { prefix: '/api/playbooks' });
   await fastify.register(registerPlaybookPatchRoutes, { prefix: '/api/playbook-patches' });
-  // Legacy option kept so this fixture also loads against the pre-retirement
-  // routes; the retired implementation ignores it.
-  await fastify.register(registerAgentRunRoutes, {
-    prefix: '/api',
-    service: service as never,
-  });
   await fastify.ready();
   apps.push(fastify);
 
   const grant = grants.issueGrant({ label: 'fleet-worker', defaultDeck: deck.id, runsEnabled: true });
-  return { fastify, db, home, sessions, grants, deck, otherDeck, playbook, otherPlaybook, session, grant, service, patchManager };
+  return { fastify, db, home, sessions, grants, deck, otherDeck, playbook, otherPlaybook, session, grant, patchManager };
 }
 
 type App = Awaited<ReturnType<typeof buildApp>>;
@@ -190,12 +159,9 @@ describe('agent-run retirement (NOT-1313)', () => {
     expect(agentRun.workerEnv).toBeTypeOf('function');
   });
 
-  it('retires every legacy execution endpoint with no launches and no run files', async () => {
+  it('leaves legacy execution endpoints unregistered', async () => {
     const app = await buildApp();
-    // Registration alone (%startup%) launches nothing and writes no records.
-    expect(app.service.launch).not.toHaveBeenCalled();
     expect(filesUnder(app.home)).toEqual([]);
-    expect(filesUnder(app.service.homeDir)).toEqual([]);
 
     const runId = RUN_ID;
     const calls: Array<{ method: string; url: string; headers?: Record<string, string>; payload?: unknown }> = [
@@ -219,18 +185,13 @@ describe('agent-run retirement (NOT-1313)', () => {
         ...(call.payload !== undefined ? { payload: call.payload as Record<string, unknown> } : {}),
       });
       expect(response.statusCode, `${call.method} ${call.url}`).toBe(404);
-      expect(response.json(), `${call.method} ${call.url}`).toMatchObject({
-        success: false,
-        error_code: 'RUN_NOT_FOUND',
-      });
+      expect(resolveRoutePolicy(call.method, call.url)).toBeNull();
+      expect(response.json()).toEqual({ success: false, error: 'Not found' });
       expect(response.body, `${call.method} ${call.url}`).not.toMatch(/"pid"|logPath|do not run this/);
     }
 
     vi.unstubAllEnvs();
-    expect(app.service.launch).not.toHaveBeenCalled();
-    expect(app.service.validate).not.toHaveBeenCalled();
     expect(filesUnder(app.home)).toEqual([]);
-    expect(filesUnder(app.service.homeDir)).toEqual([]);
     expect(fs.existsSync(path.join(app.home, 'runs'))).toBe(false);
   });
 });
