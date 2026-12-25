@@ -294,9 +294,14 @@ describe('sync leader operating instructions via MCP (NOT-1408)', () => {
       operatingInstructions: readSource(agentBox),
     });
 
-    // Normal (non-admin) session on the same deck.
+    // Normal (non-admin) session on the same deck. NOT-1439: connecting
+    // proves the admin secret (standing-admin), so exit admin mode first.
     const normalHeaders = { [AGENT_DECK_DECK_ID_HEADER]: ctx.leaderDeck.id };
     const normalSessionId = await openSession(ctx.port, nextId(), normalHeaders);
+    const exited = await callToolMcpResult(
+      ctx.port, normalSessionId, 'exit_admin_mode', {}, nextId(), normalHeaders,
+    );
+    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
     const denied = await callToolMcpResult(
       ctx.port, normalSessionId, 'set_operating_instructions',
       { operatingInstructions: FIXTURE_V2 }, nextId(), normalHeaders,

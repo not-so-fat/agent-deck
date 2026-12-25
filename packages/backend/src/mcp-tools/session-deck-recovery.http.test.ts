@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AGENT_DECK_DECK_ID_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   writeDefaultDeck,
 } from '@agent-deck/shared';
@@ -30,6 +31,12 @@ import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 
 const MCP_ACCEPT = 'application/json, text/event-stream';
+
+// NOT-1439: bearer-free connects must prove the admin secret; this
+// file's shared `post` helper sends it (unless a Bearer or an explicit
+// standing header is already present) and the env sets the box secret
+// both in-process servers verify against.
+const TEST_ADMIN_SECRET = 'not1439-session-recovery-admin-secret-0123456789';
 
 type Deck = { id: string; name: string };
 
@@ -83,6 +90,7 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     'AGENT_DECK_STUB_SYNC',
     'AGENT_DECK_HOME',
     'AGENT_DECK_HOSTED_MODE',
+    'AGENT_DECK_ADMIN_SECRET',
     MCP_REQUIRE_BEARER_ENV_VAR,
   ];
 
@@ -93,6 +101,7 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER = '0';
     process.env.AGENT_DECK_MCP_SKIP_ADMIN_CHECK = '0';
     process.env.AGENT_DECK_STUB_SYNC = 'off';
+    process.env.AGENT_DECK_ADMIN_SECRET = TEST_ADMIN_SECRET;
     delete process.env.AGENT_DECK_HOSTED_MODE;
     delete process.env[MCP_REQUIRE_BEARER_ENV_VAR];
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'not634-home-'));
@@ -192,9 +201,14 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     payload: unknown,
     headers: Record<string, string>,
   ): Promise<RawMcpResponse> {
+    const keys = Object.keys(headers).map((key) => key.toLowerCase());
+    const withProof =
+      keys.includes('authorization') || keys.includes(AGENT_DECK_STANDING_ADMIN_HEADER)
+        ? headers
+        : { ...headers, [AGENT_DECK_STANDING_ADMIN_HEADER]: TEST_ADMIN_SECRET };
     const response = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...headers },
+      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...withProof },
       body: JSON.stringify(payload),
     });
     const body = (await response.json().catch(() => null)) as any;
@@ -396,7 +410,7 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     expect(after.data?.active_source).toBe('session');
   });
 
-  it('lease expiry does not erase the approved deck; recovery is normal mode, not admin', async () => {
+  it('lease expiry does not erase the approved deck; recovery is a fresh session, not a restored elevation', async () => {
     const [deckA, deckB] = await createDecks('alpha', 'beta');
     useDefaultDeck(deckA);
     await startDaemon();
@@ -436,7 +450,11 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
       )
       .all(deckB.id) as Array<{ mode: string; admin_expires_at: string | null }>;
     expect(runtimeRows).toHaveLength(1);
-    expect(runtimeRows[0]).toEqual({ mode: 'normal', admin_expires_at: null });
+    // NOT-1439: the fresh runtime session is standing-admin because the
+    // recovering client presented the admin secret — not because the
+    // expired elevation above was restored (its row is gone).
+    expect(runtimeRows[0].mode).toBe('agent-admin');
+    expect(runtimeRows[0].admin_expires_at).toBeTruthy();
   });
 
   it('a later approved B→C replaces B; a declined switch leaves B', async () => {

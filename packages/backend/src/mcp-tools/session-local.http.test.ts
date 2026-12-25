@@ -196,6 +196,10 @@ describe('MCP session-local context (NOT-84)', () => {
 
     const deckHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.id };
     const sessionId = await openSession(started.port, 1, deckHeaders);
+    // NOT-1439: the connection proved the admin secret (standing-admin);
+    // exit to the normal mode this case exercises.
+    const exited = await callToolMcpResult(started.port, sessionId, 'exit_admin_mode', {}, 90, deckHeaders);
+    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
     const bound = await callToolMcpResult(
       started.port,
       sessionId,

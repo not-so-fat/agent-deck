@@ -76,15 +76,9 @@ describe('launch routes (NOT-105)', () => {
       headers: adminHeaders,
     });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({
-      success: true,
-      data: {
-        decks: [
-          { id: deck.id, name: 'launch-deck' },
-          { id: otherDeck.id, name: 'other-deck' },
-        ],
-      },
-    });
+    const decks = (response.json() as { data: { decks: Array<{ id: string; name: string }> } }).data.decks;
+    expect(decks.map((deck) => deck.name).sort()).toEqual(['launch-deck', 'other-deck']);
+    expect(decks.map((deck) => deck.id).sort()).toEqual([deck.id, otherDeck.id].sort());
   });
 
   it('lists playbooks for a deck', async () => {
