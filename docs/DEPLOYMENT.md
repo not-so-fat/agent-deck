@@ -28,12 +28,14 @@ As an alternative to `AGENT_DECK_VAULT_KEY`, set
 1Password **Connect** server (`AGENT_DECK_ONEPASSWORD_CONNECT_URL`), a
 Connect API token issued by that server for the single dedicated vault
 (`AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN`, VPS-only), and that vault's ID
-(`AGENT_DECK_ONEPASSWORD_VAULT_ID`). A 1Password service-account token is
-**not** accepted — Connect tokens are a separate credential issued by your
-own Connect server. See [ONEPASSWORD_VAULT.md](ONEPASSWORD_VAULT.md) for
+(`AGENT_DECK_ONEPASSWORD_VAULT_ID`) — or, with no Connect deployment,
+`AGENT_DECK_SECRET_STORE=onepassword-sdk` with a scoped 1Password
+service-account token (`AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN`,
+backend-only) and the same single vault ID (NOT-1484). A 1Password
+service-account token is **not** accepted by Connect mode, and a Connect
+token is not used in SDK mode. See [ONEPASSWORD_VAULT.md](ONEPASSWORD_VAULT.md) for
 required permissions, retry limits, and rollback; switching stores never
-migrates secrets implicitly. In the Compose deployment below, these four
-variables are interpolated into the backend container from `.env`;
+migrates secrets implicitly. In the Compose deployment below, these variables are interpolated into the backend container from `.env`;
 `AGENT_DECK_VAULT_KEY` may then be omitted.
 
 The image fixes `AGENT_DECK_HOME=/data`. The MCP role additionally uses
@@ -96,6 +98,11 @@ AGENT_DECK_OWNER_BOOTSTRAP_SECRET=<long-random-bootstrap-secret>
 #AGENT_DECK_ONEPASSWORD_CONNECT_URL=<connect-server-base-url>
 #AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN=<connect-api-token>
 #AGENT_DECK_ONEPASSWORD_VAULT_ID=<dedicated-vault-id>
+# Alternative with no Connect deployment (NOT-1484): scoped service-account
+# token for the same single dedicated vault; set the selector accordingly.
+#AGENT_DECK_SECRET_STORE=onepassword-sdk
+#AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN=<service-account-token>
+#AGENT_DECK_ONEPASSWORD_VAULT_ID=<dedicated-vault-id>
 ```
 
 Build the one image from that checkout, then start exactly one copy of each role. The MCP
@@ -130,7 +137,8 @@ for the dated log until the operator completes it.
 - A 503 body has only a stable, non-secret reason: `vault_key_missing`, `vault_key_invalid`,
   `onepassword_config_missing`, `onepassword_config_invalid`, `data_not_writable`, or
   `sqlite_unavailable`. The two `onepassword_*` reasons appear only when
-  `AGENT_DECK_SECRET_STORE=onepassword` is selected.
+  `AGENT_DECK_SECRET_STORE=onepassword` (Connect) or
+  `AGENT_DECK_SECRET_STORE=onepassword-sdk` (service-account SDK) is selected.
 
 Compose uses `/readyz` to gate the MCP role. The image-level OCI health check uses `/healthz`
 so process liveness remains distinguishable from operator configuration readiness.
