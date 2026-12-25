@@ -1624,6 +1624,10 @@ describe('pinned playbook version over MCP (NOT-537)', () => {
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    // Session recovery/initialize registers live-display; without the
+    // registry every registration 403s ("Cannot read properties of
+    // undefined (reading 'upsert')") and spams stderr under the flood.
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
@@ -1919,6 +1923,10 @@ describe('folder-assignment deck binding (NOT-562)', () => {
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    // Session recovery/initialize registers live-display; without the
+    // registry every registration 403s ("Cannot read properties of
+    // undefined (reading 'upsert')") and spams stderr under the flood.
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
@@ -2292,6 +2300,10 @@ describe('stale session recovery (NOT-569)', () => {
     const fastify = Fastify();
     fastify.decorate('db', db);
     fastify.decorate('trustedSessionStore', store);
+    // Session recovery/initialize registers live-display; without the
+    // registry every registration 403s ("Cannot read properties of
+    // undefined (reading 'upsert')") and spams stderr under the flood.
+    fastify.decorate('liveDisplayRegistry', new LiveDisplayRegistry());
     fastify.decorate('credentialManager', {
       applySecretStatus: async (credentials: unknown[]) => credentials,
     });
