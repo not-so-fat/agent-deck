@@ -2,7 +2,6 @@ import path from 'node:path';
 
 import type {
   LiveBinding,
-  PendingAdminChallenge,
   PendingCredentialRunRequest,
   PendingDeckAssignmentRequest,
   PendingDeckSwitchRequest,
@@ -59,15 +58,6 @@ export function resolveDashboardBaseUrl(): string {
     return origin.replace(/\/$/, '');
   }
   return 'http://127.0.0.1:1111';
-}
-
-export function buildApprovalHref(challenge: PendingAdminChallenge, _dashboardBaseUrl: string): string {
-  const pathPart = challenge.approvalPath.startsWith('/')
-    ? challenge.approvalPath
-    : `/${challenge.approvalPath}`;
-  // SwiftBar runs agent-deck open so each click mints a fresh bootstrap cookie.
-  // Encode path so ? and & survive SwiftBar param parsing.
-  return `bash=agent-deck param1=open param2=--path param3=${encodeURIComponent(pathPart)}`;
 }
 
 export function buildOpenDashboardMenubarLine(): string {
@@ -174,8 +164,6 @@ export function buildStopDeckMenubarLine(): string {
 export function renderMenubar(
   bindings: LiveBinding[] | null,
   now: Date,
-  pendingApprovals: PendingAdminChallenge[] = [],
-  dashboardBaseUrl = resolveDashboardBaseUrl(),
   pendingDeckSwitches: PendingDeckSwitchRequest[] = [],
   pendingDeckAssignments: PendingDeckAssignmentRequest[] = [],
   pendingCredentialRuns: PendingCredentialRunRequest[] = [],
@@ -185,7 +173,6 @@ export function renderMenubar(
   }
 
   const pendingCount =
-    pendingApprovals.length +
     pendingDeckSwitches.length +
     pendingDeckAssignments.length +
     pendingCredentialRuns.length;
@@ -207,18 +194,6 @@ export function renderMenubar(
     buildStopDeckMenubarLine(),
     '---',
   ];
-
-  if (pendingApprovals.length > 0) {
-    lines.push('Admin approval pending | size=11 color=orange');
-    for (const challenge of pendingApprovals) {
-      const deckLabel = challenge.deckName ? truncateName(challenge.deckName) : 'agent session';
-      const age = formatTimeUntil(challenge.expiresAt, now);
-      const meta = age ? `expires in ${age}` : 'pending';
-      const href = buildApprovalHref(challenge, dashboardBaseUrl);
-      lines.push(`⚠ Approve ${deckLabel} — ${meta} | ${href} terminal=false`);
-    }
-    lines.push('---');
-  }
 
   // NOT-212: deck-switch approval inbox. A closed or failed auto-open tab
   // stays recoverable here — each row reopens its approval page through
@@ -334,12 +309,6 @@ export async function runMenubar(): Promise<number> {
     const backendUrl = `http://${host}:${port}`;
     const bindings = await fetchLiveBindings(backendUrl, timeoutMs);
     if (bindings !== null) {
-      const pendingApprovals =
-        (await fetchJson<PendingAdminChallenge[]>(
-          backendUrl,
-          '/api/trusted-session/admin/challenges',
-          timeoutMs,
-        )) ?? [];
       // NOT-212: a failed inbox fetch is a missing section, never a stale one.
       const pendingDeckSwitches =
         (await fetchJson<PendingDeckSwitchRequest[]>(
@@ -363,8 +332,6 @@ export async function runMenubar(): Promise<number> {
         renderMenubar(
           bindings,
           new Date(),
-          pendingApprovals,
-          resolveDashboardBaseUrl(),
           pendingDeckSwitches,
           pendingDeckAssignments,
           pendingCredentialRuns,

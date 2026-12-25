@@ -40,13 +40,13 @@ describe('tool tiers by profile', () => {
     expect(names).not.toContain('create_deck');
   });
 
-  it('standard includes admin elevation tools and editing tools', () => {
+  it('standard includes editing tools but no elevation tools', () => {
     const names = listToolNamesForProfile('standard');
     expect(names).toContain('manage_deck_card');
     expect(names).toContain('list_collection');
     expect(names).toContain('create_deck');
-    expect(names).toContain('request_admin_elevation');
-    expect(names).toContain('exit_admin_mode');
+    expect(names).not.toContain('request_admin_elevation');
+    expect(names).not.toContain('exit_admin_mode');
     expect(names).not.toContain('delete_service');
     expect(names).not.toContain('delete_playbook');
     expect(names).not.toContain('add_service_to_bound_deck');

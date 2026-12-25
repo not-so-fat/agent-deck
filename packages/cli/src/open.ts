@@ -9,7 +9,7 @@ export function parseOpenArgs(args: string[]): { path: string } | { error: strin
     if (arg === '--path') {
       const raw = args[++i] ?? '';
       if (!raw) {
-        return { error: '--path requires a value (e.g. / or /admin/approve?challenge=...)' };
+        return { error: '--path requires a value (e.g. / or /deck-switch/approve?request=...)' };
       }
       try {
         pathAndQuery = decodeURIComponent(raw);
@@ -29,7 +29,7 @@ export function parseOpenArgs(args: string[]): { path: string } | { error: strin
 
 function printOpenUsage(): void {
   console.log(`Usage:
-  agent-deck open [--path /admin/approve?...]
+  agent-deck open [--path /deck-switch/approve?...]
 
 Starts the local backend when it is stopped, then mints a short-lived
 dashboard bootstrap URL and opens the system browser.

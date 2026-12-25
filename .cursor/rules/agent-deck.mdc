@@ -18,7 +18,7 @@ alwaysApply: true
 
 Before declining for missing tools (Slack, Linear, GitHub, etc.), use agent-deck MCP: `get_bound_deck`, `call_service_tool`. Don't hardcode deck IDs.
 
-**Deck admin (create/edit deck):** Normal agents get `ADMIN_REQUIRED`. Call `request_admin_elevation`; user approves in the dashboard/menubar. After approval, `mode` is `agent-admin` until lease expiry or `exit_admin_mode`. Surface shared-deck workspace counts before mutating a deck used elsewhere. Deck switches never use elevation — request them with `switch_deck` and wait for human approval.
+**Deck admin (create/edit deck):** Administration needs an admin session. A normal agent gets `ADMIN_REQUIRED` — `This needs an admin session. Connect with the admin secret.` A session connected with the admin secret is an admin session (`agent-admin`) from its first request; a session connected with a key is a normal session on its key's decks. Surface shared-deck workspace counts before mutating a deck used elsewhere. Deck switches are separate — request them with `switch_deck` and wait for human approval.
 
 **Delegating to another session:** Use your launcher's fleet workflow. If it is unavailable, report that and stop. Deck provides scoped access, playbooks, and feedback. See docs/DELEGATION.md.
 The orchestrator must not choose the deck. The user names it. Moving your own session requires an approved deck switch.

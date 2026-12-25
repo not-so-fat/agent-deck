@@ -163,16 +163,17 @@ describe('MCP request-only switch_deck (NOT-209)', () => {
   }
 
   it('creates a pending request and keeps deck/service routing on the active deck', async () => {
-    const { backendUrl, deckA, deckB, serviceOnB } = await buildListeningBackend();
+    const { backendUrl, deckA, deckB, serviceOnB, store } = await buildListeningBackend();
     const started = await startMcpServer(backendUrl, 'standard');
     mcpServer = started.server;
 
     const headersA = { [AGENT_DECK_DECK_ID_HEADER]: deckA.id };
     const sessionId = await openSession(started.port, 1, headersA);
     // NOT-1439: the connection proved the admin secret (standing-admin,
-    // which lists every deck); exit to the normal mode this case asserts.
-    const exited = await callToolMcpResult(started.port, sessionId, 'exit_admin_mode', {}, 90, headersA);
-    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
+    // which lists every deck); downgrade to the normal mode this case asserts.
+    const runtime = store.findActiveRuntimeSessionByMcpSessionId(sessionId);
+    expect(runtime).toBeTruthy();
+    store.downgradeSessionToNormal(runtime!.sessionId);
 
     const requested = await callToolMcpResult(
       started.port,

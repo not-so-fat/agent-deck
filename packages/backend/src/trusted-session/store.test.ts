@@ -101,29 +101,16 @@ describe('TrustedSessionStore', () => {
     expect(session.deckId).toBe('deck-1');
   });
 
-  it('elevates and downgrades admin mode', () => {
+  it('marks standing admin and downgrades admin mode', () => {
     const db = new Database(':memory:');
     const store = new TrustedSessionStore(db);
     const session = store.createRuntimeSession({ deckId: 'deck-2' });
 
-    const challenge = store.createAdminChallenge(session.sessionId);
-    expect(store.consumeAdminChallenge(challenge.id, session.sessionId)).toBe(true);
-
-    const elevated = store.elevateSessionToAdmin(session.sessionId);
+    const elevated = store.markSessionStandingAdmin(session.sessionId);
     expect(elevated?.mode).toBe('agent-admin');
 
     const normal = store.downgradeSessionToNormal(session.sessionId);
     expect(normal?.mode).toBe('normal');
-  });
-
-  it('lists unconsumed admin challenges for menubar', () => {
-    const db = new Database(':memory:');
-    const store = new TrustedSessionStore(db);
-    const session = store.createRuntimeSession({ deckId: 'deck-m' });
-    const challenge = store.createAdminChallenge(session.sessionId);
-    const listed = store.listPendingAdminChallenges();
-    expect(listed).toHaveLength(1);
-    expect(listed[0].challengeId).toBe(challenge.id);
   });
 
   it('reuses launch session for the same MCP transport id and deck', () => {
@@ -134,7 +121,7 @@ describe('TrustedSessionStore', () => {
       deckId: 'deck-r',
       mcpSessionId: 'mcp-transport-1',
     });
-    store.elevateSessionToAdmin(first.sessionId);
+    store.markSessionStandingAdmin(first.sessionId);
 
     const reused = store.findActiveLaunchSessionForMcp('mcp-transport-1', 'deck-r');
     expect(reused?.sessionId).toBe(first.sessionId);
@@ -164,7 +151,7 @@ describe('TrustedSessionStore', () => {
 
     expect(store.setRuntimeSessionDeck(session.sessionId, 'deck-b')).toBeNull();
 
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
     const updated = store.setRuntimeSessionDeck(session.sessionId, 'deck-b');
     expect(updated?.deckId).toBe('deck-b');
     expect(store.getRuntimeSessionRow(session.sessionId)?.deck_id).toBe('deck-b');
@@ -734,18 +721,17 @@ describe('TrustedSessionStore session deck overrides (NOT-634)', () => {
       expect(store.getRuntimeSessionRow(session.sessionId)?.mode).toBe('agent-admin');
       expect(store.isSessionStandingAdmin(session.sessionId)).toBe(true);
 
-      // Control: an ordinary elevation still lapses under the sweeper.
+      // Control: a legacy non-standing elevated row still lapses under the
+      // sweeper (elevation by approval no longer creates one, NOT-1441).
       const plain = store.createRuntimeSession({ deckId: 'deck-1' });
-      store.elevateSessionToAdmin(plain.sessionId);
-      db.prepare('UPDATE runtime_sessions SET admin_expires_at = ? WHERE id = ?').run(
-        '2000-01-01T00:00:00.000Z',
-        plain.sessionId,
-      );
+      db.prepare(
+        `UPDATE runtime_sessions SET mode = 'agent-admin', admin_expires_at = ? WHERE id = ?`,
+      ).run('2000-01-01T00:00:00.000Z', plain.sessionId);
       store.expireStaleSessions();
       expect(store.getRuntimeSessionRow(plain.sessionId)?.mode).toBe('normal');
     });
 
-    it('downgrade (exit_admin_mode) clears standing admin for the rest of the session', () => {
+    it('downgrade clears standing admin for the rest of the session', () => {
       const db = new Database(':memory:');
       const store = new TrustedSessionStore(db);
       const session = store.createRuntimeSession({ deckId: 'deck-1' });

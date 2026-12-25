@@ -6,7 +6,7 @@
       // Pin relative asset URLs to the dashboard mount before any
       // URL-bearing tag is parsed. The build emits relative asset URLs
       // (vite `base: './'`), but on a nested route served by the SPA
-      // fallback (e.g. /app/admin/approve) a relative URL would resolve
+      // fallback (e.g. /app/deck-switch/approve) a relative URL would resolve
       // against the page path instead of the mount, so the bundle would
       // 404 behind a prefix-only proxy and the app would never boot.
       // This synchronous head-first script detects the mount from the
@@ -22,7 +22,7 @@
       // affected: API calls use absolute mount-prefixed paths and the
       // router navigates via the history API, so <base> changes neither.
       (function () {
-        var ROUTES = ["/oauth/callback", "/playbook-patches", "/feedback-signals", "/grants", "/audit", "/admin/approve", "/deck-switch/approve", "/deck-assignment/approve", "/credential-run/approve", "/mcp-test"];
+        var ROUTES = ["/oauth/callback", "/playbook-patches", "/feedback-signals", "/grants", "/audit", "/deck-switch/approve", "/deck-assignment/approve", "/credential-run/approve", "/mcp-test"];
         var pathname = window.location.pathname;
         var mount = "";
         if (pathname.charAt(0) === "/") {

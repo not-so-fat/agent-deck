@@ -190,16 +190,17 @@ describe('MCP session-local context (NOT-84)', () => {
   }
 
   it('same-deck bind_workspace succeeds without admin elevation', async () => {
-    const { backendUrl, workspaceRootA, deckAlpha } = await buildListeningBackend();
+    const { backendUrl, workspaceRootA, deckAlpha, store } = await buildListeningBackend();
     const started = await startMcpServer(backendUrl, 'standard');
     mcpServer = started.server;
 
     const deckHeaders = { [AGENT_DECK_DECK_ID_HEADER]: deckAlpha.id };
     const sessionId = await openSession(started.port, 1, deckHeaders);
     // NOT-1439: the connection proved the admin secret (standing-admin);
-    // exit to the normal mode this case exercises.
-    const exited = await callToolMcpResult(started.port, sessionId, 'exit_admin_mode', {}, 90, deckHeaders);
-    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
+    // downgrade to the normal mode this case exercises.
+    const runtime = store.findActiveRuntimeSessionByMcpSessionId(sessionId);
+    expect(runtime).toBeTruthy();
+    store.downgradeSessionToNormal(runtime!.sessionId);
     const bound = await callToolMcpResult(
       started.port,
       sessionId,

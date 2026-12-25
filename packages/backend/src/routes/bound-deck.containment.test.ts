@@ -177,7 +177,7 @@ describe('bound-deck containment verification (NOT-44)', () => {
 
   it('elevated agent still denied cross-deck service call', async () => {
     const { fastify, sessionId, serviceOffDeck } = await buildApp();
-    fastify.trustedSessionStore.elevateSessionToAdmin(sessionId);
+    fastify.trustedSessionStore.markSessionStandingAdmin(sessionId);
 
     const response = await fastify.inject({
       method: 'POST',

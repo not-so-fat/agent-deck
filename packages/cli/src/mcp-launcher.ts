@@ -24,7 +24,6 @@ import {
   normalizePlaybookPin,
 } from '@agent-deck/shared';
 import { readAdminSecret } from './admin-secret';
-import { openAdminElevationApproval } from './admin-elevation';
 import {
   openDashboardInBrowser,
   openDeckSwitchApproval,
@@ -149,7 +148,7 @@ export async function resolveMcpLaunchPlan(
 }
 
 /**
- * The dashboard that can approve an elevation belongs to the MCP server that issued
+ * The dashboard that can approve a deck switch belongs to the MCP server that issued
  * it. The backend port is only known for the endpoint this process was launched
  * against, so any other MCP URL (an assignment that moved the bridge) has no
  * dashboard we can name — and minting a sign-in against the wrong one would fail
@@ -276,18 +275,6 @@ export async function runMcpLaunch(): Promise<number> {
           await handleSwitchDeckToolResult(backendUrl, result);
           return;
         }
-        if (toolName !== 'request_admin_elevation') {
-          return;
-        }
-        const backendUrl = resolveApprovalBackendUrl(mcpUrl, endpoint);
-        if (!backendUrl) {
-          console.error(
-            `[agent-deck] Approval page not opened: no known dashboard for ${mcpUrl}. ` +
-              'Open the approval URL from the tool result on that server\'s dashboard.',
-          );
-          return;
-        }
-        await openAdminElevationApproval(backendUrl, result);
       },
     });
     await bridge.run();

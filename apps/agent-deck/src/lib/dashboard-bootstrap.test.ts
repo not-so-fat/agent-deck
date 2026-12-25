@@ -9,13 +9,13 @@ describe('bootstrapDashboardSession', () => {
   });
 
   it('removes a consumed bootstrap credential while preserving other URL state', async () => {
-    window.history.replaceState({}, '', '/admin/approve?challenge=one&bootstrap=nonce#review');
+    window.history.replaceState({}, '', '/deck-switch/approve?request=one&bootstrap=nonce#review');
     vi.mocked(fetch).mockResolvedValueOnce(new Response('{}', { status: 200 }));
 
     await bootstrapDashboardSession();
 
-    expect(window.location.pathname).toBe('/admin/approve');
-    expect(window.location.search).toBe('?challenge=one');
+    expect(window.location.pathname).toBe('/deck-switch/approve');
+    expect(window.location.search).toBe('?request=one');
     expect(window.location.hash).toBe('#review');
   });
 

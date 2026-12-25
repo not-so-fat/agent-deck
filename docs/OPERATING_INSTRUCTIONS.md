@@ -24,8 +24,8 @@ authorized as every other deck write:
 ## Leader workflow
 
 Prerequisites: the session is bound to the leader deck, and it holds
-agent-admin mode — standing admin on the box, or an approved
-`request_admin_elevation`.
+agent-admin mode — standing admin on the box (connected with the
+admin secret).
 
 1. **Preflight the source locally.** From the agent-deck checkout:
 
@@ -69,7 +69,7 @@ agent-admin mode — standing admin on the box, or an approved
 | Missing source file | Preflight exits non-zero before any MCP call |
 | Empty / whitespace-only source | Preflight refuses; the tool and the HTTP route also reject empty text with a 400-class error |
 | Over 16,000 characters after normalization | Rejected by the shared schema; no write |
-| Session is not agent-admin | `ADMIN_REQUIRED`; elevate first (`request_admin_elevation` or standing admin) |
+| Session is not agent-admin | `ADMIN_REQUIRED`; connect with the admin secret (standing admin) |
 | Worker profile session | Tool denied by profile in both `readonly` and `edit` |
 | Target would be another deck | Impossible via MCP (bound deck only); direct HTTP is `RESOURCE_OUT_OF_SCOPE` for agents |
 

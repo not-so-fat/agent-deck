@@ -23,7 +23,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/credentials\/[^/]+\/icon$/, policy: 'allowPublic' },
   { methods: ['GET'], pattern: /^\/api\/scope\/display$/, policy: 'allowPublic' },
   { methods: ['GET'], pattern: /^\/api\/scope\/bindings$/, policy: 'allowPublic' },
-  { methods: ['GET'], pattern: /^\/api\/trusted-session\/admin\/challenges$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/trusted-session\/mcp\/disconnect-deck$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/bootstrap\/session$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/sign-in$/, policy: 'allowPublic' },
@@ -45,12 +44,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
 
   // Agent resource (runtime session)
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/runtime-session$/, policy: 'requireAgentResource' },
-  {
-    methods: ['POST'],
-    pattern: /^\/api\/trusted-session\/admin\/request-elevation$/,
-    policy: 'requireAgentResource',
-  },
-  { methods: ['POST'], pattern: /^\/api\/trusted-session\/admin\/exit$/, policy: 'requireAgentResource' },
   { methods: ['POST'], pattern: /^\/api\/trusted-session\/bind-workspace$/, policy: 'requireAgentResource' },
   {
     methods: ['POST'],
@@ -194,8 +187,6 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['POST'], pattern: /^\/api\/local-mcp\/[^/]+\/stop$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/local-mcp\/[^/]+\/status$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/local-mcp\/list$/, policy: 'requireDashboard' },
-  { methods: ['POST'], pattern: /^\/api\/trusted-session\/admin\/approve$/, policy: 'requireDashboard' },
-  { methods: ['POST'], pattern: /^\/api\/trusted-session\/admin\/deny$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/dashboard-auth\/context$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/logout$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/revoke-all$/, policy: 'requireDashboard' },

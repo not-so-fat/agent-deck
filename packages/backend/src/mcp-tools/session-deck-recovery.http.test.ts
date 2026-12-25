@@ -414,7 +414,7 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
 
     // Elevate to admin before the restart: recovery must not restore it.
     const live = store.findActiveRuntimeSessionByMcpSessionId(original)!;
-    expect(store.elevateSessionToAdmin(live.sessionId)?.mode).toBe('agent-admin');
+    expect(store.markSessionStandingAdmin(live.sessionId)?.mode).toBe('agent-admin');
     // The daemon dies without any transport cleanup.
     await stopDaemon();
 
@@ -605,7 +605,7 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     expect(live.data?.effective_deck_id).toBe(deckB.id);
     expect(live.data?.active_source).toBe('session');
     const liveRow = store.findActiveRuntimeSessionByMcpSessionId(grantSession)!;
-    expect(store.elevateSessionToAdmin(liveRow.sessionId)?.mode).toBe('agent-admin');
+    expect(store.markSessionStandingAdmin(liveRow.sessionId)?.mode).toBe('agent-admin');
 
     // Restart #1: follow-up on the old id with the same valid bearer.
     await restartDaemon();

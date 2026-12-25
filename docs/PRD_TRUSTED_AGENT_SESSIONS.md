@@ -17,6 +17,8 @@ shipped: 1.7.0
 
 Every MCP session receives a bound deck selected at connect via `x-agent-deck-deck-id` (launch session). For IDE folders, that deck comes from the folder assignment file (`<folder>/.agent-deck/use.json`); for unattended workers it comes from the launch config. Normal agents can use that deck and preserve the feedback-to-playbook suggestion loop; temporary admin mode adds narrowly scoped deck administration without becoming persistent authority.
 
+**Admin elevation retired (NOT-1441):** the C4 elevation-by-approval flow described below (agent requests a challenge, menubar/dashboard approves it) is **removed**. No MCP tool or route offers it any more. A session is admin only when it connects with the admin secret (standing deck-admin, C10); a normal or key session that needs admin gets `ADMIN_REQUIRED` ("This needs an admin session. Connect with the admin secret.") and the user reconnects with the admin secret instead. Deck switching itself is unchanged and still goes through human-approved `switch_deck`.
+
 **Related (C9 / NOT-105):** Unattended Agent Dealer workers use a **launch-selected deck** (`x-agent-deck-deck-id`) — not folder assignments copied into generated worktrees, and not coordinator enrollment / execution authority (removed in NOT-107). See C9 below and [trusted unattended execution contract](./superpowers/specs/2026-09-12-trusted-unattended-execution-contract-design.md) (superseded). The interactive IDE path is the same launch session model; the folder’s assignment file is how the launcher chooses the deck header.
 
 ## 1. Problem and outcome
@@ -27,7 +29,7 @@ Three concepts:
 
 - a folder assignment file that binds one project folder to one deck (no secret; backend stores no workspace→deck mapping);
 - a runtime MCP session that starts in normal mode and expires after inactivity;
-- an ephemeral `agent-admin` elevation for deck administration only.
+- an `agent-admin` session for deck administration only, held only by a connection that proves the admin secret at connect time (elevation by approval is retired, NOT-1441).
 
 The existing learning loop is a critical product feature, not admin work: normal agents can read bound playbooks and submit create, update, or retire suggestions with `propose_playbook_patch`; review in the dashboard remains the authority that applies them.
 
@@ -92,18 +94,11 @@ Here, “session” means the MCP transport session, not a chat window. If a hos
 
 **As-built (NOT-84 / NOT-105 / NOT-108):** One Agent Deck MCP process may host many transport sessions. Request scope is immutable per transport: each `McpServer` closes over its MCP transport session id (`mcpSessionId`); backend calls look up that transport’s binding and send the **runtime** session id in `x-agent-deck-session-id` (C3 `sessionId`, including on `fetchDeck` and live-display touch/unregister). There is no process-global `activeSessionId`. Same-deck `bind_workspace` is idempotent in normal mode. A different-deck bind is allowed only under the C4 switch rule (elevated + assignment file); otherwise `DECK_FIXED` or `ADMIN_REQUIRED`. Sessions **with** an assignment file run stub sync on same-deck bind; sessions **without** one (e.g. Dealer worktrees) skip stub sync. Live-display unregister on transport close uses a short abort timeout so local session maps always clear even if the backend hangs.
 
-### C4. Ephemeral `agent-admin`
+### C4. Ephemeral `agent-admin` — RETIRED (NOT-1441)
 
-Elevation is session-specific:
+Elevation by approval is removed. There is no agent-requested elevation, challenge, or dashboard/menubar approval prompt any more: the tools and routes that offered it are gone (the routes answer 404). `agent-admin` mode itself stays. A session holds it only by proving the admin secret at connect time (standing deck-admin, C10); every other session is normal and receives `ADMIN_REQUIRED` for admin actions. Administration needs an admin session — the agent never requests elevation; the user reconnects with the admin secret (re-run `agent-deck setup`).
 
-1. The agent requests elevation and receives a single-use challenge valid for five minutes.
-2. The menubar opens the authenticated dashboard approval page.
-3. The user approves the exact MCP session.
-4. The backend changes only that session to `agent-admin`.
-
-Admin authority has a 30-minute inactivity lease renewed only by authenticated MCP activity. It ends on lease expiry, explicit `exit_admin_mode`, MCP transport or runtime-session close, session revocation, or server restart. `exit_admin_mode` downgrades the existing session to `normal`; it does not close that session. Admin state is visibly indicated in the agent binding response, dashboard, and menubar. It is never written into the folder assignment file.
-
-The single elevation approval covers all C5 actions for that session until elevation ends; create, switch, bind, and edit do not require separate approvals.
+For the historical record, the retired flow was: the agent requested elevation and received a single-use challenge valid for five minutes; the menubar opened the authenticated dashboard approval page; the user approved the exact MCP session; and the backend changed only that session to `agent-admin` with a 30-minute inactivity lease. None of those steps exists in the shipped product any more.
 
 > **Switching contract:** agent-initiated switching via admin elevation below is **superseded by** [Session/default deck-switching redesign](./superpowers/specs/2026-09-20-session-deck-switching-redesign.md) (NOT-204). Agents may only request a switch via `switch_deck`; a human approves it as This session only or This workspace by default.
 
@@ -123,46 +118,46 @@ An elevated session may:
 - change its own folder’s assignment (when an assignment file exists — C4 switch rule); and
 - add, remove, or reorder existing cards only in the currently bound deck.
 
-When the bound deck is shared, a composition change intentionally affects every workspace using that deck. The agent must surface the workspace usage count and shared impact before mutation, but no additional approval is required. It may not change another folder’s assignment, binding, or runtime session; edit an unbound deck; call services outside the bound deck; read full out-of-deck records; mutate the collection; directly mutate playbooks; change tool settings or OAuth; read secrets; or approve its own elevation.
+When the bound deck is shared, a composition change intentionally affects every workspace using that deck. The agent must surface the workspace usage count and shared impact before mutation, but no additional approval is required. It may not change another folder’s assignment, binding, or runtime session; edit an unbound deck; call services outside the bound deck; read full out-of-deck records; mutate the collection; directly mutate playbooks; change tool settings or OAuth; read secrets; or elevate itself (there is no elevation flow).
 
 ### C6. Playbook learning remains available to normal agents
 
-Normal and elevated agents may read playbooks on the bound deck and call `propose_playbook_patch` to suggest creating, updating, or retiring playbooks based on user feedback. The dashboard applies reviewed suggestions. Direct playbook registration, update, deletion, or dependency mutation remains dashboard-only.
+Normal and admin agents may read playbooks on the bound deck and call `propose_playbook_patch` to suggest creating, updating, or retiring playbooks based on user feedback. The dashboard applies reviewed suggestions. Direct playbook registration, update, deletion, or dependency mutation remains dashboard-only.
 
 ### C7. Assignment write
 
 Changing a folder’s deck is an **assignment rewrite**:
 
-- Trusted writers are the CLI (`agent-deck use <deck>`), the authenticated dashboard, or an elevated MCP session under the C4 switch rule.
+- Trusted writers are the CLI (`agent-deck use <deck>`), the authenticated dashboard, or an admin MCP session (C10; the C4 elevation switch rule is retired, NOT-1441).
 - The writer updates `<folder>/.agent-deck/use.json` (v3). No secret is minted; the backend stores no workspace→deck ledger.
 - An agent or MCP caller never receives a replacement credential.
-- Peer sessions are **not** revoked solely because the assignment file changed; they pick up the new deck on their next reconnect (C4).
+- Peer sessions are **not** revoked solely because the assignment file changed; they pick up the new deck on their next reconnect.
 
 ### C8. Deck changes are persistent
 
-There is no temporary deck switch. An approved admin deck change rewrites the folder assignment (C7). The approving runtime session remains in `agent-admin` on the new deck until the C4 lease or exit conditions end elevation, so it can finish deck composition work. A future runtime session still starts in `normal` on whatever the assignment file currently names. `SESSION_REVOKED` means the runtime session was explicitly revoked or ended by session lifecycle — not an assignment rewrite.
+There is no temporary deck switch. An approved admin deck change rewrites the folder assignment (C7). The approving runtime session remains in `agent-admin` on the new deck for its session lifetime (the C4 elevation lease/exit path is retired, NOT-1441), so it can finish deck composition work. A future runtime session still starts in `normal` on whatever the assignment file currently names. `SESSION_REVOKED` means the runtime session was explicitly revoked or ended by session lifecycle — not an assignment rewrite.
 
 ### C9. Launch-selected deck (NOT-105 / NOT-108)
 
-Whoever launches an MCP connection sets its deck via `x-agent-deck-deck-id`. Trust that launch config for the *deck*; never trust the caller for *admin* (elevation + dashboard approval stay as in C4).
+Whoever launches an MCP connection sets its deck via `x-agent-deck-deck-id`. Trust that launch config for the *deck*; never trust the caller for *admin* (admin comes only from the admin secret at connect — C4 elevation by approval is retired, NOT-1441).
 
 **Credential precedence** on every MCP request: deck header → otherwise `GRANT_REQUIRED` (401).
 
 IDE `agent-deck mcp-launch` reads the folder assignment and connects with `x-agent-deck-deck-id` (+ workspace header). Unattended workers pass the deck header from their launch config without an assignment file.
 
-Deck scoping, `propose_playbook_patch`, and elevation work unchanged. `bind_workspace` with the same deck succeeds; a different deck follows the C4 switch rule (`DECK_FIXED` / `ADMIN_REQUIRED` / rewrite assignment when elevated).
+Deck scoping and `propose_playbook_patch` work unchanged; elevation by approval is retired (NOT-1441). `bind_workspace` with the same deck succeeds; a different deck answers `DECK_FIXED` for a launch-fixed connection or `ADMIN_REQUIRED` for a normal session; only an admin session may rewrite the assignment.
 
 ### C10. Standing deck-admin for loopback launch sessions (NOT-703)
 
-A loopback launch MCP session that proves it holds the box's Agent Deck admin secret gets standing deck-admin (`agent-admin`) for its whole lifetime. The leader's MCP entry sends the secret in the `x-agent-deck-standing-admin` header; the MCP server forwards it to connect-deck as `standingAdminSecret`, and the backend verifies it against the admin secret (env `AGENT_DECK_ADMIN_SECRET` or `$AGENT_DECK_HOME/admin-secret`, the same secret that authenticates the trusted writer). No `request_admin_elevation` and no dashboard approval are needed.
+A loopback launch MCP session that proves it holds the box's Agent Deck admin secret gets standing deck-admin (`agent-admin`) for its whole lifetime. The leader's MCP entry sends the secret in the `x-agent-deck-standing-admin` header; the MCP server forwards it to connect-deck as `standingAdminSecret`, and the backend verifies it against the admin secret (env `AGENT_DECK_ADMIN_SECRET` or `$AGENT_DECK_HOME/admin-secret`, the same secret that authenticates the trusted writer). No elevation request and no dashboard approval are needed.
 
 Only bearer-free loopback launch sessions are eligible. Grant sessions ignore standing admin. A wrong, empty, or missing secret leaves the session in normal mode. The secret is never logged or echoed.
 
-The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). `exit_admin_mode` drops standing admin voluntarily — it clears the flag and the mode, so the rest of that session runs as `normal`.
+The lease never lapses: standing sessions are exempt from the C4 30-minute inactivity expiry (both the touch demotion and the expiry sweeper). Standing admin lasts for the session's whole lifetime; there is no downgrade. (The retired C4 elevation lease this exemption referred to no longer exists.)
 
 Deck switching is unchanged: `switch_deck` from a standing-admin session still returns the pending-approval response, and the elevated assignment-update path (`bind-workspace` with `updateAssignment:true`) refuses standing sessions with the existing `DECK_FIXED` error (audit `deck.selection_denied`, reason `standing_admin`). Standing admin never bypasses switch approval.
 
-Standing admin grants `agent-admin`, not dashboard: collection reads are agent-admin-readable, so unfiltered `list_collection` (all three segments) and full `get_decks` succeed for standing sessions exactly as for dashboard-approved elevations. Dashboard-only mutation tools (`update_playbook`, `register_playbook`, `register_service`, …) still answer `DASHBOARD_REQUIRED`, and the credential/playbook vaults and collection mutations stay dashboard-only.
+Standing admin grants `agent-admin`, not dashboard: collection reads are agent-admin-readable, so unfiltered `list_collection` (all three segments) and full `get_decks` succeed for standing sessions. Dashboard-only mutation tools (`update_playbook`, `register_playbook`, `register_service`, …) still answer `DASHBOARD_REQUIRED`, and the credential/playbook vaults and collection mutations stay dashboard-only.
 
 ## 3. User flows
 
@@ -172,11 +167,11 @@ The user starts a supported agent in a folder that already has `.agent-deck/use.
 
 ### B. Conversational deck administration
 
-The user asks the agent to create or change a deck. The normal call returns `ADMIN_REQUIRED`; the agent requests C4 elevation and the menubar opens approval. After that one approval, the agent may create or switch (when an assignment file exists), bind the workspace, surface any shared-deck impact, and edit the now-bound deck. If the assignment changes, C7 and C8 apply; the same session may finish configuring the new deck before elevation ends under C4.
+The user asks the agent to create or change a deck. The normal call returns `ADMIN_REQUIRED` ("This needs an admin session. Connect with the admin secret."). The agent does not request elevation — there is no such flow. The user reconnects the agent with the admin secret (re-run `agent-deck setup`), and the admin session may create or switch (when an assignment file exists), bind the workspace, surface any shared-deck impact, and edit the now-bound deck. If the assignment changes, C7 and C8 apply.
 
 ### C. Concurrent agents during a deck change
 
-Two normal sessions share one folder assignment. One is elevated and changes the deck. The approving session rewrites `use.json` and stays on the new deck with its admin lease; peer sessions keep their current deck until reconnect, then start normal on the updated assignment.
+Two normal sessions share one folder assignment. An admin session changes the deck (C4 is retired; see the banner above). That session rewrites `use.json`; peer sessions keep their current deck until reconnect, then start normal on the updated assignment.
 
 ### D. Learning from feedback without admin mode
 
@@ -197,7 +192,7 @@ A host is killed without a disconnect. MCP activity stops, admin mode downgrades
 | Direct playbook or collection mutation | No | No | Yes |
 | Call a service outside the bound deck | No | No | Yes |
 | Change tool settings/OAuth or read secrets | No | No | Yes |
-| Approve elevation | No | No | Yes |
+| Approve elevation | — (flow retired, NOT-1441) | — | — |
 
 Every HTTP and MCP operation declares exactly one centralized policy: `requireAgentResource`, `requireDeckAdmin`, `requireDashboard`, or an explicit `allowPublic`. The guard derives authority from the authenticated runtime or dashboard principal before the handler runs; caller-supplied role, workspace, admin, or dashboard headers are never principals. Establishing a launch principal may use `x-agent-deck-deck-id` per C9; that header never elevates admin. An undeclared operation is denied before its handler runs. Public operations cannot access principal-scoped resources.
 
@@ -227,10 +222,10 @@ Stable machine-readable errors:
 | `SESSION_INVALID` | 401 | Runtime session absent or expired |
 | `SESSION_REVOKED` | 401 | Runtime session was explicitly revoked or ended by session lifecycle (not assignment rewrite) |
 | `RESOURCE_OUT_OF_SCOPE` | 403 | Resource is outside the bound deck |
-| `ADMIN_REQUIRED` | 403 | Deck-admin elevation is required |
+| `ADMIN_REQUIRED` | 403 | This needs an admin session. Connect with the admin secret. |
 | `DASHBOARD_REQUIRED` | 403 | Operation is never available to an agent |
 | `DECK_FIXED` | 403 | Deck cannot be changed (no assignment file, or switch not allowed for this session) |
-| `ADMIN_CHALLENGE_EXPIRED` | 410 | Elevation challenge expired or was already consumed |
+| `ADMIN_CHALLENGE_EXPIRED` | 410 | Retired with elevation by approval (NOT-1441); no route issues it any more |
 
 The MCP adapter preserves these codes instead of collapsing them into generic tool failures.
 
@@ -258,7 +253,7 @@ Legacy manifests and MCP configuration are hints, never authority. `agent-deck u
 
 Assignment writes use C7. Setup reports each changed configuration file and the host reload or restart required.
 
-The harness starts with binding inspection. On `GRANT_REQUIRED`, it tells the user to run the explicit `use` command and never chooses a deck itself. It shows the bound summary once and requests admin only after a user asks for an admin-scoped action. Setup, harness, migration, and troubleshooting docs must reflect the same model.
+The harness starts with binding inspection. On `GRANT_REQUIRED`, it tells the user to run the explicit `use` command and never chooses a deck itself. It shows the bound summary once; administration needs an admin session, so on `ADMIN_REQUIRED` it tells the user to reconnect with the admin secret rather than requesting elevation. Setup, harness, migration, and troubleshooting docs must reflect the same model.
 
 ## 8. Verification and release
 
@@ -268,11 +263,11 @@ Automated and manual coverage should include:
 
 - folder path resolution and assignment read/write (v3; legacy v2 / Keychain migration);
 - tracked-config scanning so no secret material is reintroduced;
-- supported-host transport reuse, transport/session close, `exit_admin_mode` downgrade without session close, hard kill, 30-minute admin expiry, and 24-hour session cleanup;
+- supported-host transport reuse, transport/session close, hard kill, 30-minute admin expiry, and 24-hour session cleanup;
 - every authorization-matrix cell across HTTP and MCP; route-registry enumeration proving every operation declares exactly one policy, including explicit public exceptions; denial of undeclared operations before handler execution; and forged-header/direct-HTTP attempts against agent-admin and dashboard-only actions;
 - elevated switch with assignment file, `ADMIN_REQUIRED` / `DECK_FIXED` negatives, and peer reconnect on the new assignment;
 - every migration row, including partially configured supported hosts, and required reload behavior for each changed host; and
-- a real flow: `use` → restart agent → automatic normal binding → playbook proposal → one admin approval → create or switch and bind → surface shared impact → edit the bound deck → peer reconnect on the new deck.
+- a real flow: `use` → restart agent → automatic normal binding → playbook proposal → a session connected with the admin secret → create or switch and bind → surface shared impact → edit the bound deck → peer reconnect on the new deck.
 
 NOT-44 verification remains separate and mandatory: direct HTTP and MCP calls for a service outside the bound deck return `RESOURCE_OUT_OF_SCOPE`, while authenticated dashboard behavior remains unchanged.
 
@@ -284,7 +279,7 @@ NOT-44 verification remains separate and mandatory: direct HTTP and MCP calls fo
 | --- | --- |
 | C1–C2 folder assignment file (v3) | Shipped — CLI `use` writes/reads assignment; no secret; backend stores no workspace→deck mapping |
 | C3 runtime MCP session | Shipped — MCP reads live mode from backend |
-| C4 ephemeral `agent-admin` | Shipped — `/admin/approve` dashboard page; menubar challenge links |
+| C4 ephemeral `agent-admin` | Retired (NOT-1441) — elevation by approval removed; `agent-admin` comes only from the admin secret at connect (C10 standing admin) |
 | C4 switch rule (elevated + assignment file) | Shipped — else `DECK_FIXED` / `ADMIN_REQUIRED`; peers switch on reconnect |
 | C5 admin scope (list decks + workspace counts) | Shipped for HTTP + MCP |
 | C6 playbook proposals | Shipped (agent `propose_playbook_patch`; direct mutation dashboard-only) |
@@ -292,7 +287,7 @@ NOT-44 verification remains separate and mandatory: direct HTTP and MCP calls fo
 | C9 launch-selected deck | Shipped — `x-agent-deck-deck-id` launch sessions; `DECK_FIXED`; public `/api/launch/*` |
 | Credential precedence | Shipped — deck header → `GRANT_REQUIRED` (“No deck selected for this connection”) |
 | Central policy registry + route enumeration | Shipped — `HTTP_ROUTE_POLICIES` + `onRequest` hook; enumeration test on boot |
-| §8 verification matrix (partial automated) | Partial — `auth-matrix.test.ts`, `docs/TRUSTED_SESSION_HTTP_AUTH_MATRIX.md`, route-policy enumeration, containment tests, and related unit tests cover forged headers, elevation e2e, NOT-44 scope, and NOT-773 cookie/bearer principal parity; full host-transport lifecycle and canonical-path alias rows remain manual / follow-up |
+| §8 verification matrix (partial automated) | Partial — `auth-matrix.test.ts`, `docs/TRUSTED_SESSION_HTTP_AUTH_MATRIX.md`, route-policy enumeration, containment tests, and related unit tests cover forged headers, the NOT-1441 elevation-removal absence cases, NOT-44 scope, and NOT-773 cookie/bearer principal parity; full host-transport lifecycle and canonical-path alias rows remain manual / follow-up |
 
 ## 9. Threats and non-goals
 
@@ -312,12 +307,12 @@ Non-goals for v1:
 Primary touchpoints (1.7.0 baseline; later tickets called out per bullet):
 
 - SQLite schema + migrations — trusted **runtime** sessions
-- `packages/backend/src/trusted-session/` — runtime sessions, elevation
+- `packages/backend/src/trusted-session/` — runtime sessions (standing admin; elevation by approval retired in NOT-1441)
 - `packages/backend/src/lib/http-route-policies.ts` — centralized policy registry + Fastify hook
 - MCP transport session establishment (**NOT-53**, **NOT-105**, **NOT-108**) — launch `x-agent-deck-deck-id` **before** advertising `mcp-session-id`; precedence: deck header → `GRANT_REQUIRED`; follow-up POST/GET/DELETE re-validate the same deck credential (fail-closed without destroying transport: 401, except NOT-1411 unknown launch deck → 404 `LAUNCH_DECK_INVALID` with no OAuth challenge); `/mcp/connect-deck` creates launch sessions; failed initialize after connect revokes via `mcp/disconnect-deck`; elevated assignment switch may call `setRuntimeSessionDeck`
 - CLI `use` / `use --refresh` / `mcp-launch` (**NOT-108**) — assignment writer + launcher (`packages/cli/src/assignment.ts`); explicit Cursor `use` creates or repairs the user-level `mcp-launch` entry with `AGENT_DECK_WORKSPACE` (last explicit workspace wins), while `status` / `use --refresh` run the read-only `inspectCursorMcpConfig` report and never write; custom wrappers are not overwritten. Contract: [docs/decisions/cursor-mcp-config-resolution.md](./decisions/cursor-mcp-config-resolution.md)
 
-- Dashboard `/admin/approve` + menubar challenge links
+- Dashboard admin-approval page + menubar challenge links — removed in NOT-1441
 - Harness + docs — `CLAUDE.md`, setup/migration copy, `CHANGELOG.md`
 
 For migration/rollback notes and route-to-matrix mapping, see PR #30 and release smoke (`scripts/release-smoke.sh`).

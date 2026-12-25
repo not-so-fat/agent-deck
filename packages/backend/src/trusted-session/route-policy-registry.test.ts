@@ -72,4 +72,26 @@ describe('HTTP route policy registry', () => {
       'requireAgentGrantOrDashboard',
     );
   });
+
+  it('NOT-1441: admin-elevation routes are gone (no policy rows, 404)', async () => {
+    const gone: Array<[string, string]> = [
+      ['POST', '/api/trusted-session/admin/request-elevation'],
+      ['POST', '/api/trusted-session/admin/approve'],
+      ['POST', '/api/trusted-session/admin/deny'],
+      ['POST', '/api/trusted-session/admin/exit'],
+      ['GET', '/api/trusted-session/admin/challenges'],
+    ];
+    for (const [method, url] of gone) {
+      expect(resolveRoutePolicy(method, url)).toBeNull();
+    }
+    // Self-sufficient under -t filtering: the 404 half needs a live server.
+    if (!server) {
+      server = await createServer();
+      await server.ready();
+    }
+    for (const [method, url] of gone) {
+      const response = await server!.inject({ method, url });
+      expect(response.statusCode).toBe(404);
+    }
+  });
 });

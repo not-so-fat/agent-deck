@@ -19,8 +19,8 @@ export function createDeckErrorToast(error: Error): { title: string; description
     }
     if (error.errorCode === "ADMIN_REQUIRED") {
       return {
-        title: "Admin elevation required",
-        description: "Deck-admin elevation is required for this agent session.",
+        title: "Admin session required",
+        description: "This needs an admin session. Connect with the admin secret.",
       };
     }
   }

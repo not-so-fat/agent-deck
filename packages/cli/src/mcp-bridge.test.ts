@@ -190,7 +190,7 @@ describe('McpStdioHttpBridge', () => {
           JSON.stringify({
             jsonrpc: '2.0',
             id: body.id,
-            result: { content: [{ type: 'text', text: '{"approvalUrl":"/admin/approve"}' }] },
+            result: { content: [{ type: 'text', text: '{"approvalUrl":"/deck-switch/approve"}' }] },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
@@ -209,7 +209,7 @@ describe('McpStdioHttpBridge', () => {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'request_admin_elevation', arguments: {} },
+      params: { name: 'switch_deck', arguments: {} },
     });
     const response = await waitFor(2);
     await finish();
@@ -217,7 +217,7 @@ describe('McpStdioHttpBridge', () => {
     expect(response.result).toBeDefined();
     await vi.waitFor(() =>
       expect(observed).toEqual([
-        { name: 'request_admin_elevation', result: response.result, mcpUrl: 'http://stub/mcp' },
+        { name: 'switch_deck', result: response.result, mcpUrl: 'http://stub/mcp' },
       ]),
     );
   });
@@ -238,7 +238,7 @@ describe('McpStdioHttpBridge', () => {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'request_admin_elevation', arguments: {} },
+      params: { name: 'switch_deck', arguments: {} },
     });
     const response = await waitFor(2);
     await finish();
@@ -263,7 +263,7 @@ describe('McpStdioHttpBridge', () => {
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'request_admin_elevation', arguments: {} },
+      params: { name: 'switch_deck', arguments: {} },
     });
     const response = await waitFor(2);
     await finish();
@@ -1015,13 +1015,13 @@ describe('McpStdioHttpBridge across a deck change', () => {
 
     send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
     await waitFor(1);
-    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'request_admin_elevation' } });
+    send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'switch_deck' } });
     await waitFor(2);
 
     // A restart invalidates the session; recovery re-reads the assignment and
     // moves the bridge, so this call is answered by the new endpoint.
     state.sessionId = 'session-b';
-    send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'request_admin_elevation' } });
+    send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'switch_deck' } });
     await waitFor(3);
     await finish();
 

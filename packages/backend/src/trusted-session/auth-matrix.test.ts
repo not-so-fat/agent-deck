@@ -208,7 +208,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('agent-admin can GET a non-bound deck by id (NOT-84 bind/switch resolve)', async () => {
     const { fastify, session, store, otherDeck } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'GET',
@@ -219,7 +219,7 @@ describe('trusted session auth matrix (§8)', () => {
     expect(response.json().data).toMatchObject({ id: otherDeck.id, name: 'other' });
   });
 
-  it('agent without elevation is denied deck creation', async () => {
+  it('normal agent is denied deck creation', async () => {
     const { fastify, session } = await buildApp();
     const response = await fastify.inject({
       method: 'POST',
@@ -248,65 +248,7 @@ describe('trusted session auth matrix (§8)', () => {
     });
   });
 
-  it('elevation request → dashboard approve → deck creation succeeds', async () => {
-    const { fastify, session, store, audit } = await buildApp();
 
-    const requestElevation = await fastify.inject({
-      method: 'POST',
-      url: '/api/trusted-session/admin/request-elevation',
-      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
-      payload: { runtimeSessionId: session.sessionId },
-    });
-    expect(requestElevation.statusCode).toBe(200);
-    const { challengeId } = requestElevation.json().data as { challengeId: string };
-
-    const approve = await fastify.inject({
-      method: 'POST',
-      url: '/api/trusted-session/admin/approve',
-      headers: dashboardAuthHeaders(store),
-      payload: { challengeId, runtimeSessionId: session.sessionId },
-    });
-    expect(approve.statusCode).toBe(200);
-
-    const elevated = store.getRuntimeSessionRow(session.sessionId);
-    expect(elevated?.mode).toBe('agent-admin');
-
-    const createDeck = await fastify.inject({
-      method: 'POST',
-      url: '/api/decks',
-      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
-      payload: { name: 'admin-created' },
-    });
-    expect(createDeck.statusCode).toBe(201);
-    expect(audit.list({ limit: 10 }).filter((row) => row.event.startsWith('elevation.'))).toMatchObject([
-      { actor: 'owner', event: 'elevation.approved', targetId: session.sessionId, outcome: 'succeeded' },
-      { actor: 'local-launch', event: 'elevation.requested', targetId: session.sessionId, outcome: 'succeeded' },
-    ]);
-  });
-
-  it('owner can deny elevation exactly once and the session stays normal', async () => {
-    const { fastify, session, store, audit } = await buildApp();
-    const requested = await fastify.inject({
-      method: 'POST',
-      url: '/api/trusted-session/admin/request-elevation',
-      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
-      payload: { runtimeSessionId: session.sessionId },
-    });
-    const { challengeId } = requested.json().data as { challengeId: string };
-    const payload = { challengeId, runtimeSessionId: session.sessionId };
-    const denied = await fastify.inject({
-      method: 'POST', url: '/api/trusted-session/admin/deny', headers: dashboardAuthHeaders(store), payload,
-    });
-    const replay = await fastify.inject({
-      method: 'POST', url: '/api/trusted-session/admin/deny', headers: dashboardAuthHeaders(store), payload,
-    });
-    expect(denied.statusCode).toBe(200);
-    expect(replay.statusCode).toBe(410);
-    expect(store.getRuntimeSessionRow(session.sessionId)?.mode).toBe('normal');
-    expect(audit.list({ limit: 10 }).filter((row) => row.event === 'elevation.denied')).toMatchObject([
-      { actor: 'owner', targetId: session.sessionId, outcome: 'denied', reasonCode: 'owner_denied' },
-    ]);
-  });
 
   it('records a denied local deck selection without adding a prompt', async () => {
     const { fastify, session, otherDeck, audit } = await buildApp();
@@ -328,25 +270,6 @@ describe('trusted session auth matrix (§8)', () => {
     ]);
   });
 
-  it('lists pending admin challenges for menubar', async () => {
-    const { fastify, session } = await buildApp();
-
-    await fastify.inject({
-      method: 'POST',
-      url: '/api/trusted-session/admin/request-elevation',
-      headers: { [AGENT_DECK_SESSION_HEADER]: session.sessionId },
-      payload: { runtimeSessionId: session.sessionId },
-    });
-
-    const list = await fastify.inject({
-      method: 'GET',
-      url: '/api/trusted-session/admin/challenges',
-    });
-    expect(list.statusCode).toBe(200);
-    const data = list.json().data as Array<{ challengeId: string; approvalPath: string }>;
-    expect(data).toHaveLength(1);
-    expect(data[0].approvalPath).toContain('/admin/approve?challenge=');
-  });
 
   it('C6: normal agent denied POST /api/playbooks', async () => {
     const { fastify, session } = await buildApp();
@@ -386,7 +309,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('C6: elevated agent also denied direct playbook mutation', async () => {
     const { fastify, session, store, playbook } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'PUT',
@@ -412,7 +335,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('NOT-703: agent-admin can GET /api/playbooks/collection', async () => {
     const { fastify, session, store, playbook } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'GET',
@@ -437,7 +360,7 @@ describe('trusted session auth matrix (§8)', () => {
 
   it('NOT-703: agent-admin can GET /api/credentials/collection', async () => {
     const { fastify, session, store } = await buildApp();
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
 
     const response = await fastify.inject({
       method: 'GET',
@@ -458,7 +381,7 @@ describe('trusted session auth matrix (§8)', () => {
     expect(normalIds).toContain(serviceOnBound.id);
     expect(normalIds).not.toContain(serviceOffDeck.id);
 
-    store.elevateSessionToAdmin(session.sessionId);
+    store.markSessionStandingAdmin(session.sessionId);
     const elevated = await fastify.inject({ method: 'GET', url: '/api/services', headers });
     expect(elevated.statusCode).toBe(200);
     const elevatedIds = (elevated.json().data as Array<{ id: string }>).map((entry) => entry.id);

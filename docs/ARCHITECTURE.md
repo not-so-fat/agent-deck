@@ -74,7 +74,7 @@ for transport expiry and live display.
 
 The [tool registry](../packages/backend/src/mcp-tools/register.ts) defines the
 agent surface. Routine work stays within the bound deck. Deck administration
-can require a separate, human-approved, time-limited elevation. The
+needs an admin session (a connection showing the admin secret). The
 [backend delegates reasoning to external agents](./decisions/no-backend-llm-boundary.md).
 
 ## Worker access
