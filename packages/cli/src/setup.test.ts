@@ -247,6 +247,7 @@ describe('setup statusline defaults', () => {
   it('NOT-567: cursor project setup writes the per-folder header entry, preserving other entries', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-cursor-proj-'));
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-cursor-projw-'));
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const projectMcp = path.join(workspace, '.cursor', 'mcp.json');
     vi.spyOn(os, 'homedir').mockReturnValue(tmpHome);
     const cwd = vi.spyOn(process, 'cwd').mockReturnValue(workspace);
@@ -636,6 +637,7 @@ describe('setup statusline defaults', () => {
   it('NOT-565 repair: claude project setup writes the per-folder header entry, preserving use + other entries', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-claude-proj-'));
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-claude-projw-'));
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const projectMcp = path.join(workspace, '.mcp.json');
     vi.spyOn(os, 'homedir').mockReturnValue(tmpHome);
     const cwd = vi.spyOn(process, 'cwd').mockReturnValue(workspace);
@@ -657,9 +659,17 @@ describe('setup statusline defaults', () => {
         2,
       )}\n`,
     );
-    // Force the `claude` CLI miss so setup takes the deterministic file fallback.
+    // Hide Claude for the file fallback, but keep Git available to the secret guard.
     const previousPath = process.env.PATH;
-    process.env.PATH = path.join(tmpHome, 'empty-bin');
+    const bin = path.join(tmpHome, 'git-only');
+    fs.mkdirSync(bin);
+    const git = process.platform === 'win32' ? 'git.exe' : 'git';
+    const executable = (previousPath ?? '').split(path.delimiter)
+      .map(dir => path.resolve(dir, git))
+      .find(candidate => fs.existsSync(candidate));
+    if (!executable) throw new Error('Git required for project setup fixture');
+    fs.symlinkSync(executable, path.join(bin, git));
+    process.env.PATH = bin;
     const args = [
       '--client',
       'claude',
@@ -1265,6 +1275,7 @@ describe('NOT-387 muse setup', () => {
 
   it('NOT-572: project muse setup writes the headed HTTP entry, not the launcher', async () => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-muse-project-'));
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const mcpPath = path.join(workspace, '.mcp.json');
     fs.writeFileSync(
       mcpPath,
@@ -1330,6 +1341,7 @@ describe('NOT-387 muse setup', () => {
 
   it('NOT-572: project muse setup replaces a legacy launcher shape with the headed HTTP entry', async () => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-setup-muse-projleg-'));
+    execFileSync('git', ['init'], { cwd: workspace, stdio: 'ignore' });
     const mcpPath = path.join(workspace, '.mcp.json');
     // What an older project-scope setup wrote: the retired Muse launcher shape.
     fs.writeFileSync(
