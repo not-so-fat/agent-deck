@@ -40,6 +40,10 @@ The image fixes `AGENT_DECK_HOME=/data`. The MCP role additionally uses
 `AGENT_DECK_BACKEND_URL=http://backend:8000`; that control hop is service-network-only and
 must not be routed over the public internet.
 
+### Connection proof (NOT-1439)
+
+Both roles ensure the box admin secret (`admin-secret` file under `AGENT_DECK_HOME`, or `AGENT_DECK_ADMIN_SECRET`) at startup. Bearer-free MCP clients must present that secret in the `x-agent-deck-standing-admin` header — entries written by `agent-deck setup --client codex|claude|cursor|muse` and `agent-deck use <deck>` do — or authenticate with a key (Bearer `adg_…`) listing the deck. A headerless or wrong-secret client gets the uniform 401 naming the fix and no session; upgrade existing client entries with `agent-deck setup` (see [SETUP.md](./SETUP.md)) before upgrading the daemon. The same proof gates `GET /api/launch/decks*` (admin secret lists every deck; a key only its own), and the MCP server presents its own admin secret to `POST /api/trusted-session/mcp/connect-deck`. Backups of `/data` therefore include the admin-secret file: keep it with the vault key's protection, and rotate it by re-running client setup as described in SETUP.md.
+
 ## Host-local service selection (`host-services.json`, NOT-1114)
 
 The service and deck cards in `/data/services` and `/data/decks` are shared across hosts
