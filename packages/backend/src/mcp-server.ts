@@ -2484,15 +2484,17 @@ export class AgentDeckMCPServer {
    * admin-secret file was replaced — gets the uniform 401 and closes the
    * session, so replacing the secret ends live admin sessions at their
    * next request; the client re-initializes with the new secret. Key
-   * sessions never reach here. Two exemptions: a DELETE only terminates
-   * the session, so it always passes (it can expose nothing), and an
-   * unassigned session is explain-only with no deck access to protect.
+   * sessions never reach here. This runs before
+   * {@link requireFollowUpDeckHeader}, so a no-deck (unassigned) session —
+   * which since NOT-1439 could only be opened with the admin secret — is
+   * checked too, and a late human-approved assignment cannot promote it
+   * into deck access within a request that skipped the check. The only
+   * exemption is a DELETE, which only terminates the session (it can
+   * expose nothing). `AGENT_DECK_MCP_SKIP_DECK_HEADER` does not relax
+   * this check: it only relaxes a missing deck header.
    */
   private requireAdminFollowUp(sessionId: string, req: Request, res: Response): boolean {
-    if (skipDeckHeaderAuth() || req.method === 'DELETE') {
-      return true;
-    }
-    if (this.sessionBinding.isUnassigned(sessionId)) {
+    if (req.method === 'DELETE') {
       return true;
     }
     if (hasCorrectStandingAdmin(req)) {

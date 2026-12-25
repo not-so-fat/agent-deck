@@ -1109,12 +1109,18 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     const rotatedBody = (await rotated.json()) as { error: { message: string } };
     expect(rotatedBody.error.message).toContain('GRANT_REQUIRED');
 
-    // A later request on the same session id is not served.
+    // The 401 closed the session (cleanup is async — poll for it).
+    await expect.poll(() => runtimeMode(ctx, sessionId!)).toBeNull();
+
+    // A later request on the same session id is not served — even carrying
+    // the *new* secret, which a still-open session would accept. (With the
+    // old secret it would 401 whether or not the session was closed.)
     const later = await rawMcpPost(ctx, rawToolCallPayload(9104, 'get_bound_deck'), {
       'mcp-session-id': sessionId!,
-      ...oldHeaders,
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: FILE_NEW_SECRET,
     });
-    expect(later.status).toBe(401);
+    expect(later.status).not.toBe(200);
     await later.json();
 
     // A new connection presenting the new secret gets an admin session.
@@ -1165,12 +1171,41 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(wrong.headers.get('www-authenticate')).toBe('Bearer');
     const wrongBody = (await wrong.json()) as { error: { message: string } };
     expect(wrongBody.error.message).toContain('GRANT_REQUIRED');
+
+    // No-deck (unassigned) sessions are admin-secret sessions too: they
+    // were opened with the secret, so a follow-up without it gets the same
+    // uniform 401 — the check runs before any assignment promotion. (Raw
+    // initialize: the harness opener waits for a trusted deck session.)
+    const unassignedInit = await rawMcpPost(ctx, rawInitPayload(9203), {
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+    });
+    expect(unassignedInit.status).toBe(200);
+    await unassignedInit.json();
+    const unassignedId = unassignedInit.headers.get('mcp-session-id');
+    expect(unassignedId).toBeTruthy();
+    const unassignedOk = await rawMcpPost(
+      ctx,
+      { jsonrpc: '2.0', id: 9204, method: 'tools/list', params: {} },
+      { 'mcp-session-id': unassignedId!, [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET },
+    );
+    expect(unassignedOk.status).toBe(200);
+    await unassignedOk.json();
+    const unassignedMissing = await rawMcpPost(
+      ctx,
+      { jsonrpc: '2.0', id: 9205, method: 'tools/list', params: {} },
+      { 'mcp-session-id': unassignedId! },
+    );
+    expect(unassignedMissing.status).toBe(401);
+    expect(unassignedMissing.headers.get('www-authenticate')).toBe('Bearer');
+    const unassignedBody = (await unassignedMissing.json()) as { error: { message: string } };
+    expect(unassignedBody.error.message).toContain('GRANT_REQUIRED');
   });
 
   it('NOT-1440: a key session succeeds before and after the admin secret file is replaced', async () => {
     const ctx = await setup();
     const secretPath = useFileAdminSecret(ctx, FILE_OLD_SECRET);
-    process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+    // Normal local mode (no REQUIRE_BEARER): key and admin sessions exist
+    // side by side here, which is the coexistence this guard protects.
     const issued = ctx.grantStore.issueGrant({
       label: 'not1440-key',
       defaultDeck: ctx.deckA.id,
