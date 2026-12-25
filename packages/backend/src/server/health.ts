@@ -4,9 +4,11 @@ import type { FastifyInstance } from 'fastify';
 
 import { parseVaultKey, VAULT_KEY_ENV_VAR, VaultKeyError } from '../vault/encrypted-file-secret-store';
 import {
+  ONEPASSWORD_SDK_SECRET_STORE_NAME,
   ONEPASSWORD_SECRET_STORE_NAME,
   OnePasswordConfigError,
   readOnePasswordConfigFromEnv,
+  readOnePasswordSdkConfigFromEnv,
 } from '../vault/onepassword-secret-store';
 import { configuredSecretStoreSelector } from '../vault/secret-store';
 
@@ -53,6 +55,26 @@ export async function assessReadiness(options: ReadinessProbeOptions): Promise<R
   if (configuredSecretStoreSelector(env) === ONEPASSWORD_SECRET_STORE_NAME) {
     try {
       readOnePasswordConfigFromEnv(env);
+    } catch (error) {
+      if (error instanceof OnePasswordConfigError) {
+        return {
+          ready: false,
+          reason:
+            error.problem === 'invalid'
+              ? 'onepassword_config_invalid'
+              : 'onepassword_config_missing',
+        };
+      }
+      throw error;
+    }
+  } else if (
+    configuredSecretStoreSelector(env) === ONEPASSWORD_SDK_SECRET_STORE_NAME
+  ) {
+    // NOT-1484: service-account SDK mode — same stable readiness reasons,
+    // but the probe requires the service-account token + pinned vault
+    // and never a Connect URL/token.
+    try {
+      readOnePasswordSdkConfigFromEnv(env);
     } catch (error) {
       if (error instanceof OnePasswordConfigError) {
         return {

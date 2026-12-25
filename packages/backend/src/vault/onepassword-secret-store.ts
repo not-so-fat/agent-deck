@@ -1,4 +1,5 @@
 import type { SecretStore } from './secret-store';
+import { getAgentDeckVersion } from '../lib/version';
 
 /**
  * NOT-1285: dedicated-vault 1Password secret store.
@@ -47,11 +48,28 @@ import type { SecretStore } from './secret-store';
  * normal credential APIs after rolling back.
  *
  * Operator guide: `docs/ONEPASSWORD_VAULT.md`.
+ *
+ * NOT-1484 service-account mode (`AGENT_DECK_SECRET_STORE=onepassword-sdk`):
+ * the same pinned-vault store and bounded retry/error handling, backed by
+ * `@1password/sdk` (`OnePasswordSdkVaultClient` below) authenticated with
+ * `AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN` scoped to the single
+ * dedicated vault in `AGENT_DECK_ONEPASSWORD_VAULT_ID`. No Connect server
+ * or Connect URL is involved. The token is backend-only: it is stripped
+ * from worker envs and never echoed into errors or diagnostics.
  */
 
 export const ONEPASSWORD_SECRET_STORE_NAME = 'onepassword';
+/**
+ * NOT-1484: explicit service-account selection (`AGENT_DECK_SECRET_STORE=
+ * onepassword-sdk`). Uses `@1password/sdk` with a scoped service-account
+ * token against the same single pinned vault — no Connect deployment and
+ * no Connect URL. The Connect selector above keeps its existing behavior.
+ */
+export const ONEPASSWORD_SDK_SECRET_STORE_NAME = 'onepassword-sdk';
 export const ONEPASSWORD_CONNECT_TOKEN_ENV_VAR =
   'AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN';
+export const ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR =
+  'AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN';
 export const ONEPASSWORD_VAULT_ID_ENV_VAR = 'AGENT_DECK_ONEPASSWORD_VAULT_ID';
 export const ONEPASSWORD_CONNECT_URL_ENV_VAR = 'AGENT_DECK_ONEPASSWORD_CONNECT_URL';
 
@@ -85,7 +103,7 @@ export class OnePasswordAuthError extends Error {
   readonly status: number;
 
   constructor(status: number) {
-    super(`1Password credentials were rejected (status ${status}). Check the Connect token for the dedicated vault.`);
+    super(`1Password credentials were rejected (status ${status}). Check the configured 1Password credential (Connect token or service-account token) for the dedicated vault.`);
     this.name = 'OnePasswordAuthError';
     this.status = status;
   }
@@ -211,6 +229,326 @@ export function readOnePasswordConfigFromEnv(
     vaultId,
     connectUrl: parseConnectUrl(env[ONEPASSWORD_CONNECT_URL_ENV_VAR]),
   };
+}
+
+export type OnePasswordSdkConfig = {
+  serviceAccountToken: string;
+  vaultId: string;
+};
+
+/**
+ * Read the opt-in SDK (service-account) configuration from the
+ * environment. Throws {@link OnePasswordConfigError} naming the
+ * missing variable — never echoing any provided value. No Connect URL
+ * or Connect token is consulted in this mode.
+ */
+export function readOnePasswordSdkConfigFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): OnePasswordSdkConfig {
+  const serviceAccountToken =
+    env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR]?.trim();
+  if (!serviceAccountToken) {
+    throw new OnePasswordConfigError(
+      `${ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR} is not set. Create a ` +
+        '1Password service account scoped to the single dedicated vault, ' +
+        'supply its token through the host environment — never commit it.',
+      'missing',
+    );
+  }
+  const vaultId = env[ONEPASSWORD_VAULT_ID_ENV_VAR]?.trim();
+  if (!vaultId) {
+    throw new OnePasswordConfigError(
+      `${ONEPASSWORD_VAULT_ID_ENV_VAR} is not set. Pin the single dedicated vault ` +
+        'ID the service account may use; items from any other vault are rejected.',
+      'missing',
+    );
+  }
+  return { serviceAccountToken, vaultId };
+}
+
+/** Minimal structural shape of the `@1password/sdk` item field we use. */
+export type OnePasswordSdkItemFieldLike = {
+  id?: string;
+  title?: string;
+  label?: string;
+  fieldType?: string;
+  type?: string;
+  value?: string;
+};
+
+/** Minimal structural shape of an `@1password/sdk` item. */
+export type OnePasswordSdkItemLike = {
+  id: string;
+  vaultId: string;
+  title: string;
+  fields?: OnePasswordSdkItemFieldLike[];
+  [key: string]: unknown;
+};
+
+export type OnePasswordSdkItemOverviewLike = {
+  id: string;
+  title: string;
+  vaultId: string;
+  [key: string]: unknown;
+};
+
+/**
+ * The subset of the `@1password/sdk` `Client['items']` API this store
+ * needs. Structurally compatible with the real SDK client; tests inject
+ * a double with this shape and no live service is ever required.
+ */
+export interface OnePasswordSdkItemsApiLike {
+  list(vaultId: string, ...filters: unknown[]): Promise<OnePasswordSdkItemOverviewLike[]>;
+  get(vaultId: string, itemId: string): Promise<OnePasswordSdkItemLike>;
+  create(params: {
+    vaultId: string;
+    title: string;
+    category?: string;
+    fields?: OnePasswordSdkItemFieldLike[];
+    [key: string]: unknown;
+  }): Promise<OnePasswordSdkItemLike>;
+  put(item: OnePasswordSdkItemLike): Promise<OnePasswordSdkItemLike>;
+  delete(vaultId: string, itemId: string): Promise<void>;
+}
+
+export interface OnePasswordSdkClientLike {
+  items: OnePasswordSdkItemsApiLike;
+}
+
+export type OnePasswordSdkClientFactory = (
+  serviceAccountToken: string,
+) => Promise<OnePasswordSdkClientLike>;
+
+function parseSdkItem(raw: OnePasswordSdkItemLike): OnePasswordVaultItem {
+  const field = Array.isArray(raw.fields)
+    ? raw.fields.find(
+        (f) => f?.title === 'value' || f?.label === 'value' || f?.id === 'value',
+      )
+    : undefined;
+  return {
+    id: typeof raw.id === 'string' ? raw.id : '',
+    vaultId: typeof raw.vaultId === 'string' ? raw.vaultId : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    value: typeof field?.value === 'string' ? field.value : null,
+  };
+}
+
+/**
+ * Map an SDK failure onto the store's bounded provider errors by
+ * category only. The original message is never propagated: SDK errors
+ * are matched on name/keyword and re-thrown as fixed strings so no
+ * token, secret value, or provider payload can reach logs.
+ */
+function mapSdkError(error: unknown): OnePasswordProviderError {
+  if (error instanceof OnePasswordProviderError) {
+    return error;
+  }
+  const name = error instanceof Error ? error.name : '';
+  const text = `${name} ${error instanceof Error ? error.message : String(error)}`
+    .toLowerCase()
+    .slice(0, 500);
+  if (
+    name === 'RateLimitExceededError' ||
+    /rate.?limit|throttl|429|too many requests/.test(text)
+  ) {
+    return new OnePasswordProviderError(
+      '1Password provider request failed (status 429).',
+      { status: 429, retryable: true },
+    );
+  }
+  if (
+    name === 'AuthExpiredError' ||
+    /unauthor|401|403|forbidden|permission|access denied|invalid token|authentication failed/.test(text)
+  ) {
+    return new OnePasswordProviderError(
+      '1Password provider request failed (status 401).',
+      { status: 401, retryable: false },
+    );
+  }
+  if (/not found|404/.test(text)) {
+    return new OnePasswordProviderError(
+      '1Password provider request failed (status 404).',
+      { status: 404, retryable: false },
+    );
+  }
+  return new OnePasswordProviderError(
+    '1Password provider request failed (network error).',
+    { retryable: true },
+  );
+}
+
+/**
+ * Default SDK provider client (NOT-1484): `@1password/sdk` authenticated
+ * with a scoped service-account token — no Connect server or URL. The
+ * SDK client is created lazily on first use (memoized; a failed
+ * creation is not memoized so a transient failure can retry through
+ * the store's bounded retry loop), and every call is pinned to the
+ * caller-supplied vault ID, which the store only ever sets to the one
+ * configured vault.
+ */
+export class OnePasswordSdkVaultClient implements OnePasswordVaultClient {
+  private readonly serviceAccountToken: string;
+  private readonly injectedClient?: OnePasswordSdkClientLike;
+  private readonly createClientFn?: OnePasswordSdkClientFactory;
+  private clientPromise?: Promise<OnePasswordSdkClientLike>;
+
+  constructor(options: {
+    serviceAccountToken?: string;
+    client?: OnePasswordSdkClientLike;
+    createClientFn?: OnePasswordSdkClientFactory;
+  }) {
+    this.injectedClient = options.client;
+    this.createClientFn = options.createClientFn;
+    if (!options.client && !options.createClientFn) {
+      const token = options.serviceAccountToken?.trim();
+      if (!token) {
+        throw new OnePasswordConfigError(
+          `${ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR} is not set. Create a ` +
+            '1Password service account scoped to the single dedicated vault, ' +
+            'supply its token through the host environment — never commit it.',
+          'missing',
+        );
+      }
+      this.serviceAccountToken = token;
+    } else {
+      this.serviceAccountToken = options.serviceAccountToken?.trim() ?? '';
+    }
+  }
+
+  private async sdk(): Promise<OnePasswordSdkClientLike> {
+    if (this.injectedClient) {
+      return this.injectedClient;
+    }
+    if (!this.clientPromise) {
+      const created = (async (): Promise<OnePasswordSdkClientLike> => {
+        try {
+          if (this.createClientFn) {
+            return await this.createClientFn(this.serviceAccountToken);
+          }
+          const sdk = (await import('@1password/sdk')) as unknown as {
+            createClient: (config: {
+              auth: string;
+              integrationName: string;
+              integrationVersion: string;
+            }) => Promise<OnePasswordSdkClientLike>;
+          };
+          return await sdk.createClient({
+            auth: this.serviceAccountToken,
+            integrationName: 'Agent Deck',
+            integrationVersion: getAgentDeckVersion(),
+          });
+        } catch (error) {
+          if (error instanceof OnePasswordProviderError || error instanceof OnePasswordConfigError) {
+            throw error;
+          }
+          const text = error instanceof Error ? error.message : String(error);
+          if (/@1password\/sdk/.test(text) && /(not found|cannot find|failed to load)/i.test(text)) {
+            throw new OnePasswordConfigError(
+              'The @1password/sdk package is not available in this deployment. ' +
+                'Reinstall Agent Deck or select the Connect or local store.',
+              'invalid',
+            );
+          }
+          throw mapSdkError(error);
+        }
+      })();
+      this.clientPromise = created;
+      created.catch(() => {
+        if (this.clientPromise === created) {
+          this.clientPromise = undefined;
+        }
+      });
+    }
+    return this.clientPromise;
+  }
+
+  private async call<T>(operation: (items: OnePasswordSdkItemsApiLike) => Promise<T>): Promise<T> {
+    try {
+      const client = await this.sdk();
+      return await operation(client.items);
+    } catch (error) {
+      if (error instanceof OnePasswordProviderError || error instanceof OnePasswordConfigError) {
+        throw error;
+      }
+      throw mapSdkError(error);
+    }
+  }
+
+  async getItemByTitle(
+    vaultId: string,
+    title: string,
+  ): Promise<OnePasswordVaultItem | null> {
+    const overview = await this.call(async (items) => {
+      const listed = await items.list(vaultId, {
+        type: 'ByState',
+        content: { active: true, archived: false },
+      });
+      return (Array.isArray(listed) ? listed : []).find(
+        (entry) => entry?.title === title && typeof entry.id === 'string' && entry.id.trim() !== '',
+      );
+    });
+    if (!overview) {
+      return null;
+    }
+    try {
+      const raw = await this.call((items) => items.get(vaultId, overview.id));
+      return parseSdkItem(raw);
+    } catch (error) {
+      if (error instanceof OnePasswordProviderError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async createItem(
+    vaultId: string,
+    title: string,
+    value: string,
+  ): Promise<OnePasswordVaultItem> {
+    const raw = await this.call((items) =>
+      items.create({
+        category: 'ApiCredentials',
+        vaultId,
+        title,
+        fields: [{ id: 'value', title: 'value', fieldType: 'Concealed', value }],
+      }),
+    );
+    return parseSdkItem(raw);
+  }
+
+  async updateItem(
+    vaultId: string,
+    itemId: string,
+    title: string,
+    value: string,
+  ): Promise<OnePasswordVaultItem> {
+    const raw = await this.call(async (items) => {
+      const existing = await items.get(vaultId, itemId);
+      const fields = Array.isArray(existing.fields) ? existing.fields : [];
+      const valueField: OnePasswordSdkItemFieldLike = {
+        id: 'value',
+        title: 'value',
+        fieldType: 'Concealed',
+        value,
+      };
+      const nextFields = fields.some(
+        (f) => f?.title === 'value' || f?.label === 'value' || f?.id === 'value',
+      )
+        ? fields.map((f) =>
+            f?.title === 'value' || f?.label === 'value' || f?.id === 'value'
+              ? { ...f, ...valueField }
+              : f,
+          )
+        : [...fields, valueField];
+      return items.put({ ...existing, vaultId, title, fields: nextFields });
+    });
+    return parseSdkItem(raw);
+  }
+
+  async deleteItem(vaultId: string, itemId: string): Promise<void> {
+    await this.call((items) => items.delete(vaultId, itemId));
+  }
 }
 
 type ConnectItemResponse = {
@@ -396,12 +734,24 @@ export class OnePasswordConnectClient implements OnePasswordVaultClient {
 }
 
 export type OnePasswordSecretStoreOptions = {
+  /**
+   * Provider mode. `'connect'` (default) talks to a self-deployed
+   * Connect server; `'sdk'` (NOT-1484) talks to `@1password/sdk` with a
+   * scoped service-account token and no Connect URL.
+   */
+  mode?: 'connect' | 'sdk';
   /** The single vault this store may use. Defaults to the env var. */
   vaultId?: string;
   /** Connect API token. Defaults to the env var; unused with an injected client. */
   connectToken?: string;
   /** Connect server base URL (required unless a client is injected). Defaults to the env var. */
   connectUrl?: string;
+  /** Service-account token (sdk mode). Defaults to the env var. */
+  serviceAccountToken?: string;
+  /** Injected `@1password/sdk`-shaped client (sdk mode tests). */
+  sdkClient?: OnePasswordSdkClientLike;
+  /** SDK client factory override (sdk mode tests). */
+  createSdkClientFn?: OnePasswordSdkClientFactory;
   /** Provider client override (tests inject a double; no live calls). */
   client?: OnePasswordVaultClient;
   /** Fetch override for the default HTTP client. */
@@ -452,17 +802,34 @@ export class OnePasswordSecretStore implements SecretStore {
     this.maxRetries = maxRetries;
     this.baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
     this.sleep = options.sleep ?? defaultSleep;
+    const useSdk =
+      options.mode === 'sdk' ||
+      options.sdkClient !== undefined ||
+      options.createSdkClientFn !== undefined ||
+      (options.mode === undefined &&
+        options.serviceAccountToken !== undefined &&
+        options.client === undefined &&
+        options.connectToken === undefined &&
+        options.connectUrl === undefined);
     this.client =
       options.client ??
-      new OnePasswordConnectClient({
-        connectToken:
-          options.connectToken ??
-          process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR] ??
-          '',
-        connectUrl:
-          options.connectUrl ?? process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR],
-        fetchFn: options.fetchFn,
-      });
+      (useSdk
+        ? new OnePasswordSdkVaultClient({
+            serviceAccountToken:
+              options.serviceAccountToken ??
+              process.env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR],
+            client: options.sdkClient,
+            createClientFn: options.createSdkClientFn,
+          })
+        : new OnePasswordConnectClient({
+            connectToken:
+              options.connectToken ??
+              process.env[ONEPASSWORD_CONNECT_TOKEN_ENV_VAR] ??
+              '',
+            connectUrl:
+              options.connectUrl ?? process.env[ONEPASSWORD_CONNECT_URL_ENV_VAR],
+            fetchFn: options.fetchFn,
+          }));
   }
 
   private assertAccount(account: string): void {

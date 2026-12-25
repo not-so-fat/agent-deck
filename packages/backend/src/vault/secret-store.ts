@@ -2,6 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { EncryptedFileSecretStore } from './encrypted-file-secret-store';
 import {
+  ONEPASSWORD_SDK_SECRET_STORE_NAME,
   ONEPASSWORD_SECRET_STORE_NAME,
   OnePasswordSecretStore,
 } from './onepassword-secret-store';
@@ -219,6 +220,12 @@ export function createSecretStore(): SecretStore {
     return new OnePasswordSecretStore();
   }
 
+  // NOT-1484: explicit opt-in to the scoped service-account SDK store —
+  // one dedicated vault via `@1password/sdk`, no Connect deployment.
+  if (selector === ONEPASSWORD_SDK_SECRET_STORE_NAME) {
+    return new OnePasswordSecretStore({ mode: 'sdk' });
+  }
+
   // Hosted mode has one portable vault contract on every OS. In particular,
   // a developer launching hosted mode on macOS must not silently use Keychain.
   if (process.env.AGENT_DECK_HOSTED_MODE === '1') {
@@ -250,6 +257,8 @@ export function createSecretStore(): SecretStore {
       'Set AGENT_DECK_SECRET_STORE=memory only for throwaway dev use. ' +
       'Alternatively set AGENT_DECK_SECRET_STORE=onepassword with a ' +
       'self-deployed 1Password Connect server URL, a Connect API token, ' +
-      'and a single dedicated vault ID (see docs/ONEPASSWORD_VAULT.md).',
+      'and a single dedicated vault ID, or AGENT_DECK_SECRET_STORE=' +
+      'onepassword-sdk with a scoped 1Password service-account token and ' +
+      'a single dedicated vault ID (see docs/ONEPASSWORD_VAULT.md).',
   );
 }

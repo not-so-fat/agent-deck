@@ -25,9 +25,14 @@ services:
       # NOT-1285 opt-in: dedicated-vault 1Password Connect store. Values in
       # the adjacent .env are NOT forwarded automatically — they must be
       # interpolated here. Empty unless AGENT_DECK_SECRET_STORE=onepassword.
+      # NOT-1484 alternative: AGENT_DECK_SECRET_STORE=onepassword-sdk uses
+      # AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN below (backend-only;
+      # never set on the mcp service) with the same pinned vault ID and
+      # no Connect URL.
       AGENT_DECK_SECRET_STORE: ${AGENT_DECK_SECRET_STORE:-}
       AGENT_DECK_ONEPASSWORD_CONNECT_URL: ${AGENT_DECK_ONEPASSWORD_CONNECT_URL:-}
       AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN: ${AGENT_DECK_ONEPASSWORD_CONNECT_TOKEN:-}
+      AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN: ${AGENT_DECK_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN:-}
       AGENT_DECK_ONEPASSWORD_VAULT_ID: ${AGENT_DECK_ONEPASSWORD_VAULT_ID:-}
       AGENT_DECK_OWNER_BOOTSTRAP_SECRET: ${AGENT_DECK_OWNER_BOOTSTRAP_SECRET:?set the owner bootstrap secret}
     ports:

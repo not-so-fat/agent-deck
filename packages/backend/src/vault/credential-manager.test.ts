@@ -11,6 +11,8 @@ import {
 import {
   ONEPASSWORD_CONNECT_TOKEN_ENV_VAR,
   ONEPASSWORD_CONNECT_URL_ENV_VAR,
+  ONEPASSWORD_SDK_SECRET_STORE_NAME,
+  ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR,
   ONEPASSWORD_VAULT_ID_ENV_VAR,
   OnePasswordAuthError,
   OnePasswordConfigError,
@@ -18,6 +20,7 @@ import {
   OnePasswordSecretStore,
   OnePasswordThrottledError,
   OnePasswordVaultMismatchError,
+  type OnePasswordSdkClientLike,
   type OnePasswordVaultClient,
   type OnePasswordVaultItem,
 } from '../vault/onepassword-secret-store';
@@ -692,6 +695,233 @@ describe('CredentialManager', () => {
         } else {
           process.env[key] = saved;
         }
+      }
+    }
+  });
+
+  // NOT-1484 scenario 1: SDK (service-account) mode round-trips
+  // get/set/has/delete against an SDK double in exactly one vault.
+  it('NOT-1484: SDK store round-trips in one pinned vault and rejects foreign items with zero foreign-vault calls', async () => {
+    const TOKEN_SENTINEL = 'ops_sdk_sentinel_token_not_real';
+    const CARD_SECRET = 'sk-sdk-card-sentinel-not-real';
+    const FOREIGN_SECRET = 'foreign-sdk-secret-sentinel';
+    const VAULT_ID = 'vault-dedicated-agent-deck';
+    const OTHER_VAULT_ID = 'vault-someone-else';
+
+    type SdkField = { id: string; title: string; fieldType: string; value: string };
+    type SdkItem = { id: string; vaultId: string; title: string; fields: SdkField[] };
+    class FakeSdkItems {
+      readonly items = new Map<string, SdkItem>();
+      readonly vaultIdsSeen: string[] = [];
+      calls = 0;
+      foreignItem: SdkItem | null = null;
+      private seq = 0;
+      private gate(vaultId: string): void {
+        this.calls += 1;
+        this.vaultIdsSeen.push(vaultId);
+      }
+      private clone(item: SdkItem): SdkItem {
+        return { ...item, fields: item.fields.map((f) => ({ ...f })) };
+      }
+      async list(vaultId: string): Promise<Array<{ id: string; title: string; vaultId: string }>> {
+        this.gate(vaultId);
+        if (this.foreignItem) {
+          return [{ id: this.foreignItem.id, title: this.foreignItem.title, vaultId: this.foreignItem.vaultId }];
+        }
+        return [...this.items.values()]
+          .filter((i) => i.vaultId === vaultId)
+          .map((i) => ({ id: i.id, title: i.title, vaultId: i.vaultId }));
+      }
+      async get(vaultId: string, itemId: string): Promise<SdkItem> {
+        this.gate(vaultId);
+        if (this.foreignItem && this.foreignItem.id === itemId) return this.clone(this.foreignItem);
+        const item = this.items.get(itemId);
+        if (!item || item.vaultId !== vaultId) throw new Error('item not found');
+        return this.clone(item);
+      }
+      async create(params: { vaultId: string; title: string; fields?: SdkField[] }): Promise<SdkItem> {
+        this.gate(params.vaultId);
+        const item: SdkItem = {
+          id: `sdk-item-${params.title}-${++this.seq}`,
+          vaultId: params.vaultId,
+          title: params.title,
+          fields: (params.fields ?? []).map((f) => ({ ...f })),
+        };
+        this.items.set(item.id, item);
+        return this.clone(item);
+      }
+      async put(item: SdkItem): Promise<SdkItem> {
+        this.gate(item.vaultId);
+        const stored = this.clone(item);
+        this.items.set(stored.id, stored);
+        return this.clone(stored);
+      }
+      async delete(vaultId: string, itemId: string): Promise<void> {
+        this.gate(vaultId);
+        this.items.delete(itemId);
+      }
+    }
+    const fakeItems = new FakeSdkItems();
+    const fakeSdk: OnePasswordSdkClientLike = { items: fakeItems as never };
+    const store = new OnePasswordSecretStore({
+      mode: 'sdk',
+      vaultId: VAULT_ID,
+      serviceAccountToken: TOKEN_SENTINEL,
+      sdkClient: fakeSdk,
+      sleep: async () => {},
+    });
+
+    expect(await store.has('cred_sdk')).toBe(false);
+    expect(await store.get('cred_sdk')).toBeNull();
+    await store.set('cred_sdk', CARD_SECRET);
+    expect(await store.has('cred_sdk')).toBe(true);
+    expect(await store.get('cred_sdk')).toBe(CARD_SECRET);
+    await store.set('cred_sdk', 'rotated-sdk-value');
+    expect(await store.get('cred_sdk')).toBe('rotated-sdk-value');
+    await store.delete('cred_sdk');
+    expect(await store.has('cred_sdk')).toBe(false);
+    expect(await store.get('cred_sdk')).toBeNull();
+    await store.delete('cred_sdk');
+
+    fakeItems.foreignItem = {
+      id: 'sdk-item-foreign',
+      vaultId: OTHER_VAULT_ID,
+      title: 'cred_sdk_foreign',
+      fields: [{ id: 'value', title: 'value', fieldType: 'Concealed', value: FOREIGN_SECRET }],
+    };
+    const mismatch = await store.get('cred_sdk_foreign').then(
+      () => new Error('expected rejection'),
+      (e: unknown) => e as Error,
+    );
+    expect(mismatch).toBeInstanceOf(OnePasswordVaultMismatchError);
+    expect(mismatch.message).not.toContain(FOREIGN_SECRET);
+    expect(mismatch.message).not.toContain(TOKEN_SENTINEL);
+    expect(mismatch.message).not.toContain(OTHER_VAULT_ID);
+
+    expect(fakeItems.vaultIdsSeen.length).toBeGreaterThan(0);
+    expect(fakeItems.vaultIdsSeen.every((v) => v === VAULT_ID)).toBe(true);
+    expect(fakeItems.vaultIdsSeen).not.toContain(OTHER_VAULT_ID);
+  });
+
+  // NOT-1484 scenario 2: missing token/vault fails readiness; auth stops
+  // immediately, throttling stops after two retries, no local fallback;
+  // the service-account token never reaches workers or diagnostics.
+  it('NOT-1484: SDK readiness, bounded retries and token boundary', async () => {
+    const TOKEN_SENTINEL = 'ops_sdk_sentinel_token_not_real';
+    const CARD_SECRET = 'sk-sdk-card-sentinel-not-real';
+    const VAULT_ID = 'vault-dedicated-agent-deck';
+    const envKeys = [
+      ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR,
+      ONEPASSWORD_VAULT_ID_ENV_VAR,
+      'AGENT_DECK_SECRET_STORE',
+    ] as const;
+    const savedEnv = new Map(envKeys.map((k) => [k, process.env[k]]));
+    const readyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-deck-not1484-'));
+    let db2: DatabaseManager | undefined;
+    try {
+      process.env.AGENT_DECK_SECRET_STORE = ONEPASSWORD_SDK_SECRET_STORE_NAME;
+      process.env[ONEPASSWORD_VAULT_ID_ENV_VAR] = VAULT_ID;
+      delete process.env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR];
+      expect(await assessReadiness({ env: { ...process.env }, dataPath: readyDir, sqliteProbe: () => {} })).toEqual({
+        ready: false,
+        reason: 'onepassword_config_missing',
+      });
+      const missingToken = (() => {
+        try { createSecretStore(); return new Error('expected throw'); } catch (e) { return e as Error; }
+      })();
+      expect(missingToken).toBeInstanceOf(OnePasswordConfigError);
+      expect(missingToken.message).toContain(ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR);
+
+      process.env[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR] = TOKEN_SENTINEL;
+      delete process.env[ONEPASSWORD_VAULT_ID_ENV_VAR];
+      expect(await assessReadiness({ env: { ...process.env }, dataPath: readyDir, sqliteProbe: () => {} })).toEqual({
+        ready: false,
+        reason: 'onepassword_config_missing',
+      });
+
+      process.env[ONEPASSWORD_VAULT_ID_ENV_VAR] = VAULT_ID;
+      expect(await assessReadiness({ env: { ...process.env }, dataPath: readyDir, sqliteProbe: () => {} })).toEqual({ ready: true });
+      expect(createSecretStore()).toBeInstanceOf(OnePasswordSecretStore);
+
+      expect(DAEMON_ONLY_SECRET_ENV_VARS).toContain(ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR);
+      const worker = workerEnv(process.env);
+      expect(worker[ONEPASSWORD_SERVICE_ACCOUNT_TOKEN_ENV_VAR]).toBeUndefined();
+      expect(JSON.stringify(worker)).not.toContain(TOKEN_SENTINEL);
+
+      // Auth stops immediately; throttling stops after two retries.
+      let calls = 0;
+      let failMode: 'auth' | 'throttle' | 'none' = 'none';
+      const gate = () => {
+        calls += 1;
+        if (failMode === 'auth') {
+          const e = new Error('unauthorized (401)');
+          e.name = 'AuthExpiredError';
+          throw e;
+        }
+        if (failMode === 'throttle') {
+          const e = new Error('rate limit exceeded (429)');
+          e.name = 'RateLimitExceededError';
+          throw e;
+        }
+      };
+      const items = new Map<string, { id: string; vaultId: string; title: string; fields: Array<{ id: string; title: string; fieldType: string; value: string }> }>();
+      const fakeSdk: OnePasswordSdkClientLike = {
+        items: {
+          list: async (vaultId: string) => { gate(); return [...items.values()].filter((i) => i.vaultId === vaultId).map((i) => ({ id: i.id, title: i.title, vaultId: i.vaultId })); },
+          get: async (_v: string, id: string) => { gate(); const item = items.get(id); if (!item) throw new Error('item not found'); return item; },
+          create: async (params: { vaultId: string; title: string; fields?: Array<{ id: string; title: string; fieldType: string; value: string }> }) => {
+            gate();
+            const item = { id: `sdk-${params.title}`, vaultId: params.vaultId, title: params.title, fields: params.fields ?? [] };
+            items.set(item.id, item);
+            return item;
+          },
+          put: async (item: { id: string; vaultId: string; title: string; fields: Array<{ id: string; title: string; fieldType: string; value: string }> }) => { gate(); items.set(item.id, item); return item; },
+          delete: async (_v: string, id: string) => { gate(); items.delete(id); },
+        } as never,
+      };
+      const store = new OnePasswordSecretStore({
+        mode: 'sdk',
+        vaultId: VAULT_ID,
+        serviceAccountToken: TOKEN_SENTINEL,
+        sdkClient: fakeSdk,
+        sleep: async () => {},
+      });
+
+      failMode = 'auth';
+      calls = 0;
+      await expect(store.get('cred_sdk')).rejects.toBeInstanceOf(OnePasswordAuthError);
+      expect(calls).toBe(1);
+
+      failMode = 'throttle';
+      calls = 0;
+      await expect(store.get('cred_sdk')).rejects.toBeInstanceOf(OnePasswordThrottledError);
+      expect(calls).toBe(3);
+
+      // No local fallback through CredentialManager on throttled rotate.
+      failMode = 'none';
+      db2 = new DatabaseManager(':memory:');
+      const sdkManager = new CredentialManager(db2, store, new NoopYamlSync());
+      await sdkManager.create({
+        id: 'cred_sdk_op',
+        label: 'SDK API',
+        scheme: 'bearer',
+        envName: 'SDK_API_KEY',
+        value: CARD_SECRET,
+        tags: [],
+      });
+      failMode = 'throttle';
+      await expect(sdkManager.rotate('cred_sdk_op', { value: 'should-not-land-sdk' })).rejects.toBeInstanceOf(OnePasswordThrottledError);
+      failMode = 'none';
+      expect(await sdkManager.resolveEnvMap(['cred_sdk_op'])).toEqual({ SDK_API_KEY: CARD_SECRET });
+      expect(JSON.stringify(await sdkManager.list())).not.toContain(TOKEN_SENTINEL);
+      expect(JSON.stringify(await sdkManager.list())).not.toContain(CARD_SECRET);
+    } finally {
+      db2?.close();
+      fs.rmSync(readyDir, { recursive: true, force: true });
+      for (const key of envKeys) {
+        const saved = savedEnv.get(key);
+        if (saved === undefined) delete process.env[key];
+        else process.env[key] = saved;
       }
     }
   });
