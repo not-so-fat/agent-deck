@@ -16,8 +16,19 @@
 import http from 'node:http';
 import { performance } from 'node:perf_hooks';
 
-import { AGENT_DECK_DECK_ID_HEADER } from '@agent-deck/shared';
+import { AGENT_DECK_DECK_ID_HEADER, AGENT_DECK_STANDING_ADMIN_HEADER } from '@agent-deck/shared';
 import { AgentDeckMCPServer } from '../packages/backend/dist/mcp-server.js';
+
+// NOT-1439: a bearer-free /mcp initialize must prove the admin secret.
+// Present the env secret when one is usable; otherwise install a
+// bench-only secret in this process's env (the server verifies against
+// the same env/file precedence) so the benchmark needs no box secret.
+const BENCH_ADMIN_SECRET = 'not189-bench-admin-secret-0123456789abcdef';
+const envAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET?.trim();
+const ADMIN_SECRET = envAdminSecret && envAdminSecret.length >= 32 ? envAdminSecret : BENCH_ADMIN_SECRET;
+if (ADMIN_SECRET === BENCH_ADMIN_SECRET) {
+  process.env.AGENT_DECK_ADMIN_SECRET = BENCH_ADMIN_SECRET;
+}
 
 const CALLS = 100;
 const P95_BUDGET_MS = 250;
@@ -151,7 +162,10 @@ try {
   const port = mcpServer.getPort();
   await waitForHealth(port);
 
-  const headers = { [AGENT_DECK_DECK_ID_HEADER]: DECK_ID };
+  const headers = {
+    [AGENT_DECK_DECK_ID_HEADER]: DECK_ID,
+    [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+  };
   const sessionId = await openSession(port, 1, headers);
 
   const durations = [];
