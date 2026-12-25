@@ -22,7 +22,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AGENT_DECK_DECK_ID_HEADER, AGENT_DECK_STANDING_ADMIN_HEADER, AGENT_DECK_WORKSPACE_HEADER } from '@agent-deck/shared';
+import { AGENT_DECK_DECK_ID_HEADER, AGENT_DECK_WORKSPACE_HEADER } from '@agent-deck/shared';
 
 import { ClientGrantStore, parseGrantToken } from './auth/client-grants';
 import { AuditStore } from './audit/store';
@@ -32,11 +32,12 @@ import {
   MCP_INITIALIZE_RATE_WINDOW_MS,
   MCP_REQUIRE_BEARER_ENV_VAR,
 } from './mcp-server';
+import { withTestAdminSecret } from './mcp-tools/test-harness';
 
 const SKIP_HEADER_ENV_VAR = 'AGENT_DECK_MCP_SKIP_DECK_HEADER';
 
-// NOT-1439: the shared test admin secret this file's `postMcp` helper
-// sends on bearer-free requests (the env is what the server verifies).
+// NOT-1439: the box secret this file verifies against (env); bearer-free
+// requests send it through the one shared helper (`withTestAdminSecret`).
 const TEST_ADMIN_SECRET = 'not1439-grant-auth-admin-secret-0123456789abcd';
 
 function initializeBody(id = 1) {
@@ -229,12 +230,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     headers: Record<string, string> = {},
   ): Promise<SentResponse> {
     const { res, sent } = mockRes();
-    const keys = Object.keys(headers).map((key) => key.toLowerCase());
-    const withProof =
-      keys.includes('authorization') || keys.includes(AGENT_DECK_STANDING_ADMIN_HEADER)
-        ? headers
-        : { ...headers, [AGENT_DECK_STANDING_ADMIN_HEADER]: TEST_ADMIN_SECRET };
-    await server.handleMcpPost(mockReq(body, withProof), res);
+    await server.handleMcpPost(mockReq(body, withTestAdminSecret(headers)), res);
     return sent;
   }
 

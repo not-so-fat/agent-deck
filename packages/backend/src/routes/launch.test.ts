@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { generateId } from '@agent-deck/shared';
+import { AGENT_DECK_STANDING_ADMIN_HEADER, generateId } from '@agent-deck/shared';
 
 import { ClientGrantStore } from '../auth/client-grants';
 import { DatabaseManager } from '../models/database';
@@ -146,6 +146,36 @@ describe('launch routes (NOT-105)', () => {
       headers,
     });
     expect(ownPlaybooks.statusCode).toBe(200);
+
+    const foreignPlaybooks = await fastify.inject({
+      method: 'GET',
+      url: `/api/launch/decks/${deck.id}/playbooks`,
+      headers,
+    });
+    expect(foreignPlaybooks.statusCode).toBe(403);
+    expect(foreignPlaybooks.json()).toMatchObject({ error_code: 'RESOURCE_OUT_OF_SCOPE' });
+  });
+
+  it('NOT-1439: a key plus the admin secret is still a key session on launch routes', async () => {
+    const { fastify, deck, otherDeck, grantStore } = await buildApp();
+    const issued = grantStore.issueGrant({
+      label: 'launch-key-plus-secret',
+      defaultDeck: otherDeck.id,
+      allowedDecks: [otherDeck.id],
+    });
+    // Same rule as /mcp: with a key presented the secret is ignored, so
+    // the caller sees only the key's decks — not every deck.
+    const headers = {
+      authorization: `Bearer ${issued.token}`,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+    };
+
+    const decks = await fastify.inject({ method: 'GET', url: '/api/launch/decks', headers });
+    expect(decks.statusCode).toBe(200);
+    expect(decks.json()).toMatchObject({
+      success: true,
+      data: { decks: [{ id: otherDeck.id, name: 'other-deck' }] },
+    });
 
     const foreignPlaybooks = await fastify.inject({
       method: 'GET',

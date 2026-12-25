@@ -15,7 +15,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   AGENT_DECK_DECK_ID_HEADER,
-  AGENT_DECK_STANDING_ADMIN_HEADER,
   AGENT_DECK_WORKSPACE_HEADER,
   writeDefaultDeck,
 } from '@agent-deck/shared';
@@ -29,13 +28,13 @@ import { registerScopeRoutes } from '../routes/scope';
 import { registerTrustedSessionRoutes } from '../routes/trusted-session';
 import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
+import { withTestAdminSecret } from './test-harness';
 
 const MCP_ACCEPT = 'application/json, text/event-stream';
 
-// NOT-1439: bearer-free connects must prove the admin secret; this
-// file's shared `post` helper sends it (unless a Bearer or an explicit
-// standing header is already present) and the env sets the box secret
-// both in-process servers verify against.
+// NOT-1439: the box secret this file verifies against (env); bearer-free
+// requests send it through the one shared helper (`withTestAdminSecret`,
+// which reads the env secret) unless a Bearer/explicit header is present.
 const TEST_ADMIN_SECRET = 'not1439-session-recovery-admin-secret-0123456789';
 
 type Deck = { id: string; name: string };
@@ -201,14 +200,9 @@ describe('approved session deck survives a daemon restart (NOT-634)', () => {
     payload: unknown,
     headers: Record<string, string>,
   ): Promise<RawMcpResponse> {
-    const keys = Object.keys(headers).map((key) => key.toLowerCase());
-    const withProof =
-      keys.includes('authorization') || keys.includes(AGENT_DECK_STANDING_ADMIN_HEADER)
-        ? headers
-        : { ...headers, [AGENT_DECK_STANDING_ADMIN_HEADER]: TEST_ADMIN_SECRET };
     const response = await fetch(`http://127.0.0.1:${mcpPort}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...withProof },
+      headers: { 'Content-Type': 'application/json', Accept: MCP_ACCEPT, ...withTestAdminSecret(headers) },
       body: JSON.stringify(payload),
     });
     const body = (await response.json().catch(() => null)) as any;

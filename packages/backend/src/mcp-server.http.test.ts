@@ -314,6 +314,9 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': 'session-from-a-previous-process',
+        // NOT-1439: proved (admin secret) but unresolvable — the NOT-101
+        // 404 signal is for proved callers; no proof gets the uniform 401.
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 60, method: 'tools/list', params: {} }),
     });
@@ -363,6 +366,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': 'another-orphan',
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 70, method: 'tools/list', params: {} }),
     });
@@ -386,6 +390,7 @@ describe('AgentDeckMCPServer streamable HTTP', () => {
         'Content-Type': 'application/json',
         Accept: MCP_ACCEPT,
         'mcp-session-id': lost,
+        ...withTestAdminSecret(),
       },
       body: JSON.stringify({ jsonrpc: '2.0', id: 80, method: 'tools/list', params: {} }),
     });

@@ -823,11 +823,40 @@ describe('MCP standing deck-admin (NOT-703)', () => {
         },
       },
       {
-        name: 'no key + no admin secret, folder pin would resolve -> 401',
+        name: 'no key + no admin secret, folder pin / headerless / default deck would resolve -> 401',
         run: async () => {
+          const before = runtimeRows();
           await expectNoProof401(
             await rawPost(initPayload(), { [AGENT_DECK_WORKSPACE_HEADER]: pinWorkspace }),
           );
+          expect(runtimeRows()).toBe(before);
+          // No deck named at all: still 401, still nothing stored.
+          await expectNoProof401(await rawPost(initPayload(), {}));
+          expect(runtimeRows()).toBe(before);
+          // A default deck would resolve one (NOT-600 file in the isolated
+          // home): still 401, still nothing stored.
+          const savedHome = process.env.AGENT_DECK_HOME;
+          process.env.AGENT_DECK_HOME = ctx.home;
+          fs.writeFileSync(
+            path.join(ctx.home, 'default-deck.json'),
+            JSON.stringify({
+              version: 1,
+              deckId: ctx.deckA.id,
+              deckName: ctx.deckA.name,
+              updatedAt: new Date().toISOString(),
+            }),
+          );
+          try {
+            await expectNoProof401(await rawPost(initPayload(), {}));
+            expect(runtimeRows()).toBe(before);
+          } finally {
+            fs.rmSync(path.join(ctx.home, 'default-deck.json'), { force: true });
+            if (savedHome === undefined) {
+              delete process.env.AGENT_DECK_HOME;
+            } else {
+              process.env.AGENT_DECK_HOME = savedHome;
+            }
+          }
         },
       },
       {
@@ -919,6 +948,13 @@ describe('MCP standing deck-admin (NOT-703)', () => {
             },
           );
           await expectNoProof401(response);
+          // No resolvable deck either: still the uniform 401, not the
+          // NOT-101 404 (which echoes the session id and instance metadata).
+          const bare = await rawPost(
+            { jsonrpc: '2.0', id: seq + 1, method: 'tools/list', params: {} },
+            { 'mcp-session-id': 'not1439-stale-no-proof-no-deck' },
+          );
+          await expectNoProof401(bare);
         },
       },
       {

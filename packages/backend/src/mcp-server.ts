@@ -3236,15 +3236,15 @@ export class AgentDeckMCPServer {
       if (sessionIdHeader) {
         // NOT-1439: recovery from a stale id follows the initialize rule
         // for bearer-free callers — no key and no correct admin secret
-        // is the uniform 401 when the request would otherwise bind a
-        // deck (header, folder pin, or default). A request resolving to
-        // no deck keeps the NOT-101 404 below. Bearer callers keep the
-        // grant recovery paths.
+        // is the uniform 401, whether or not the request would resolve
+        // a deck (header, folder pin, or default). The NOT-101 404 below
+        // (which echoes the session id plus instance metadata) is only
+        // for proved callers whose session cannot be recovered. Bearer
+        // callers keep the grant recovery paths.
         if (
           !readBearerToken(req) &&
           !bearerRequired &&
-          !hasCorrectStandingAdmin(req) &&
-          this.resolveHeaderDeck(req).effectiveDeck
+          !hasCorrectStandingAdmin(req)
         ) {
           this.sendNoProof(res);
           return;
