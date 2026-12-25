@@ -18,8 +18,7 @@ import { resolveDeckRef } from '../lib/deck-resolve';
  * are retired. This API issues standing agent grants only; a create
  * request presenting retired per-run scope (`runId`, `workspaceRoot`,
  * `profile`, `submitter`, `allowedTools`, `repository`, or `issuer`)
- * fails closed with 400 and mints nothing, and the old renew endpoint
- * answers a stable retired 404. Deck provides playbooks, services,
+ * fails closed with 400 and mints nothing. Deck provides playbooks, services,
  * credentials, and feedback; Runner owns execution.
  *
  * NOT-1435: a key is a label and a deck list only. The retired run
@@ -187,18 +186,6 @@ export async function registerAgentGrantRoutes(fastify: FastifyInstance) {
     fastify.log.info({ grantId: id, sessionsRevoked }, 'agent grant revoked');
 
     return reply.send({ success: true, data: { revoked: true, sessionsRevoked } });
-  });
-
-  // NOT-1393: per-run grant renewal is retired with per-run grants
-  // themselves. The endpoint stays registered only to answer a stable
-  // retired 404 (mirroring the retired execution endpoints in
-  // routes/agent-runs.ts) instead of falling through to generic
-  // not-found/auth handling; it mints and rotates nothing.
-  fastify.post<{ Params: { id: string } }>('/agent-grants/:id/renew', async (_request, reply) => {
-    return reply.status(404).send({
-      success: false,
-      error: 'per-run runner grant renewal was retired (NOT-1393); standing agent grants are not renewable',
-    });
   });
 }
 

@@ -29,7 +29,7 @@ Route-level dashboard-only checks throw `ClientScopeError` / `DashboardOnlyError
 
 ## Representative routes (acceptance matrix)
 
-Statuses below assume the policy hook is registered (production server and `auth-matrix.test.ts`). Hosted mode adds the cookie gate unless bearer or agent-run exceptions apply (see CSRF section).
+Statuses below assume the policy hook is registered (production server and `auth-matrix.test.ts`). Hosted mode adds the cookie gate unless bearer exceptions apply (see CSRF section).
 
 | Route | Policy | Cookie dashboard | Bearer admin secret | Runtime session (bound) | Launch session | Client grant bearer | No auth |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -97,7 +97,7 @@ Session recovery from a stale session id follows the same rule: a bearer-free re
 | Policy registry enumeration | `route-policy-registry.test.ts` |
 | Connection proof (NOT-1439): `/mcp` table, connect-deck policy, launch proof | `standing-admin.http.test.ts` — `NOT-1439: connection proof table`; `trusted-session.launch.test.ts` — `NOT-1439: connect-deck without the admin secret…`; `route-policy-registry.test.ts` — `NOT-1439`; `launch.test.ts` — `NOT-1439` cases |
 | Per-request admin-secret re-check (NOT-1440): replaced/missing/wrong secret on follow-ups, key sessions unaffected | `standing-admin.http.test.ts` — `NOT-1440:` cases |
-| Legacy execution routes | `agent-runs.test.ts` covers the retirement response and authorization boundaries. |
+| Legacy execution routes | `agent-runs.test.ts` covers generic 404s and grant authorization boundaries. |
 | Elevation-by-approval removal: routes 404, no policy rows | `route-policy-registry.test.ts` — `NOT-1441` |
 | Launch scoped deck access | `auth-matrix.test.ts` — launch session / out-of-scope deck |
 | §8 forged-header cells | `auth-matrix.test.ts` (existing describe) |

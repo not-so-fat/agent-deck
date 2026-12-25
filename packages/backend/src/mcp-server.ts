@@ -1945,14 +1945,6 @@ export class AgentDeckMCPServer {
   }
 
   private setupRoutes() {
-    // Fail closed even on follow-ups. A stale client must never inherit owner access.
-    this.app.use('/mcp', (req, res, next) => {
-      if (req.headers['x-agent-deck-run-token'] !== undefined) {
-        res.sendStatus(401);
-        return;
-      }
-      next();
-    });
     this.app.post('/mcp', async (req: Request, res: Response) => {
       await this.handleMcpPost(req, res);
     });

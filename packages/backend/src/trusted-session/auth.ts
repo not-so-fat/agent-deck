@@ -24,11 +24,7 @@ export type AuthPolicy =
   /** NOT-1313: dashboard, agent session, or a live bearer grant scoped to its default deck (skill/feedback only). */
   | 'requireAgentGrantOrDashboard'
   | 'requireDeckAdmin'
-  | 'requireDashboard'
-  /** Remote bearer grant with the explicit agent-run capability (NOT-480). */
-  | 'requireRunGrant'
-  /** Run grant, or the owner dashboard inspecting any run (NOT-481). */
-  | 'requireRunGrantOrDashboard';
+  | 'requireDashboard';
 
 export type RequestPrincipal =
   | { kind: 'public' }
