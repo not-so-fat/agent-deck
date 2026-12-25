@@ -24,17 +24,27 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/scope\/display$/, policy: 'allowPublic' },
   { methods: ['GET'], pattern: /^\/api\/scope\/bindings$/, policy: 'allowPublic' },
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/admin\/challenges$/, policy: 'allowPublic' },
-  { methods: ['POST'], pattern: /^\/api\/trusted-session\/mcp\/connect-deck$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/trusted-session\/mcp\/disconnect-deck$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/bootstrap\/session$/, policy: 'allowPublic' },
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/sign-in$/, policy: 'allowPublic' },
-  { methods: ['GET'], pattern: /^\/api\/launch\/decks$/, policy: 'allowPublic' },
-  { methods: ['GET'], pattern: /^\/api\/launch\/decks\/[^/]+\/playbooks$/, policy: 'allowPublic' },
+  // NOT-1439: launch metadata requires proof — the admin secret lists every
+  // deck, a key lists only its decks (enforced in the policy hook + handler).
+  { methods: ['GET'], pattern: /^\/api\/launch\/decks$/, policy: 'requireLaunchProof' },
+  { methods: ['GET'], pattern: /^\/api\/launch\/decks\/[^/]+\/playbooks$/, policy: 'requireLaunchProof' },
   // NOT-257: canonical MCP client connection endpoint (no secrets — host/port only).
   { methods: ['GET'], pattern: /^\/api\/mcp\/endpoint$/, policy: 'allowPublic' },
 
   // Trusted writer (admin secret bearer only — enforced in policy hook)
   { methods: ['POST'], pattern: /^\/api\/dashboard-auth\/bootstrap\/nonce$/, policy: 'requireTrustedWriter' },
+  // NOT-1439: creating an MCP session via connect-deck requires the admin
+  // secret as a trusted-writer bearer; the MCP server presents its own.
+  // A caller with no admin secret is refused before the handler runs and
+  // creates no session, with or without a grantId in the body.
+  {
+    methods: ['POST'],
+    pattern: /^\/api\/trusted-session\/mcp\/connect-deck$/,
+    policy: 'requireTrustedWriter',
+  },
 
   // Agent resource (runtime session)
   { methods: ['GET'], pattern: /^\/api\/trusted-session\/runtime-session$/, policy: 'requireAgentResource' },

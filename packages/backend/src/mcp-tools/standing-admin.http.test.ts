@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_DECK_DECK_ID_HEADER,
   AGENT_DECK_STANDING_ADMIN_HEADER,
+  AGENT_DECK_WORKSPACE_HEADER,
   buildAgentDeckEntry,
   generateId,
 } from '@agent-deck/shared';
@@ -40,6 +41,7 @@ import { registerHttpPolicyHook } from '../trusted-session/policy-hook';
 import { TrustedSessionStore } from '../trusted-session/store';
 import {
   callToolMcpResult,
+  initializePayload,
   openSession,
   postInitialize,
   startMcpServer,
@@ -303,7 +305,12 @@ describe('MCP standing deck-admin (NOT-703)', () => {
 
   it('dashboard-approved elevation unlocks the same unfiltered list_collection', async () => {
     const ctx = await setup();
-    const session = await open(ctx, launchHeaders(ctx.deckA.id));
+    // NOT-1439: a bearer-free connection now proves the admin secret (and
+    // is standing admin); exit_admin_mode reaches the normal session the
+    // approval path then elevates.
+    const session = await open(ctx, standingHeaders(ctx.deckA.id));
+    const exited = await call(ctx, session, 'exit_admin_mode', {});
+    expect(exited.isError, JSON.stringify(exited.data)).toBe(false);
     expect(runtimeMode(ctx, session.id)).toBe('normal');
 
     const denied = await call(ctx, session, 'list_collection', {});
@@ -329,36 +336,35 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(segments.playbooks).toHaveLength(2);
   });
 
-  it('wrong secret: session stays normal and list_collection answers ADMIN_REQUIRED', async () => {
+  it('wrong secret: initialize is refused 401 with no session (NOT-1439)', async () => {
     const ctx = await setup();
-    const session = await open(
-      ctx,
-      launchHeaders(ctx.deckA.id, {
-        [AGENT_DECK_STANDING_ADMIN_HEADER]: 'wrong-secret-value-that-does-not-match-00',
-      }),
-    );
-
-    expect(runtimeMode(ctx, session.id)).toBe('normal');
-    const collection = await call(ctx, session, 'list_collection', {});
-    expect(collection.isError).toBe(true);
-    expect(collection.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
-
-    const decks = await call(ctx, session, 'get_decks', {});
-    expect(decks.isError).toBe(false);
-    expect(decks.data).toMatchObject([{ id: ctx.deckA.id }]);
+    rpcId += 1;
+    const init = await postInitialize(ctx.port, rpcId, 'vitest', {
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: 'wrong-secret-value-that-does-not-match-00',
+    });
+    expect(init.status).toBe(401);
+    expect(init.headers.get('www-authenticate')).toBe('Bearer');
+    expect(init.headers.get('mcp-session-id')).toBeNull();
+    await expect(init.json()).resolves.toMatchObject({
+      error: {
+        code: -32001,
+        message: 'GRANT_REQUIRED: connect with the admin secret (run `agent-deck setup`) or with a key',
+      },
+    });
+    expect(ctx.store.findActiveRuntimeSessionByMcpSessionId('no-session-created')).toBeNull();
   });
 
-  it('empty secret: session stays normal and list_collection answers ADMIN_REQUIRED', async () => {
+  it('empty secret: initialize is refused 401 with no session (NOT-1439)', async () => {
     const ctx = await setup();
-    const session = await open(
-      ctx,
-      launchHeaders(ctx.deckA.id, { [AGENT_DECK_STANDING_ADMIN_HEADER]: '' }),
-    );
-
-    expect(runtimeMode(ctx, session.id)).toBe('normal');
-    const collection = await call(ctx, session, 'list_collection', {});
-    expect(collection.isError).toBe(true);
-    expect(collection.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+    rpcId += 1;
+    const init = await postInitialize(ctx.port, rpcId, 'vitest', {
+      [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: '',
+    });
+    expect(init.status).toBe(401);
+    expect(init.headers.get('mcp-session-id')).toBeNull();
+    await init.json();
   });
 
   it('grant session: header is ignored, list_collection answers ADMIN_REQUIRED, session stays normal', async () => {
@@ -630,7 +636,11 @@ describe('MCP standing deck-admin (NOT-703)', () => {
       { name: 'list_keys', args: {} },
     ];
 
-    const normal = await open(ctx, launchHeaders(ctx.deckA.id));
+    // NOT-1439: bearer-free connections prove the admin secret; exit to normal.
+    const normal = await open(ctx, standingHeaders(ctx.deckA.id));
+    const exitedNormal = await call(ctx, normal, 'exit_admin_mode', {});
+    expect(exitedNormal.isError, JSON.stringify(exitedNormal.data)).toBe(false);
+    expect(runtimeMode(ctx, normal.id)).toBe('normal');
     for (const { name, args } of attempts) {
       const denied = await call(ctx, normal, name, args);
       expect(denied.isError, `${name}: ${JSON.stringify(denied.data)}`).toBe(true);
@@ -666,7 +676,11 @@ describe('MCP standing deck-admin (NOT-703)', () => {
 
     const connect = await fetch(`${ctx.backendUrl}/api/trusted-session/mcp/connect-deck`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        authorization: `Bearer ${ADMIN_SECRET}`,
+      },
       body: JSON.stringify({
         deckId: ctx.deckA.id,
         mcpSessionId: 'mcp-standing-leak-probe',
@@ -722,4 +736,224 @@ describe('MCP standing deck-admin (NOT-703)', () => {
     expect(ctx.store.listPendingAdminChallenges()).toEqual([]);
   });
 
+
+  // NOT-1439: one table-driven proof list (10 rows). Raw fetch is used
+  // deliberately: the shared harness helper injects the test admin
+  // secret, which would hide the no-proof rows.
+  type ProofRow = {
+    label: string;
+    kind:
+      | 'no-proof-deck'
+      | 'wrong-secret-deck'
+      | 'no-proof-no-deck'
+      | 'no-proof-folder-pin'
+      | 'correct-secret-admin'
+      | 'key-out-of-scope'
+      | 'wrong-key'
+      | 'key-plus-admin-secret'
+      | 'stale-no-proof'
+      | 'stale-correct-recovers';
+  };
+
+  it.each([
+    { label: 'no key, no secret, naming deck A', kind: 'no-proof-deck' },
+    { label: 'wrong admin secret, naming deck A', kind: 'wrong-secret-deck' },
+    { label: 'no proof, no deck named (+ REQUIRE_BEARER refuses even the secret)', kind: 'no-proof-no-deck' },
+    { label: 'no proof, folder pin would resolve deck A', kind: 'no-proof-folder-pin' },
+    { label: 'correct admin secret, naming deck A', kind: 'correct-secret-admin' },
+    { label: 'key listing A naming B', kind: 'key-out-of-scope' },
+    { label: 'wrong key (byte-identical envelope)', kind: 'wrong-key' },
+    { label: 'key plus correct admin secret', kind: 'key-plus-admin-secret' },
+    { label: 'stale session id, no proof', kind: 'stale-no-proof' },
+    { label: 'stale session id, correct admin secret recovers', kind: 'stale-correct-recovers' },
+  ] as ProofRow[])('NOT-1439 proof table: $label', async ({ kind }) => {
+    const ctx = await setup();
+    const sessionCount = () =>
+      (ctx.db.getSqliteDatabase().prepare('SELECT COUNT(*) AS n FROM runtime_sessions').get() as { n: number }).n;
+    const rawInit = async (headers: Record<string, string>) => {
+      rpcId += 1;
+      return fetch(`http://127.0.0.1:${ctx.port}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
+        body: JSON.stringify(initializePayload(rpcId)),
+      });
+    };
+    const expectProof401 = async (response: Response) => {
+      expect(response.status).toBe(401);
+      expect(response.headers.get('www-authenticate')).toBe('Bearer');
+      expect(response.headers.get('mcp-session-id')).toBeNull();
+      await expect(response.json()).resolves.toMatchObject({
+        error: {
+          code: -32001,
+          message:
+            'GRANT_REQUIRED: connect with the admin secret (run `agent-deck setup`) or with a key',
+        },
+        id: null,
+      });
+    };
+
+    switch (kind) {
+      case 'no-proof-deck': {
+        const before = sessionCount();
+        await expectProof401(await rawInit(launchHeaders(ctx.deckA.id)));
+        expect(sessionCount()).toBe(before);
+        break;
+      }
+      case 'wrong-secret-deck': {
+        const before = sessionCount();
+        await expectProof401(
+          await rawInit(
+            launchHeaders(ctx.deckA.id, {
+              [AGENT_DECK_STANDING_ADMIN_HEADER]: 'wrong-secret-value-that-does-not-match-00',
+            }),
+          ),
+        );
+        expect(sessionCount()).toBe(before);
+        break;
+      }
+      case 'no-proof-no-deck': {
+        await expectProof401(await rawInit({}));
+        process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
+        const refused = await rawInit(standingHeaders(ctx.deckA.id));
+        expect(refused.status).toBe(401);
+        expect(refused.headers.get('mcp-session-id')).toBeNull();
+        await expect(refused.json()).resolves.toMatchObject({
+          error: { message: 'GRANT_REQUIRED' },
+        });
+        break;
+      }
+      case 'no-proof-folder-pin': {
+        const workspace = makeDir('ad-not1439-pin-');
+        fs.mkdirSync(path.join(workspace, '.agent-deck'), { recursive: true });
+        fs.writeFileSync(
+          path.join(workspace, '.agent-deck', 'use.json'),
+          JSON.stringify({ version: 3, deckId: ctx.deckA.id, deckName: 'alpha' }),
+        );
+        const before = sessionCount();
+        await expectProof401(await rawInit({ [AGENT_DECK_WORKSPACE_HEADER]: workspace }));
+        expect(sessionCount()).toBe(before);
+        break;
+      }
+      case 'correct-secret-admin': {
+        const init = await rawInit(standingHeaders(ctx.deckA.id));
+        expect(init.status).toBe(200);
+        const sessionId = init.headers.get('mcp-session-id');
+        expect(sessionId).toBeTruthy();
+        await init.json();
+        expect(runtimeMode(ctx, sessionId!)).toBe('agent-admin');
+        const collection = await call(
+          ctx,
+          { id: sessionId!, headers: standingHeaders(ctx.deckA.id) },
+          'list_collection',
+          {},
+        );
+        expect(collection.isError, JSON.stringify(collection.data)).toBe(false);
+        break;
+      }
+      case 'key-out-of-scope': {
+        const issued = ctx.grantStore.issueGrant({
+          label: 'proof-a',
+          defaultDeck: ctx.deckA.id,
+          allowedDecks: [ctx.deckA.id],
+        });
+        const before = sessionCount();
+        const denied = await rawInit({
+          authorization: `Bearer ${issued.token}`,
+          [AGENT_DECK_DECK_ID_HEADER]: ctx.deckB.id,
+        });
+        expect(denied.status).toBe(403);
+        expect(denied.headers.get('mcp-session-id')).toBeNull();
+        await denied.json();
+        expect(sessionCount()).toBe(before);
+        break;
+      }
+      case 'wrong-key': {
+        const noProof = await rawInit(launchHeaders(ctx.deckA.id));
+        const noProofBody = (await noProof.json()) as Record<string, unknown>;
+        const wrongKey = await rawInit({
+          authorization: 'Bearer adg_wrong_wrong-secret-value-0123456789',
+          [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+        });
+        expect(wrongKey.status).toBe(noProof.status);
+        expect(wrongKey.headers.get('www-authenticate')).toBe(
+          noProof.headers.get('www-authenticate'),
+        );
+        expect(wrongKey.headers.get('mcp-session-id')).toBeNull();
+        const wrongKeyBody = (await wrongKey.json()) as {
+          jsonrpc: string;
+          error: { code: number; message: string };
+          id: null;
+        };
+        const normalized = {
+          ...(wrongKeyBody as unknown as Record<string, unknown>),
+          error: { ...(wrongKeyBody.error), message: '<message>' },
+        };
+        const expected = {
+          ...(noProofBody as Record<string, unknown>),
+          error: {
+            ...((noProofBody.error as Record<string, unknown>) ?? {}),
+            message: '<message>',
+          },
+        };
+        expect(normalized).toEqual(expected);
+        break;
+      }
+      case 'key-plus-admin-secret': {
+        const issued = ctx.grantStore.issueGrant({
+          label: 'proof-key-admin',
+          defaultDeck: ctx.deckA.id,
+          allowedDecks: [ctx.deckA.id],
+        });
+        const headers = {
+          authorization: `Bearer ${issued.token}`,
+          [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET,
+          [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+        };
+        const init = await rawInit(headers);
+        expect(init.status).toBe(200);
+        const sessionId = init.headers.get('mcp-session-id');
+        expect(sessionId).toBeTruthy();
+        await init.json();
+        rpcId += 1;
+        const collection = await callToolMcpResult(
+          ctx.port,
+          sessionId!,
+          'list_collection',
+          {},
+          rpcId,
+          headers,
+        );
+        expect(collection.isError).toBe(true);
+        expect(collection.data).toMatchObject({ error_code: 'ADMIN_REQUIRED' });
+        expect(runtimeMode(ctx, sessionId!)).toBe('normal');
+        break;
+      }
+      case 'stale-no-proof':
+      case 'stale-correct-recovers': {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'mcp-session-id': 'stale-not1439-session',
+          [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id,
+          ...(kind === 'stale-correct-recovers'
+            ? { [AGENT_DECK_STANDING_ADMIN_HEADER]: ADMIN_SECRET }
+            : {}),
+        };
+        rpcId += 1;
+        const response = await fetch(`http://127.0.0.1:${ctx.port}/mcp`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method: 'tools/list', params: {} }),
+        });
+        if (kind === 'stale-no-proof') {
+          await expectProof401(response);
+        } else {
+          expect(response.status).toBe(200);
+          const body = (await response.json()) as { result?: { tools?: unknown[] } };
+          expect(body.result?.tools?.length).toBeGreaterThan(0);
+        }
+        break;
+      }
+    }
+  });
 });

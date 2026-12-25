@@ -1,8 +1,11 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 
+import { AGENT_DECK_STANDING_ADMIN_HEADER } from '@agent-deck/shared';
+
 import { authenticateRunGrant } from '../agent-run-api/auth';
 import { parseBearerToken } from '../lib/http-auth';
 import {
+  LAUNCH_PROOF_REQUIRED_MESSAGE,
   enforcePolicy,
   requireTrustedWriterBearer,
   resolveDashboardPrincipal,
@@ -11,6 +14,7 @@ import {
   TrustedAuthError,
   type RequestPrincipal,
 } from './auth';
+import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from './admin-secret';
 import {
   findUnmatchedRoutes,
   resolveRoutePolicy,
@@ -101,6 +105,39 @@ export function registerHttpPolicyHook(fastify: FastifyInstance): void {
         throw error;
       }
       return;
+    }
+
+    if (policy === 'requireLaunchProof') {
+      // NOT-1439: the admin secret (dashboard bearer/cookie, or the
+      // standing-admin header) lists every deck; a key lists only its
+      // decks (the launch handler filters). Neither proof gets the
+      // uniform 401 GRANT_REQUIRED naming the fix.
+      const owner = await resolveDashboardPrincipal(request, fastify.trustedSessionStore);
+      if (owner) {
+        request.requestPrincipal = owner;
+        return;
+      }
+      const standing = request.headers[AGENT_DECK_STANDING_ADMIN_HEADER];
+      const standingValue = typeof standing === 'string' ? standing : '';
+      if (standingValue) {
+        const expected = await readAdminSecretFromEnvOrFile();
+        if (expected && verifyAdminSecret(standingValue, expected)) {
+          request.requestPrincipal = { kind: 'dashboard' };
+          return;
+        }
+      }
+      const bearer = parseBearerToken(request);
+      if (bearer) {
+        const grant = fastify.grantStore?.authenticateToken(bearer) ?? null;
+        if (grant) {
+          request.requestPrincipal = { kind: 'grant', grant };
+          return;
+        }
+      }
+      return sendTrustedAuthError(
+        reply,
+        new TrustedAuthError('GRANT_REQUIRED', LAUNCH_PROOF_REQUIRED_MESSAGE),
+      );
     }
 
     if (policy === 'requireAgentGrantOrDashboard') {

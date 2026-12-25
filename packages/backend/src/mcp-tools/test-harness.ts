@@ -1,7 +1,42 @@
+import { AGENT_DECK_STANDING_ADMIN_HEADER } from '@agent-deck/shared';
+
 import { AgentDeckMCPServer } from '../mcp-server';
 import type { McpToolProfile } from './profile';
 
 export const MCP_ACCEPT = 'application/json, text/event-stream';
+
+/**
+ * NOT-1439: the one shared test admin secret. Existing suites that
+ * connect with nothing send it through {@link withTestAdminHeader}
+ * instead of presenting no proof; `startMcpServer` pins the env to it
+ * when a suite has not chosen its own secret, so the MCP server and
+ * the backend verify against the same value.
+ */
+export const TEST_ADMIN_SECRET = 'not1439-test-admin-secret-0123456789abcdef';
+
+/**
+ * Add the test admin-secret proof unless the caller already presents a
+ * bearer (a key — proof by key, the secret is ignored) or an explicit
+ * standing-admin header (including a deliberately wrong/empty one).
+ */
+export function withTestAdminHeader(
+  extraHeaders?: Record<string, string>,
+): Record<string, string> {
+  const headers = { ...(extraHeaders ?? {}) };
+  // Strict suites (the deck-header hatch off) present proof; suites on
+  // the hatch keep their proof-free shape exactly as before.
+  if (process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER !== '0') {
+    return headers;
+  }
+  const keys = Object.keys(headers).map((key) => key.toLowerCase());
+  if (keys.includes('authorization') || keys.includes(AGENT_DECK_STANDING_ADMIN_HEADER)) {
+    return headers;
+  }
+  const envSecret = process.env.AGENT_DECK_ADMIN_SECRET?.trim();
+  headers[AGENT_DECK_STANDING_ADMIN_HEADER] =
+    envSecret && envSecret.length >= 32 ? envSecret : TEST_ADMIN_SECRET;
+  return headers;
+}
 
 export function initializePayload(id = 1, clientName = 'vitest') {
   return {
@@ -40,7 +75,7 @@ export async function postInitialize(
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
-    ...extraHeaders,
+    ...withTestAdminHeader(extraHeaders),
   };
   return fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
@@ -59,7 +94,7 @@ export async function listTools(
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
     'mcp-session-id': sessionId,
-    ...extraHeaders,
+    ...withTestAdminHeader(extraHeaders),
   };
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
@@ -94,7 +129,7 @@ export async function callToolMcpResult(
     'Content-Type': 'application/json',
     Accept: MCP_ACCEPT,
     'mcp-session-id': sessionId,
-    ...extraHeaders,
+    ...withTestAdminHeader(extraHeaders),
   };
   const response = await fetch(`http://127.0.0.1:${port}/mcp`, {
     method: 'POST',
@@ -191,6 +226,14 @@ export async function startMcpServer(
   profile: McpToolProfile = 'standard',
   options?: ConstructorParameters<typeof AgentDeckMCPServer>[4],
 ): Promise<{ port: number; server: AgentDeckMCPServer }> {
+  // NOT-1439: pin the shared test secret when a strict suite chose none,
+  // so the helper's proof verifies against this process's backend+MCP.
+  if (
+    process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER === '0' &&
+    !process.env.AGENT_DECK_ADMIN_SECRET?.trim()
+  ) {
+    process.env.AGENT_DECK_ADMIN_SECRET = TEST_ADMIN_SECRET;
+  }
   const server = new AgentDeckMCPServer(0, backendUrl, profile, '127.0.0.1', options);
   await server.start();
   const port = server.getPort();

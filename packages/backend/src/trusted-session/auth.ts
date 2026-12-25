@@ -27,7 +27,9 @@ export type AuthPolicy =
   /** Remote bearer grant with the explicit agent-run capability (NOT-480). */
   | 'requireRunGrant'
   /** Run grant, or the owner dashboard inspecting any run (NOT-481). */
-  | 'requireRunGrantOrDashboard';
+  | 'requireRunGrantOrDashboard'
+  /** NOT-1439: launch metadata — admin secret (all decks) or a key (its decks). */
+  | 'requireLaunchProof';
 
 export type RequestPrincipal =
   | { kind: 'public' }
@@ -52,6 +54,10 @@ export class TrustedAuthError extends Error {
 }
 
 const GRANT_REQUIRED_MESSAGE = 'No deck selected for this connection';
+
+/** NOT-1439: the no-proof refusal message for launch routes — names the fix. */
+export const LAUNCH_PROOF_REQUIRED_MESSAGE =
+  'Connect with the admin secret (run `agent-deck setup`) or with a key';
 
 export async function resolveDashboardPrincipal(
   request: FastifyRequest,
@@ -141,6 +147,13 @@ export function enforcePolicy(policy: AuthPolicy, principal: RequestPrincipal): 
       throw new TrustedAuthError('DASHBOARD_REQUIRED', 'Dashboard authentication required');
     }
     return;
+  }
+
+  if (policy === 'requireLaunchProof') {
+    if (principal.kind === 'dashboard' || principal.kind === 'grant') {
+      return;
+    }
+    throw new TrustedAuthError('GRANT_REQUIRED', GRANT_REQUIRED_MESSAGE);
   }
 
   if (policy === 'requireAgentOrDashboard' || policy === 'requireAgentGrantOrDashboard') {

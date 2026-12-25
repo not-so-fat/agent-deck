@@ -53,6 +53,16 @@ describe('HTTP route policy registry', () => {
     expect(resolveRoutePolicy('PUT', '/api/agent-grants/ag_123/capabilities')).toBeNull();
   });
 
+  it('resolves connect-deck to requireTrustedWriter and launch reads to requireLaunchProof (NOT-1439)', () => {
+    expect(resolveRoutePolicy('POST', '/api/trusted-session/mcp/connect-deck')).toBe(
+      'requireTrustedWriter',
+    );
+    expect(resolveRoutePolicy('GET', '/api/launch/decks')).toBe('requireLaunchProof');
+    expect(resolveRoutePolicy('GET', '/api/launch/decks/deck-1/playbooks')).toBe(
+      'requireLaunchProof',
+    );
+  });
+
   it('resolves collection reads to requireDeckAdmin (NOT-703)', () => {
     expect(resolveRoutePolicy('GET', '/api/credentials/collection')).toBe('requireDeckAdmin');
     expect(resolveRoutePolicy('GET', '/api/playbooks/collection')).toBe('requireDeckAdmin');
