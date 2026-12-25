@@ -22,7 +22,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AGENT_DECK_DECK_ID_HEADER, AGENT_DECK_WORKSPACE_HEADER } from '@agent-deck/shared';
+import {
+  AGENT_DECK_DECK_ID_HEADER,
+  AGENT_DECK_STANDING_ADMIN_HEADER,
+  AGENT_DECK_WORKSPACE_HEADER,
+} from '@agent-deck/shared';
 
 import { ClientGrantStore, parseGrantToken } from './auth/client-grants';
 import { AuditStore } from './audit/store';
@@ -95,6 +99,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
   let savedBearerFlag: string | undefined;
   let savedSkipFlag: string | undefined;
   let savedHostedFlag: string | undefined;
+  let savedAdminSecret: string | undefined;
   let fetchStub: ReturnType<typeof vi.fn> | null = null;
   const originalFetch = globalThis.fetch;
 
@@ -102,6 +107,9 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     savedBearerFlag = process.env[MCP_REQUIRE_BEARER_ENV_VAR];
     savedSkipFlag = process.env[SKIP_HEADER_ENV_VAR];
     savedHostedFlag = process.env.AGENT_DECK_HOSTED_MODE;
+    savedAdminSecret = process.env.AGENT_DECK_ADMIN_SECRET;
+    // NOT-1439: bearer-free initializes prove this test admin secret.
+    process.env.AGENT_DECK_ADMIN_SECRET = 'not1439-grant-auth-test-secret-0123';
     process.env[MCP_REQUIRE_BEARER_ENV_VAR] = '1';
     delete process.env[SKIP_HEADER_ENV_VAR];
   });
@@ -121,6 +129,11 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       delete process.env.AGENT_DECK_HOSTED_MODE;
     } else {
       process.env.AGENT_DECK_HOSTED_MODE = savedHostedFlag;
+    }
+    if (savedAdminSecret === undefined) {
+      delete process.env.AGENT_DECK_ADMIN_SECRET;
+    } else {
+      process.env.AGENT_DECK_ADMIN_SECRET = savedAdminSecret;
     }
     if (fetchStub) {
       fetchStub.mockRestore();
@@ -579,7 +592,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
     expect(authenticated.sent.status).toBe(404);
   });
 
-  it('loopback launcher initialize needs no Bearer [REDACTED] local mode', async () => {
+  it('loopback launcher initialize needs no Bearer in local mode (admin-secret proof, NOT-1439)', async () => {
     delete process.env[MCP_REQUIRE_BEARER_ENV_VAR];
     const { server } = buildServer();
     stubBackend();
@@ -589,6 +602,7 @@ describe('MCP remote grant authorization (NOT-318)', () => {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
       [AGENT_DECK_DECK_ID_HEADER]: 'deck-local',
+      [AGENT_DECK_STANDING_ADMIN_HEADER]: 'not1439-grant-auth-test-secret-0123',
     });
     expect(established).toHaveLength(1);
     expect(server.sessionBinding.getBinding(established[0]).deckId).toBe('deck-local');

@@ -226,14 +226,6 @@ export async function startMcpServer(
   profile: McpToolProfile = 'standard',
   options?: ConstructorParameters<typeof AgentDeckMCPServer>[4],
 ): Promise<{ port: number; server: AgentDeckMCPServer }> {
-  // NOT-1439: pin the shared test secret when a strict suite chose none,
-  // so the helper's proof verifies against this process's backend+MCP.
-  if (
-    process.env.AGENT_DECK_MCP_SKIP_DECK_HEADER === '0' &&
-    !process.env.AGENT_DECK_ADMIN_SECRET?.trim()
-  ) {
-    process.env.AGENT_DECK_ADMIN_SECRET = TEST_ADMIN_SECRET;
-  }
   const server = new AgentDeckMCPServer(0, backendUrl, profile, '127.0.0.1', options);
   await server.start();
   const port = server.getPort();

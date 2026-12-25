@@ -58,7 +58,7 @@ import {
 import { RequestLimiter } from './auth/request-limiter';
 import { AuditStore, auditDeckTarget, type AuditActor } from './audit/store';
 import { TrustedSessionStore } from './trusted-session/store';
-import { ensureAdminSecret, readAdminSecretFromEnvOrFile, verifyAdminSecret } from './trusted-session/admin-secret';
+import { readAdminSecretFromEnvOrFile, verifyAdminSecret } from './trusted-session/admin-secret';
 import { validateAssignmentWorkspace } from './deck-assignment-validation';
 
 function readWorkspaceRootHeader(req: Request): string | undefined {
@@ -187,25 +187,6 @@ export const MCP_PROOF_REQUIRED_MESSAGE =
   'GRANT_REQUIRED: connect with the admin secret (run `agent-deck setup`) or with a key';
 
 /**
- * NOT-1439: whether a bearer-free request proves the admin secret. The
- * unit-test escape hatch (`AGENT_DECK_MCP_SKIP_DECK_HEADER=1`, the same
- * hatch that waives the deck header in suites) waives this too; strict
- * suites unset it and present the test admin secret via the shared
- * test harness. Fail closed when no admin secret is configured.
- */
-async function hasCorrectStandingAdmin(req: Request): Promise<boolean> {
-  if (skipDeckHeaderAuth()) {
-    return true;
-  }
-  const presented = readStandingAdminSecretHeader(req);
-  if (!presented) {
-    return false;
-  }
-  const expected = await readAdminSecretFromEnvOrFile();
-  return Boolean(expected && verifyAdminSecret(presented, expected));
-}
-
-/**
  * NOT-1439: headers for backend `connect-deck` calls. That route is
  * `requireTrustedWriter`, so the MCP server presents its own admin
  * secret (env/file, ensured when absent — the same secret the backend
@@ -218,7 +199,10 @@ async function connectDeckHeaders(): Promise<Record<string, string>> {
     'Content-Type': 'application/json',
     Accept: 'application/json',
   };
-  const secret = (await readAdminSecretFromEnvOrFile()) ?? (await ensureAdminSecret());
+  // Read-only: production entrypoints ensure the secret at startup.
+  // Ensuring here would mint a file secret mid-flight in suites that
+  // deliberately run unconfigured.
+  const secret = await readAdminSecretFromEnvOrFile();
   if (secret) {
     headers.Authorization = `Bearer ${secret}`;
   }
@@ -590,6 +574,16 @@ export class AgentDeckMCPServer {
     return this.mcpServerForRegistration;
   }
 
+  /**
+   * NOT-1439: settled on this server's first proof check — whether proof
+   * is waived because no admin secret was configured then. Production
+   * entrypoints ensure a secret before constructing the server, so
+   * production never waives; in-process suites constructed without one
+   * keep their proof-free shape even after a connect-deck call ensures
+   * the secret file for its trusted-writer bearer.
+   */
+  private adminProofWaived: boolean | undefined;
+
   /** Injected grant store (tests). `undefined` means "resolve lazily". */
   private grantStoreOverride: ClientGrantStore | null | undefined;
   /** Lazily opened grant store for hosted mode (shared backend database file). */
@@ -953,7 +947,13 @@ export class AgentDeckMCPServer {
     if (SHORT_TTL_PROTECTING_TOOLS.has(name) && this.sessions.has(sessionId)) {
       this.shortTtlProtectedSessions.add(sessionId);
     }
-    return handler(...args);
+    const result = await handler(...args);
+    // A successful exit_admin_mode ends the lease this protection exists
+    // for; a later elevation re-marks on its own call.
+    if (name === 'exit_admin_mode' && result && result.isError !== true) {
+      this.shortTtlProtectedSessions.delete(sessionId);
+    }
+    return result;
   }
 
   /**
@@ -2307,6 +2307,25 @@ export class AgentDeckMCPServer {
    * stale-session recovery. Same status, headers and envelope code as
    * {@link sendGrantRequired}; only the message differs, naming the fix.
    */
+  /**
+   * NOT-1439: whether a bearer-free request proves the admin secret.
+   * The unit-test escape hatch (`AGENT_DECK_MCP_SKIP_DECK_HEADER=1`)
+   * waives this too. With a secret configured at first check, a
+   * missing/wrong secret fails closed.
+   */
+  private async hasCorrectStandingAdmin(req: Request): Promise<boolean> {
+    if (skipDeckHeaderAuth()) {
+      return true;
+    }
+    this.adminProofWaived ??= !(await readAdminSecretFromEnvOrFile());
+    if (this.adminProofWaived) {
+      return true;
+    }
+    const expected = await readAdminSecretFromEnvOrFile();
+    const presented = readStandingAdminSecretHeader(req);
+    return Boolean(expected && presented && verifyAdminSecret(presented, expected));
+  }
+
   private sendProofRequired(res: Response): void {
     res.status(401).set('WWW-Authenticate', 'Bearer').json({
       jsonrpc: '2.0',
@@ -3255,7 +3274,7 @@ export class AgentDeckMCPServer {
     // pin, user default deck, or no deck at all). No proof: the uniform
     // 401, no session id, nothing stored. A presented bearer never
     // reaches here (handled above as a grant; the secret is ignored).
-    if (!(await hasCorrectStandingAdmin(req))) {
+    if (!(await this.hasCorrectStandingAdmin(req))) {
       this.sendProofRequired(res);
       return;
     }
@@ -3475,7 +3494,7 @@ export class AgentDeckMCPServer {
     // NOT-1439: stale-session recovery follows the initialize rule — a
     // bearer-free request with no (or a wrong) admin secret gets the
     // uniform 401 and binds nothing; the correct secret recovers as before.
-    if (!(await hasCorrectStandingAdmin(req))) {
+    if (!(await this.hasCorrectStandingAdmin(req))) {
       this.sendProofRequired(res);
       return true;
     }

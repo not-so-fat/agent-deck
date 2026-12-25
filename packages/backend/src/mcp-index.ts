@@ -1,4 +1,5 @@
 import { AgentDeckMCPServer } from './mcp-server';
+import { ensureAdminSecret } from './trusted-session/admin-secret';
 import { installFatalHandlers, logFatalAndExit, logProcessStart } from './lib/fatal';
 import { installGracefulShutdown } from './lib/graceful-shutdown';
 
@@ -22,6 +23,10 @@ async function startMCPServer() {
     // by deck header (name or UUID), folder pin, or default deck, and
     // standing agent grants authenticate on the same surface. No
     // worker env config can open another listener.
+    // NOT-1439: the MCP process ensures the admin secret at startup
+    // (the backend ensures the same file), so bearer-free initializes
+    // always have a proof to verify against.
+    await ensureAdminSecret();
     const mcpServer = new AgentDeckMCPServer(port, backendUrl, undefined, host);
     await mcpServer.start();
 
