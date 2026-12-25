@@ -109,6 +109,9 @@ jobs:
       - name: Build workspaces
         run: npm run build
 
+      - name: Smoke-test packaged CLI and setup output
+        run: npm run smoke:release
+
       - name: Run tests
         run: npm run test:ci
 
