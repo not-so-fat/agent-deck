@@ -22,6 +22,8 @@ concurrency:
 
 jobs:
   publish:
+    # GitHub-hosted on purpose (documented exception): npm trusted publishing
+    # with provenance rejects self-hosted runners such as Ubicloud.
     runs-on: ubuntu-latest
     # Bounded, never cancelled by a newer tag (see concurrency above).
     timeout-minutes: 30
