@@ -112,3 +112,27 @@ folder unmodified into a scratch workspace's skills directory for Claude
 Code and for Codex, start each client in that workspace, confirm the skill
 is discovered, then ask a question matching its description and confirm the
 expected instructions load. Record the result in the PR.
+
+## Verification evidence
+
+- Local full suite: `npm test` (root `package.json` test script) exits 0,
+  including `packages/backend/src/playbooks/skill-interop.test.ts`
+  (10 tests). Run at the current head before merge; targeted confirmation:
+  `npm --workspace packages/backend exec -- vitest run src/playbooks/skill-interop.test.ts`
+  reports 10 passed.
+- Red-first regeneration for the round-1 criteria: the issue base
+  (`ae4541f`) has no `skill-interop` module, so a plain base checkout
+  stops at a missing-module import error with zero tests executed. To get
+  defect-specific pre-fix failures instead, the importer/exporter defects
+  the tests were written to catch were reintroduced as targeted mutations
+  (title taken from the humanised folder name instead of the first heading
+  and no description-derived trigger; Deck state block dropped on parse so
+  ordered triggers are lost; exported description omitting triggers and the
+  spec validator returning no issues) and each test failed on its own
+  acceptance assertion — e.g. `expected 'Pdf processing' to be
+  'PDF processing'`, `expected [] to deeply equal [trigger…]`, and
+  `expected 'Spec Check.' to contain 'spec check'`. The repair-round tests
+  were likewise re-run against the pre-repair implementation (`fc0d672`
+  non-test files) and failed on their specific assertions (leading blank
+  line dropped, current version mis-recovered on timestamp ties, patch
+  rebased to the current version, colliding re-import losing its patch).
