@@ -1,3 +1,4 @@
+import { assertBindHostAllowed } from './config/bind-host';
 import { createServer } from './server';
 import { installFatalHandlers, logFatalAndExit, logProcessStart } from './lib/fatal';
 import { createTrackedClose, installGracefulShutdown } from './lib/graceful-shutdown';
@@ -10,10 +11,13 @@ installFatalHandlers('backend');
 async function start() {
   const port = process.env.PORT ? parseInt(process.env.PORT) : 8000;
   const host = process.env.HOST || '127.0.0.1';
-
   logProcessStart('backend', { host, port });
 
   try {
+    // NOT-1643: fail closed before listen() — a non-loopback bind is only
+    // served in hosted mode, where sign-in/admin auth gates every route.
+    assertBindHostAllowed(host);
+
     let server;
     try {
       server = await createServer();

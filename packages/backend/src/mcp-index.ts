@@ -1,3 +1,4 @@
+import { assertBindHostAllowed } from './config/bind-host';
 import { AgentDeckMCPServer } from './mcp-server';
 import { installFatalHandlers, logFatalAndExit, logProcessStart } from './lib/fatal';
 import { installGracefulShutdown } from './lib/graceful-shutdown';
@@ -14,6 +15,10 @@ async function startMCPServer() {
   logProcessStart('mcp', { host, port, backendUrl });
 
   try {
+    // NOT-1643: same loopback-only default as the backend — a non-loopback
+    // MCP bind requires hosted mode (compose sets both env together).
+    assertBindHostAllowed(host);
+
     console.log('🚀 Starting Agent Deck MCP Server...');
 
     // NOT-1393: the separate per-run worker listener (port 2211,
