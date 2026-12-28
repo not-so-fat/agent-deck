@@ -221,10 +221,22 @@ SCRIPT_PATH="$HOME/.agent-deck/bin/statusline.sh"
 pass "setup --client claude works in clean HOME (statusline installed)"
 
 # A wildcard bind outside hosted mode must be refused before listen().
-wildcard_out="$(HOST=0.0.0.0 PORT=0 node "$WORK/proj/node_modules/@agent-deck/backend/dist/index.js" 2>&1)" && \
-  fail "backend started on a wildcard bind without hosted mode" || true
-grep -q "refusing non-loopback bind" <<<"$wildcard_out" \
-  || fail "wildcard bind refusal did not name the guard (got: $wildcard_out)"
+# Poll with a kill so a regression (server actually starts) fails fast
+# instead of hanging the gate.
+wildcard_log="$WORK/wildcard.log"
+HOST=0.0.0.0 PORT=0 node "$WORK/proj/node_modules/@agent-deck/backend/dist/index.js" >"$wildcard_log" 2>&1 &
+wildcard_pid=$!
+for _ in $(seq 1 15); do
+  kill -0 "$wildcard_pid" 2>/dev/null || break
+  sleep 1
+done
+if kill -0 "$wildcard_pid" 2>/dev/null; then
+  kill "$wildcard_pid" 2>/dev/null || true
+  fail "backend started on a wildcard bind without hosted mode (still running after 15s)"
+fi
+wait "$wildcard_pid" 2>/dev/null || true
+grep -q "refusing non-loopback bind" "$wildcard_log" \
+  || fail "wildcard bind refusal did not name the guard (got: $(cat "$wildcard_log"))"
 pass "wildcard backend bind without hosted mode is refused fail-closed"
 
 # Start on loopback, prove /health locally, and prove the LAN address cannot reach it.
