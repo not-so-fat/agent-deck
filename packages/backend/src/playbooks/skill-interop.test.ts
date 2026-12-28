@@ -425,6 +425,53 @@ describe('skill-interop: repair-round defects', () => {
     db2.close();
   });
 
+  it('preserves exact state-backed triggers that normalization would collapse', async () => {
+    // A legacy stored list can hold case-only duplicates and untrimmed
+    // whitespace (created via the DB/file store, bypassing create-time
+    // normalization). Export carries it verbatim in Deck state, so import
+    // must restore it exactly — not trim, collapse, or case-dedupe it.
+    const exactTriggers = ['Review PR', 'review pr', '  padded   trigger  '];
+
+    const db1 = makeDb('skill-exact-src');
+    const legacy = await db1.createPlaybook({
+      id: 'pb_legacy_exact',
+      title: 'Legacy Exact',
+      body: 'Body\n',
+      triggers: exactTriggers,
+    });
+    const exported = await buildSkillExportFromDb(db1, legacy.id);
+    expect(
+      parseSkillMarkdown(exported.markdown, { folderName: exported.folderName }).triggers,
+    ).toEqual(exactTriggers);
+
+    const db2 = makeDb('skill-exact-dst');
+    const manager2 = new PlaybookManager(db2);
+    const imported = await importSkillIntoDeck(
+      { db: db2, playbookManager: manager2 },
+      exported.markdown,
+      { folderName: exported.folderName },
+    );
+    expect(imported.playbook.triggers).toEqual(exactTriggers);
+    expect((await db2.getPlaybook(imported.playbook.id))?.triggers).toEqual(exactTriggers);
+
+    const reExported = await buildSkillExportFromDb(db2, imported.playbook.id);
+    expect(reExported.state.triggers).toEqual(exactTriggers);
+    db1.close();
+    db2.close();
+
+    // Without Deck state (plain/third-party import), triggers are still
+    // normalized as before.
+    const db3 = makeDb('skill-exact-plain');
+    const manager3 = new PlaybookManager(db3);
+    const plain = await manager3.createImportedPlaybook({
+      title: 'Plain Normalized',
+      body: 'Body\n',
+      triggers: [' PRD ', 'prd', '  write   PRD  '],
+    });
+    expect(plain.triggers).toEqual(['PRD', 'write PRD']);
+    db3.close();
+  });
+
   it('re-importing into the source Deck keeps the open patch on the imported copy', async () => {
     const bodyOld = '## Steps\n\n1. Draft.\n\n## Gotchas\n- One.\n';
     const bodyCurrent = '## Steps\n\n1. Draft.\n2. Ship.\n\n## Gotchas\n- One.\n';
