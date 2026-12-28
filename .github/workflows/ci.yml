@@ -132,7 +132,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Pinned: acceptance requires Ubuntu 24.04 specifically (NOT-1643);
+        # ubuntu-latest can move to another release.
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
