@@ -26,8 +26,6 @@ function tmpDbPath(label: string): string {
   return path.join(os.tmpdir(), `agent-deck-${label}-${Date.now()}-${Math.random()}.db`);
 }
 
-const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 describe('skill-interop: third-party import', () => {
   let root: string;
   beforeEach(() => {
@@ -119,10 +117,8 @@ describe('skill-interop: Deck round-trip (versions + open patch)', () => {
 
       const playbook = await manager1.create({ title: 'Punctuation Playbook', body: bodyV1, triggers });
       await patchManager1.snapshotVersion(playbook, null, 'user');
-      await delay(10);
       const v2pb = await manager1.update(playbook.id, { body: bodyV2 });
       await patchManager1.snapshotVersion(v2pb!, null, 'user');
-      await delay(10);
       const current = await manager1.update(playbook.id, { body: bodyCurrent });
       await patchManager1.snapshotVersion(current!, null, 'user');
       const versionsBefore = await db1.listPlaybookVersions(playbook.id);
@@ -243,6 +239,253 @@ describe('skill-interop: Deck round-trip (versions + open patch)', () => {
 
     db1.close();
     db2.close();
+  });
+});
+
+describe('skill-interop: repair-round defects', () => {
+  const dbPaths: string[] = [];
+  afterEach(() => {
+    for (const p of dbPaths.splice(0)) fs.rmSync(p, { force: true });
+  });
+
+  function makeDb(label: string) {
+    const dbPath = tmpDbPath(label);
+    dbPaths.push(dbPath);
+    return new DatabaseManager(dbPath);
+  }
+
+  it('round-trips a body that begins with blank lines byte-identically', async () => {
+    // Third-party file whose body starts with blank lines: gray-matter returns
+    // them as part of the content; the importer must not eat one.
+    const raw =
+      '---\nname: blank-skill\ndescription: Starts with blanks\n---\n\n\n# Blank\n\nText.\n';
+    expect(parseSkillMarkdown(raw, { folderName: 'blank-skill' }).body).toBe(
+      '\n\n# Blank\n\nText.\n',
+    );
+
+    const db1 = makeDb('skill-blank-src');
+    const manager1 = new PlaybookManager(db1);
+    const body = '\n\n# Leading blank\n\nText.\n';
+    const playbook = await manager1.create({
+      title: 'Leading Blank',
+      body,
+      triggers: ['leading blank'],
+    });
+    const exported = exportPlaybookAsSkill(playbook);
+    expect(parseSkillMarkdown(exported.markdown, { folderName: exported.folderName }).body).toBe(
+      body,
+    );
+
+    const db2 = makeDb('skill-blank-dst');
+    const manager2 = new PlaybookManager(db2);
+    const imported = await importSkillIntoDeck(
+      { db: db2, playbookManager: manager2 },
+      exported.markdown,
+      { folderName: exported.folderName },
+    );
+    expect(imported.playbook.body).toBe(body);
+    db1.close();
+    db2.close();
+  });
+
+  it('recovers the current version when versions share a timestamp', async () => {
+    const sameTs = '2026-01-01T00:00:00.000Z';
+    const mkVersion = (id: string, body: string) => ({
+      id,
+      title: 'Tied',
+      body,
+      triggers: ['tied'],
+      patchId: null,
+      actor: 'user' as const,
+      createdAt: sameTs,
+    });
+
+    // Crafted state: versions listed oldest-first, currentVersionId explicit.
+    // Import must honour currentVersionId even though every timestamp ties.
+    const db1 = makeDb('skill-tied-src');
+    const manager1 = new PlaybookManager(db1);
+    const playbook = await manager1.create({
+      title: 'Tied',
+      body: 'Body three\n',
+      triggers: ['tied'],
+    });
+    const crafted = exportPlaybookAsSkill(playbook, {
+      versions: [
+        mkVersion('version-v1', 'Body one\n'),
+        mkVersion('version-v2', 'Body two\n'),
+        mkVersion('version-v3', 'Body three\n'),
+      ],
+      currentVersionId: 'version-v3',
+    });
+    expect(crafted.state.currentVersionId).toBe('version-v3');
+
+    const db2 = makeDb('skill-tied-dst');
+    const manager2 = new PlaybookManager(db2);
+    const imported = await importSkillIntoDeck(
+      { db: db2, playbookManager: manager2 },
+      crafted.markdown,
+      { folderName: crafted.folderName },
+    );
+    const versionsAfter = await db2.listPlaybookVersions(imported.playbook.id);
+    expect(versionsAfter.map((v) => v.id).sort()).toEqual([
+      'version-v1',
+      'version-v2',
+      'version-v3',
+    ]);
+    expect(versionsAfter[0].id).toBe('version-v3');
+    expect(versionsAfter[0].body).toBe('Body three\n');
+    expect(imported.currentVersionId).toBe('version-v3');
+
+    // DB flow: same-timestamp snapshots inserted v1,v2,v3 in the source Deck.
+    const db3 = makeDb('skill-tied-db-src');
+    const manager3 = new PlaybookManager(db3);
+    const pb3 = await manager3.create({ title: 'Tied DB', body: 'Body three\n', triggers: ['tied'] });
+    for (const version of [
+      mkVersion('dbv-v1', 'Body one\n'),
+      mkVersion('dbv-v2', 'Body two\n'),
+      mkVersion('dbv-v3', 'Body three\n'),
+    ]) {
+      await db3.createPlaybookVersion({ ...version, playbookId: pb3.id });
+    }
+    const exported3 = await buildSkillExportFromDb(db3, pb3.id);
+    expect(exported3.state.currentVersionId).toBe('dbv-v3');
+
+    const db4 = makeDb('skill-tied-db-dst');
+    const manager4 = new PlaybookManager(db4);
+    const imported4 = await importSkillIntoDeck(
+      { db: db4, playbookManager: manager4 },
+      exported3.markdown,
+      { folderName: exported3.folderName },
+    );
+    expect(imported4.currentVersionId).toBe('dbv-v3');
+    expect((await db4.listPlaybookVersions(imported4.playbook.id))[0].id).toBe('dbv-v3');
+    db1.close();
+    db2.close();
+    db3.close();
+    db4.close();
+  });
+
+  it('keeps an open patch bound to the earlier version it was proposed against', async () => {
+    const bodyV1 = '## Steps\n\n1. Draft.\n\n## Gotchas\n- One.\n';
+    const bodyV2 = '## Steps\n\n1. Draft.\n2. Ship.\n\n## Gotchas\n- One.\n';
+
+    const db1 = makeDb('skill-base-src');
+    const manager1 = new PlaybookManager(db1);
+    const patchManager1 = new PatchManager(db1, manager1);
+    const playbook = await manager1.create({
+      title: 'Earlier Base',
+      body: bodyV1,
+      triggers: ['earlier base'],
+    });
+    await patchManager1.snapshotVersion(playbook, null, 'user');
+    const v1Id = (await db1.listPlaybookVersions(playbook.id))[0].id;
+
+    const proposed = await patchManager1.propose(
+      {
+        kind: 'update',
+        playbook_id: playbook.id,
+        ops: [{ op: 'add_item', section: 'Gotchas', text: 'Pending earlier lesson.' }],
+        rationale: 'Proposed against v1',
+        evidence: { failure_summary: 'Missed', user_feedback_excerpt: 'check' },
+      },
+      'ide',
+      'session-1',
+    );
+    if (proposed.kind === 'signal_only') throw new Error('expected patch');
+    const patchId = proposed.patch.id;
+
+    // Playbook moves on after the proposal was opened.
+    const updated = await manager1.update(playbook.id, { body: bodyV2 });
+    await patchManager1.snapshotVersion(updated!, null, 'user');
+    const v2Id = (await db1.listPlaybookVersions(playbook.id))[0].id;
+    expect(v2Id).not.toBe(v1Id);
+
+    const exported = await buildSkillExportFromDb(db1, playbook.id);
+    const exportedPatch = exported.state.patches.find((p) => p.id === patchId);
+    expect(exportedPatch?.baseVersionId).toBe(v1Id);
+
+    const db2 = makeDb('skill-base-dst');
+    const manager2 = new PlaybookManager(db2);
+    const patchManager2 = new PatchManager(db2, manager2);
+    await importSkillIntoDeck({ db: db2, playbookManager: manager2 }, exported.markdown, {
+      folderName: exported.folderName,
+    });
+    const stored = await db2.getPlaybookPatch(patchId);
+    expect(stored?.status).toBe('proposed');
+    expect(stored?.playbookId).toBe(playbook.id);
+    expect(stored?.baseVersionId).toBe(v1Id);
+
+    const preview = await patchManager2.preview(patchId);
+    expect(preview?.after.body).toContain('Pending earlier lesson.');
+
+    const reExported = await buildSkillExportFromDb(db2, playbook.id);
+    expect(reExported.state.patches.find((p) => p.id === patchId)?.baseVersionId).toBe(v1Id);
+    expect(reExported.state.currentVersionId).toBe(v2Id);
+    db1.close();
+    db2.close();
+  });
+
+  it('re-importing into the source Deck keeps the open patch on the imported copy', async () => {
+    const bodyOld = '## Steps\n\n1. Draft.\n\n## Gotchas\n- One.\n';
+    const bodyCurrent = '## Steps\n\n1. Draft.\n2. Ship.\n\n## Gotchas\n- One.\n';
+
+    const db1 = makeDb('skill-collision');
+    const manager1 = new PlaybookManager(db1);
+    const patchManager1 = new PatchManager(db1, manager1);
+    const playbook = await manager1.create({
+      title: 'Collision Playbook',
+      body: bodyOld,
+      triggers: ['collision'],
+    });
+    await patchManager1.snapshotVersion(playbook, null, 'user');
+    const current = await manager1.update(playbook.id, { body: bodyCurrent });
+    await patchManager1.snapshotVersion(current!, null, 'user');
+    const currentVersionId = (await db1.listPlaybookVersions(playbook.id)).find(
+      (v) => v.body === bodyCurrent,
+    )!.id;
+
+    const proposed = await patchManager1.propose(
+      {
+        kind: 'update',
+        playbook_id: playbook.id,
+        ops: [{ op: 'add_item', section: 'Gotchas', text: 'Pending collision lesson.' }],
+        rationale: 'Proposed before collision import',
+        evidence: { failure_summary: 'Missed', user_feedback_excerpt: 'check' },
+      },
+      'ide',
+      'session-1',
+    );
+    if (proposed.kind === 'signal_only') throw new Error('expected patch');
+    const patchId = proposed.patch.id;
+
+    const exported = await buildSkillExportFromDb(db1, playbook.id);
+    const imported = await importSkillIntoDeck(
+      { db: db1, playbookManager: manager1 },
+      exported.markdown,
+      { folderName: exported.folderName },
+    );
+
+    // Original id/title are taken, so the import is a suffixed copy...
+    expect(imported.playbook.id).not.toBe(playbook.id);
+    expect(imported.patchesRestored).toBe(1);
+    expect(imported.versionsRestored).toBe(2);
+
+    // ...and the copy carries its own open proposal (fresh patch id, since the
+    // original id belongs to the source playbook), bound to the copy's
+    // version that corresponds to the patch's original base.
+    const copyPatches = await db1.listProposedPatchesForPlaybook(imported.playbook.id);
+    expect(copyPatches).toHaveLength(1);
+    expect(copyPatches[0].id).not.toBe(patchId);
+    expect(copyPatches[0].opsJson).toBe(proposed.patch.opsJson);
+    const copyVersions = await db1.listPlaybookVersions(imported.playbook.id);
+    const copyBase = copyVersions.find((v) => v.id === copyPatches[0].baseVersionId);
+    expect(copyBase?.body).toBe(bodyCurrent);
+    expect(copyBase?.id).not.toBe(currentVersionId);
+
+    // The source playbook and its patch are untouched.
+    expect(await db1.listProposedPatchesForPlaybook(playbook.id)).toHaveLength(1);
+    expect((await db1.getPlaybookPatch(patchId))?.playbookId).toBe(playbook.id);
+    db1.close();
   });
 });
 
