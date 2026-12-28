@@ -46,14 +46,50 @@ REAL_HOME="$HOME"
 WORK="$(mktemp -d)"
 START_PID=""
 
+WILDCARD_PID=""
+
+# Portable bounded-run helper (neither GNU timeout nor gtimeout is
+# guaranteed on macOS runners). Runs COMMAND in the background, polls
+# once a second, and TERM/KILLs it past the bound, returning 124 like
+# timeout(1). Unbounded invocations are how a single stalled step
+# (registry fetch, setup prompt, wedged daemon stop) ate the whole CI
+# job timeout and surfaced only as a silent "cancelled" with no log
+# attribution (macos-latest, PR #359 @ 1d8611f: exactly 15m0s, job log
+# blob gone). Every long external call below goes through this helper
+# and its output lands in a log file shown on failure.
+run_bounded() {
+  local seconds="$1"; shift
+  "$@" &
+  local pid=$!
+  local waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [[ "$waited" -ge "$seconds" ]]; then
+      echo "[tack-install] TIMEOUT after ${seconds}s: $*" >&2
+      kill "$pid" 2>/dev/null || true
+      sleep 2
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  local rc=0
+  wait "$pid" 2>/dev/null || rc=$?
+  return "$rc"
+}
+
 cleanup() {
   if [[ -n "$START_PID" ]]; then
     kill "$START_PID" 2>/dev/null || true
   fi
+  if [[ -n "$WILDCARD_PID" ]]; then
+    kill "$WILDCARD_PID" 2>/dev/null || true
+  fi
   # Best-effort daemon stop inside the clean HOME before removing it.
   # AGENT_DECK_HOME is re-pinned explicitly here (not just inherited) so
   # cleanup can never stop a daemon belonging to some other home.
-  (export HOME="$WORK/home" AGENT_DECK_HOME="$WORK/home/.agent-deck"; "$WORK/proj/node_modules/.bin/agent-deck" stop >/dev/null 2>&1) || true
+  (export HOME="$WORK/home" AGENT_DECK_HOME="$WORK/home/.agent-deck"; run_bounded 30 "$WORK/proj/node_modules/.bin/agent-deck" stop >/dev/null 2>&1) || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -97,17 +133,18 @@ unset AGENT_DECK_ADMIN_SECRET AGENT_DECK_OWNER_BOOTSTRAP_SECRET \
 
 # --- 0. Build publishable workspaces when dist is absent (CI builds first) ---
 for ws in shared backend cli; do
-  [[ -f "$ROOT_DIR/packages/$ws/dist/index.js" || -f "$ROOT_DIR/packages/$ws/dist/bin.js" ]] \
-    || npm --prefix "$ROOT_DIR" run build --workspace="@agent-deck/$ws" >/dev/null 2>&1 \
-    || fail "build of @agent-deck/$ws failed"
+  if [[ ! -f "$ROOT_DIR/packages/$ws/dist/index.js" && ! -f "$ROOT_DIR/packages/$ws/dist/bin.js" ]]; then
+    run_bounded 240 npm --prefix "$ROOT_DIR" run build --workspace="@agent-deck/$ws" >"$WORK/build-$ws.log" 2>&1 \
+      || fail "build of @agent-deck/$ws failed: $(tail -5 "$WORK/build-$ws.log")"
+  fi
 done
 pass "publishable workspaces built (version $VERSION)"
 
 # --- 1. Pack inventory: dry-run JSON recorded, forbidden paths rejected ---
 for ws in shared backend cli; do
   dry_json="$WORK/pack/$ws.dry-run.json"
-  (cd "$ROOT_DIR/packages/$ws" && npm pack --dry-run --json) >"$dry_json" 2>/dev/null \
-    || fail "npm pack --dry-run failed for $ws"
+  (cd "$ROOT_DIR/packages/$ws" && run_bounded 120 npm pack --dry-run --json) >"$dry_json" 2>"$WORK/pack-$ws.log" \
+    || fail "npm pack --dry-run failed for $ws: $(tail -5 "$WORK/pack-$ws.log")"
   node -e '
     const fs = require("fs");
     const files = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))[0].files.map((f) => f.path);
@@ -117,8 +154,8 @@ for ws in shared backend cli; do
     if (!files.includes("LICENSE")) { console.error("LICENSE missing from tarball"); process.exit(1); }
     console.log(files.length);
   ' "$dry_json" >/dev/null || fail "$ws dry-run inventory contains forbidden paths or lacks LICENSE"
-  (cd "$ROOT_DIR/packages/$ws" && npm pack --pack-destination "$WORK/pack" >/dev/null 2>&1) \
-    || fail "npm pack failed for $ws"
+  (cd "$ROOT_DIR/packages/$ws" && run_bounded 120 npm pack --pack-destination "$WORK/pack" >/dev/null 2>>"$WORK/pack-$ws.log") \
+    || fail "npm pack failed for $ws: $(tail -5 "$WORK/pack-$ws.log")"
 done
 pass "npm pack --dry-run --json inventories clean for shared/backend/cli (LICENSE present, no private paths)"
 
@@ -214,9 +251,10 @@ if [[ "${AGENT_DECK_TACK_OFFLINE:-}" == "1" ]]; then
   ln -s ../@agent-deck/cli/dist/bin.js node_modules/.bin/agent-deck
   chmod +x node_modules/@agent-deck/cli/dist/bin.js 2>/dev/null || true
 else
-  npm install --registry=https://registry.npmjs.org --no-audit --no-fund \
-    "$SHARED_TGZ" "$BACKEND_TGZ" "$CLI_TGZ" >/dev/null 2>&1 \
-    || fail "anonymous npm install of packed tarballs failed"
+  echo "[tack-install] installing packed tarballs from registry.npmjs.org (bounded 480s; log kept on failure)..."
+  run_bounded 480 npm install --registry=https://registry.npmjs.org --no-audit --no-fund \
+    "$SHARED_TGZ" "$BACKEND_TGZ" "$CLI_TGZ" >"$WORK/npm-install.log" 2>&1 \
+    || { cat "$WORK/npm-install.log" >&2; fail "anonymous npm install of packed tarballs failed"; }
 fi
 pass "packed tarballs installed with empty npmrc and fresh cache"
 
@@ -263,8 +301,8 @@ pass "agent-deck --version exits 0 ($version_out)"
 # --- 5. Preserved local functionality without private features ---
 # setup must exit 0 — a statusline file written before a later setup
 # failure must not let the gate pass a failed setup.
-setup_out="$("$BIN" setup --client claude --no-menubar 2>&1)" \
-  || fail "setup --client claude exited nonzero: $setup_out"
+run_bounded 120 "$BIN" setup --client claude --no-menubar >"$WORK/setup.log" 2>&1 \
+  || fail "setup --client claude exited nonzero: $(cat "$WORK/setup.log")"
 SCRIPT_PATH="$HOME/.agent-deck/bin/statusline.sh"
 [[ -x "$SCRIPT_PATH" ]] || fail "setup did not install executable statusline.sh"
 pass "setup --client claude works in clean HOME (statusline installed)"
@@ -275,6 +313,7 @@ pass "setup --client claude works in clean HOME (statusline installed)"
 wildcard_log="$WORK/wildcard.log"
 HOST=0.0.0.0 PORT=0 node "$WORK/proj/node_modules/@agent-deck/backend/dist/index.js" >"$wildcard_log" 2>&1 &
 wildcard_pid=$!
+WILDCARD_PID="$wildcard_pid"
 for _ in $(seq 1 15); do
   kill -0 "$wildcard_pid" 2>/dev/null || break
   sleep 1
@@ -284,6 +323,7 @@ if kill -0 "$wildcard_pid" 2>/dev/null; then
   fail "backend started on a wildcard bind without hosted mode (still running after 15s)"
 fi
 wait "$wildcard_pid" 2>/dev/null || true
+WILDCARD_PID=""
 grep -q "refusing non-loopback bind" "$wildcard_log" \
   || fail "wildcard bind refusal did not name the guard (got: $(cat "$wildcard_log"))"
 pass "wildcard backend bind without hosted mode is refused fail-closed"
@@ -350,7 +390,7 @@ const adminSecret = fs.readFileSync(secretPath, "utf8").trim();
 if (adminSecret.length < 32) fail("generated admin-secret is unexpectedly short");
 
 async function request(url, { method = "POST", headers = {}, body } = {}) {
-  const res = await fetch(url, { method, headers: { Accept: ACCEPT, ...headers }, body: body && JSON.stringify(body) });
+  const res = await fetch(url, { method, headers: { Accept: ACCEPT, ...headers }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(10000) });
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* SSE/empty bodies stay null */ }
@@ -434,8 +474,16 @@ async function callTool(sessionId, headers, name, args) {
 NODE
 pass "local MCP and per-deck grants work on the packed install"
 
-"$BIN" stop >/dev/null 2>&1 || true
+run_bounded 30 "$BIN" stop >/dev/null 2>&1 || true
 kill "$START_PID" 2>/dev/null || true
+# Bounded reap: if the started process ignores TERM (wedged graceful
+# shutdown), escalate to KILL instead of hanging the gate — and with
+# it the CI job — forever.
+for _ in $(seq 1 15); do
+  kill -0 "$START_PID" 2>/dev/null || break
+  sleep 1
+done
+kill -9 "$START_PID" 2>/dev/null || true
 wait "$START_PID" 2>/dev/null || true
 START_PID=""
 pass "PASS — anonymous Tack install works with private features absent (version $VERSION)"
