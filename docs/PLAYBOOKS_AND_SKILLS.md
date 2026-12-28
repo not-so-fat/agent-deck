@@ -158,12 +158,24 @@ Solo dev, one repo, no deck graph concerns?
 
 ---
 
+## Import/export as Agent Skills (implemented)
+
+A playbook can be exported as a portable Agent Skills folder
+(`<name>/SKILL.md`, frontmatter `name` + trigger-derived `description`,
+body verbatim) that Claude Code and Codex load unchanged, and a third-party
+skills folder can be imported back into Deck for review — recovering exact
+triggers, version history, and still-open patches from a Deck state block
+that never enters the active instructions. See
+[SKILL_INTEROP.md](./SKILL_INTEROP.md).
+
+---
+
 ## Future directions (not implemented)
 
 These are product options if duplication becomes painful; none are required for MVP:
 
 - **Thin playbooks** — triggers + deps + exec only; body is one line + skill path (already recommended pattern).
-- **Export / sync** — playbook body mirrors or exports to repo `SKILL.md` (single source of truth TBD).
+- **Automatic mirroring** — live two-way sync between a playbook and a repo `SKILL.md` (explicit import/export above is the deliberate manual version).
 - **Skill-only mode** — no playbook cards; vault + scope only (would drop deck-graph procedures).
 
 When adding features, preserve the distinction: **skills = behavior in repo; playbooks = scoped runbooks on the connection graph.**

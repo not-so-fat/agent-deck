@@ -13,7 +13,7 @@ import {
   PlaybookWithDependencies,
   trustedSessionError,
 } from '@agent-deck/shared';
-import { ZodError } from 'zod';
+import { ZodError, z } from 'zod';
 import {
   DashboardOnlyError,
   isDashboardClient,
@@ -30,6 +30,22 @@ import {
   requirePlaybookOnBoundDeck,
 } from '../lib/bound-deck-scope';
 import { playbookEventSource } from './playbook-patches';
+import {
+  buildSkillExportFromDb,
+  importSkillIntoDeck,
+  SkillParseError,
+} from '../playbooks/skill-interop';
+
+const SkillImportRequestSchema = z.object({
+  /** Parent folder name of the skill folder being imported (must match frontmatter `name`). */
+  folderName: z.string().min(1).optional(),
+  /** Raw `SKILL.md` contents. */
+  markdown: z.string().min(1).optional(),
+  /** Folder-shaped alternative: `{ "SKILL.md": "..." }` (only SKILL.md is imported). */
+  files: z.record(z.string()).optional(),
+  deckId: z.string().uuid().optional(),
+  preserveDeckState: z.boolean().optional(),
+});
 
 interface PlaybookIdRequest {
   Params: { id: string };
@@ -253,6 +269,93 @@ export async function registerPlaybookRoutes(fastify: FastifyInstance) {
       }
     },
   );
+
+  // Explicit Agent Skill folder import (NOT-1648): the client reads a folder
+  // containing SKILL.md (see `findSkillFiles` in playbooks/skill-interop) and
+  // posts its contents here for review as a new playbook. Dashboard-only,
+  // like playbook creation; Deck owns the resulting edits/versions/patches.
+  fastify.post('/skill-import', async (request, reply) => {
+    try {
+      requireDashboardClient(request);
+      const input = SkillImportRequestSchema.parse(request.body ?? {});
+      const markdown = input.markdown ?? input.files?.['SKILL.md'];
+      if (!markdown) {
+        return reply.status(400).send({
+          success: false,
+          error: 'Provide `markdown` (SKILL.md contents) or `files["SKILL.md"]`',
+        } satisfies ApiResponse);
+      }
+      const imported = await importSkillIntoDeck(
+        { db: fastify.db, playbookManager: fastify.playbookManager },
+        markdown,
+        {
+          folderName: input.folderName,
+          deckId: input.deckId,
+          preserveDeckState: input.preserveDeckState,
+        },
+      );
+      return reply.status(201).send({
+        success: true,
+        data: {
+          playbook: imported.playbook,
+          folderName: imported.folderName,
+          name: imported.name,
+          versionsRestored: imported.versionsRestored,
+          patchesRestored: imported.patchesRestored,
+        },
+      } satisfies ApiResponse);
+    } catch (error) {
+      if (error instanceof DashboardOnlyError) {
+        const { status, body } = dashboardOnlyResponse(error);
+        return reply.status(status).send(body);
+      }
+      if (error instanceof SkillParseError) {
+        return reply.status(400).send({ success: false, error: error.message } satisfies ApiResponse);
+      }
+      return reply.status(400).send({
+        success: false,
+        error: formatPlaybookMutationError(error),
+      } satisfies ApiResponse);
+    }
+  });
+
+  // Explicit Agent Skill folder export (NOT-1648): returns the folder name +
+  // SKILL.md contents to write unchanged (`<folderName>/SKILL.md`) for use in
+  // Claude Code and Codex. Agent reads stay scoped to the bound deck.
+  fastify.get<{ Params: { id: string } }>('/:id/skill-export', async (request, reply) => {
+    try {
+      if (!isDashboardClient(request)) {
+        await requirePlaybookOnBoundDeck(request, fastify.db, request.params.id);
+      }
+      const playbook = await fastify.playbookManager.get(request.params.id);
+      if (!playbook) {
+        return reply.status(404).send({
+          success: false,
+          error: 'Playbook not found',
+        } satisfies ApiResponse);
+      }
+      const exported = await buildSkillExportFromDb(fastify.db, request.params.id);
+      return reply.send({
+        success: true,
+        data: {
+          folderName: exported.folderName,
+          name: exported.name,
+          frontmatter: exported.frontmatter,
+          markdown: exported.markdown,
+          files: { 'SKILL.md': exported.markdown },
+        },
+      } satisfies ApiResponse);
+    } catch (error) {
+      const scoped = boundDeckScopeResponse(error);
+      if (scoped.error_code) {
+        return reply.status(scoped.status).send(trustedSessionError(scoped.error_code, scoped.message));
+      }
+      return reply.status(scoped.status).send({
+        success: false,
+        error: scoped.message,
+      } satisfies ApiResponse);
+    }
+  });
 
   fastify.post('/', async (request, reply) => {
     try {

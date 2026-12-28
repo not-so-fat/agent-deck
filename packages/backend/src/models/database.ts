@@ -2124,8 +2124,10 @@ export class DatabaseManager {
     sourceRef: string | null;
     evidenceJson: string | null;
     conflictsJson?: string | null;
+    /** Preserved on skill-interop restore so review ordering survives a round-trip. */
+    createdAt?: string;
   }): Promise<PlaybookPatch> {
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
     this.db.prepare(`
       INSERT INTO playbook_patches (
         id, kind, playbook_id, ops_json, rationale, source, source_ref,
@@ -2239,8 +2241,10 @@ export class DatabaseManager {
     triggers: string[];
     patchId: string | null;
     actor: PlaybookVersion['actor'];
+    /** Preserved on skill-interop restore so version history order survives a round-trip. */
+    createdAt?: string;
   }): Promise<PlaybookVersion> {
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
     this.db.prepare(`
       INSERT INTO playbook_versions (
         id, playbook_id, title, body, triggers, patch_id, actor, created_at
