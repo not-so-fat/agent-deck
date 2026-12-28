@@ -107,7 +107,10 @@ Notes:
   selected by env, an encrypted file store / 1Password (Connect or
   scoped SDK token) / in-memory dev store. No vault path or credential
   ships in the artifact; production on non-macOS without a configured
-  store fails closed with setup instructions.
+  store fails closed with setup instructions. The install gate
+  therefore supplies a throwaway `AGENT_DECK_VAULT_KEY` for its
+  clean-HOME `start` check (the documented encrypted-file path),
+  deleted with the temp HOME on exit.
 
 ## Install hooks and downloads
 

@@ -20,7 +20,10 @@
 #   5. Local functionality survives without any private feature: setup
 #      writes the statusline/harness files, and `agent-deck start` serves
 #      /health on loopback only (a fetch via the machine's LAN address must
-#      fail), while a wildcard bind outside hosted mode is refused.
+#      fail), while a wildcard bind outside hosted mode is refused. The
+#      start runs with a throwaway AGENT_DECK_VAULT_KEY (the documented
+#      Linux encrypted-file store; production Linux fails closed without
+#      a configured store by design).
 #
 # Exit predicate: a reviewed MIT package installs anonymously and works
 # with private features absent. Publication itself is operator-owned.
@@ -251,6 +254,13 @@ grep -q "refusing non-loopback bind" "$wildcard_log" \
 pass "wildcard backend bind without hosted mode is refused fail-closed"
 
 # Start on loopback, prove /health locally, and prove the LAN address cannot reach it.
+# Linux production deliberately fails closed without a usable secret store
+# (there is no macOS Keychain; see docs/OAUTH_AND_HOSTING.md), so supply a
+# throwaway vault key for this clean-HOME run — the documented encrypted-file
+# path. That exercises a real production start on Ubuntu as well as macOS
+# (where the key also keeps the gate out of the developer's real Keychain).
+# The key exists only in this process env and dies with the temp HOME.
+export AGENT_DECK_VAULT_KEY="$(node -e 'console.log(require("crypto").randomBytes(32).toString("base64"))')"
 free_port() {
   node -e 'const n=require("net");const s=n.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});'
 }
