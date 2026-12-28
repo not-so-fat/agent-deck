@@ -18,12 +18,15 @@
 #      registry.npmjs.org, and `agent-deck --version` exits 0 printing the
 #      packed version.
 #   5. Local functionality survives without any private feature: setup
-#      writes the statusline/harness files, and `agent-deck start` serves
-#      /health on loopback only (a fetch via the machine's LAN address must
-#      fail), while a wildcard bind outside hosted mode is refused. The
-#      start runs with a throwaway AGENT_DECK_VAULT_KEY (the documented
-#      Linux encrypted-file store; production Linux fails closed without
-#      a configured store by design).
+#      exits 0 and writes the statusline/harness files; `agent-deck start`
+#      serves /health on loopback only (a fetch via the machine's LAN
+#      address must fail, for both backend and MCP listeners) while a
+#      wildcard bind outside hosted mode is refused; and the local MCP
+#      listener answers a real initialize/tools exchange with per-deck
+#      grant enforcement (a key minted for deck A binds A and is refused
+#      deck B at initialize). The start runs with a throwaway
+#      AGENT_DECK_VAULT_KEY (the documented Linux encrypted-file store;
+#      production Linux fails closed without a configured store by design).
 #
 # Exit predicate: a reviewed MIT package installs anonymously and works
 # with private features absent. Publication itself is operator-owned.
@@ -228,8 +231,10 @@ version_out="$("$BIN" --version 2>/dev/null)" || fail "agent-deck --version exit
 pass "agent-deck --version exits 0 ($version_out)"
 
 # --- 5. Preserved local functionality without private features ---
+# setup must exit 0 — a statusline file written before a later setup
+# failure must not let the gate pass a failed setup.
 setup_out="$("$BIN" setup --client claude --no-menubar 2>&1)" \
-  || { grep -qE 'Status line|status line' <<<"$setup_out" || fail "setup --client claude failed: $setup_out"; }
+  || fail "setup --client claude exited nonzero: $setup_out"
 SCRIPT_PATH="$HOME/.agent-deck/bin/statusline.sh"
 [[ -x "$SCRIPT_PATH" ]] || fail "setup did not install executable statusline.sh"
 pass "setup --client claude works in clean HOME (statusline installed)"
@@ -283,7 +288,118 @@ if [[ -n "$lan_ip" ]]; then
     fail "backend reachable via LAN address $lan_ip — default listener is exposed"
   fi
   pass "backend unreachable via LAN address (loopback-only default)"
+  if curl --silent --fail --max-time 3 "http://$lan_ip:$MCP_PORT/health" >/dev/null 2>&1; then
+    fail "MCP reachable via LAN address $lan_ip — default listener is exposed"
+  fi
+  pass "MCP unreachable via LAN address (loopback-only default)"
 fi
+
+# Local MCP + per-deck grants on the packed install (NOT-1643): a real
+# MCP initialize/tools exchange against the started listener, then a
+# key minted for deck A only — it must bind A and be refused B at
+# initialize (the NOT-1428 grant contract). The admin secret is the
+# throwaway one `start` generated in this clean HOME.
+node - "$BACKEND_PORT" "$MCP_PORT" "$HOME" "$WORK/proj" <<'NODE' || fail "local MCP / per-deck grant probe failed"
+const fs = require("fs");
+const path = require("path");
+const [backendPort, mcpPort, home, proj] = process.argv.slice(2);
+const MCP = `http://127.0.0.1:${mcpPort}/mcp`;
+const BACKEND = `http://127.0.0.1:${backendPort}`;
+const ACCEPT = "application/json, text/event-stream";
+const ADMIN_HEADER = "x-agent-deck-standing-admin";
+const fail = (m) => { console.error(`[tack-install] MCP probe: ${m}`); process.exit(1); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const secretCandidates = [
+  process.env.AGENT_DECK_HOME && path.join(process.env.AGENT_DECK_HOME, "admin-secret"),
+  path.join(home, ".agent-deck", "admin-secret"),
+].filter(Boolean);
+const secretPath = secretCandidates.find((p) => fs.existsSync(p));
+if (!secretPath) fail(`admin-secret not found under clean HOME (looked in: ${secretCandidates.join(", ")})`);
+const adminSecret = fs.readFileSync(secretPath, "utf8").trim();
+if (adminSecret.length < 32) fail("generated admin-secret is unexpectedly short");
+
+async function request(url, { method = "POST", headers = {}, body } = {}) {
+  const res = await fetch(url, { method, headers: { Accept: ACCEPT, ...headers }, body: body && JSON.stringify(body) });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* SSE/empty bodies stay null */ }
+  return { status: res.status, sessionId: res.headers.get("mcp-session-id"), json, text };
+}
+
+let rpcId = 0;
+async function initialize(headers) {
+  rpcId += 1;
+  return request(MCP, {
+    headers: { "Content-Type": "application/json", ...headers },
+    body: { jsonrpc: "2.0", id: rpcId, method: "initialize",
+      params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "tack-install", version: "1.0.0" } } },
+  });
+}
+async function callTool(sessionId, headers, name, args) {
+  rpcId += 1;
+  const r = await request(MCP, {
+    headers: { "Content-Type": "application/json", "mcp-session-id": sessionId, ...headers },
+    body: { jsonrpc: "2.0", id: rpcId, method: "tools/call", params: { name, arguments: args } },
+  });
+  if (r.status !== 200 || r.json?.error) fail(`${name}: HTTP ${r.status} ${JSON.stringify(r.json?.error ?? r.text.slice(0, 200))}`);
+  const text = r.json?.result?.content?.[0]?.text;
+  if (typeof text !== "string") fail(`${name}: unexpected tools/call result ${JSON.stringify(r.json).slice(0, 200)}`);
+  let data; try { data = JSON.parse(text); } catch { fail(`${name}: non-JSON tool result ${text.slice(0, 200)}`); }
+  return { isError: Boolean(r.json.result.isError), data };
+}
+
+(async () => {
+  // MCP listener up?
+  for (let i = 0; i < 60; i++) {
+    try { const r = await request(`http://127.0.0.1:${mcpPort}/health`, { method: "GET" }); if (r.status === 200) break; } catch { /* retry */ }
+    if (i === 59) fail("MCP /health never answered on loopback");
+    await sleep(1000);
+  }
+  console.log("[tack-install] MCP listener serves /health on loopback");
+
+  // Two throwaway decks via the backend API (admin bearer / standing-admin header).
+  async function createDeck(name) {
+    const r = await request(`${BACKEND}/api/decks`, {
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminSecret}`, [ADMIN_HEADER]: adminSecret },
+      body: { name },
+    });
+    const id = r.json?.id ?? r.json?.data?.id ?? r.json?.deck?.id;
+    if (r.status < 200 || r.status >= 300 || typeof id !== "string") {
+      fail(`create deck ${name}: HTTP ${r.status} ${JSON.stringify(r.json).slice(0, 200)}`);
+    }
+    return id;
+  }
+  const alphaId = await createDeck("tack-alpha");
+  const betaId = await createDeck("tack-beta");
+
+  // Admin MCP session bound to alpha: real tools exchange.
+  const adminHeaders = { [ADMIN_HEADER]: adminSecret, "x-agent-deck-workspace": proj, "x-agent-deck-deck-id": alphaId };
+  const adminInit = await initialize(adminHeaders);
+  if (adminInit.status !== 200 || !adminInit.sessionId) fail(`admin MCP initialize: HTTP ${adminInit.status}`);
+  const ctx = await callTool(adminInit.sessionId, adminHeaders, "get_session_context", {});
+  if (ctx.isError) fail(`get_session_context errored: ${JSON.stringify(ctx.data).slice(0, 300)}`);
+  if (!JSON.stringify(ctx).includes("tack-alpha")) fail(`get_session_context did not bind tack-alpha: ${JSON.stringify(ctx.data).slice(0, 300)}`);
+  console.log("[tack-install] MCP initialize + get_session_context binds the granted deck");
+
+  // Mint a key for alpha only, then prove enforcement both ways.
+  const issued = await callTool(adminInit.sessionId, adminHeaders, "issue_key", { label: "tack-gate", decks: ["tack-alpha"] });
+  if (issued.isError || !/^adg_/.test(String(issued.data.key ?? ""))) fail(`issue_key failed: ${JSON.stringify(issued.data).slice(0, 300)}`);
+  const key = String(issued.data.key);
+
+  const denied = await initialize({ Authorization: `Bearer ${key}`, "x-agent-deck-workspace": proj, "x-agent-deck-deck-id": betaId });
+  if (denied.status === 200 || denied.sessionId) fail(`key for tack-alpha was allowed to bind tack-beta (HTTP ${denied.status})`);
+  console.log(`[tack-install] per-deck grant enforced: alpha-only key refused tack-beta at initialize (HTTP ${denied.status})`);
+
+  const keyHeaders = { Authorization: `Bearer ${key}`, "x-agent-deck-workspace": proj, "x-agent-deck-deck-id": alphaId };
+  const keyInit = await initialize(keyHeaders);
+  if (keyInit.status !== 200 || !keyInit.sessionId) fail(`key MCP initialize for tack-alpha: HTTP ${keyInit.status}`);
+  const bound = await callTool(keyInit.sessionId, keyHeaders, "get_bound_deck", {});
+  if (bound.isError || bound.data.id !== alphaId) fail(`get_bound_deck with alpha key: ${JSON.stringify(bound.data).slice(0, 300)}`);
+  console.log("[tack-install] per-deck grant works: alpha-only key binds tack-alpha via MCP");
+})().catch((e) => fail(e?.message ?? String(e)));
+NODE
+pass "local MCP and per-deck grants work on the packed install"
 
 "$BIN" stop >/dev/null 2>&1 || true
 kill "$START_PID" 2>/dev/null || true
