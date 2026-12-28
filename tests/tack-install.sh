@@ -28,6 +28,14 @@
 #      AGENT_DECK_VAULT_KEY (the documented Linux encrypted-file store;
 #      production Linux fails closed without a configured store by design).
 #
+# Isolation: HOME is redirected AND AGENT_DECK_HOME is pinned inside the
+# temp workdir before the packed CLI is ever invoked, and the related
+# home/db/auth/port config overrides are unset. Agent Deck resolves
+# AGENT_DECK_HOME (and AGENT_DECK_DB_PATH, USE_CWD_DB, ...) before HOME,
+# so redirecting HOME alone would let setup/start/stop write to — or stop
+# — an operator's real store and daemon when the gate is run with those
+# variables set in the environment.
+#
 # Exit predicate: a reviewed MIT package installs anonymously and works
 # with private features absent. Publication itself is operator-owned.
 set -euo pipefail
@@ -43,7 +51,9 @@ cleanup() {
     kill "$START_PID" 2>/dev/null || true
   fi
   # Best-effort daemon stop inside the clean HOME before removing it.
-  (export HOME="$WORK/home"; "$WORK/proj/node_modules/.bin/agent-deck" stop >/dev/null 2>&1) || true
+  # AGENT_DECK_HOME is re-pinned explicitly here (not just inherited) so
+  # cleanup can never stop a daemon belonging to some other home.
+  (export HOME="$WORK/home" AGENT_DECK_HOME="$WORK/home/.agent-deck"; "$WORK/proj/node_modules/.bin/agent-deck" stop >/dev/null 2>&1) || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -52,7 +62,14 @@ fail() { echo "[tack-install] FAIL: $*" >&2; exit 1; }
 pass() { echo "[tack-install] $*"; }
 
 export HOME="$WORK/home"
-mkdir -p "$HOME" "$WORK/proj" "$WORK/pack"
+# Pin the Agent Deck home inside WORK before any packed-CLI invocation:
+# AGENT_DECK_HOME takes precedence over HOME in resolveAgentDeckHome(),
+# so an inherited value would point setup/start/stop (and the admin-secret
+# the MCP probe reads) at the operator's real store. $HOME/.agent-deck is
+# the same path the HOME redirect alone implies, now made explicit and
+# immune to the inherited environment.
+export AGENT_DECK_HOME="$HOME/.agent-deck"
+mkdir -p "$HOME" "$AGENT_DECK_HOME" "$WORK/proj" "$WORK/pack"
 # Empty user npmrc + fresh cache: no credentials can leak into the install.
 export npm_config_userconfig="$HOME/.npmrc"
 : >"$npm_config_userconfig"
@@ -62,8 +79,21 @@ else
   export npm_config_cache="$WORK/npm-cache"
 fi
 export NO_COLOR=1
+# Isolate every config override that could redirect the packed CLI away
+# from the pinned temp home/store or change the listener/grant semantics
+# under probe. AGENT_DECK_HOME itself is set (not unset) above;
+# AGENT_DECK_VAULT_KEY is re-supplied throwaway for the start check below.
 unset AGENT_DECK_ADMIN_SECRET AGENT_DECK_OWNER_BOOTSTRAP_SECRET \
-  AGENT_DECK_HOST AGENT_DECK_MCP_HOST AGENT_DECK_HOSTED_MODE HOST || true
+  AGENT_DECK_HOST AGENT_DECK_MCP_HOST AGENT_DECK_HOSTED_MODE HOST PORT \
+  AGENT_DECK_DB_PATH AGENT_DECK_USE_CWD_DB AGENT_DECK_CANARY_HOME \
+  AGENT_DECK_DEV AGENT_DECK_BACKEND_URL AGENT_DECK_PORT \
+  AGENT_DECK_BACKEND_PORT AGENT_DECK_MCP_PORT \
+  AGENT_DECK_MCP_REQUIRE_BEARER AGENT_DECK_MCP_SKIP_ADMIN_CHECK \
+  AGENT_DECK_MCP_SKIP_DECK_HEADER AGENT_DECK_PUBLIC_URL \
+  AGENT_DECK_DASHBOARD_URL AGENT_DECK_DASHBOARD_ORIGIN \
+  AGENT_DECK_SECRET_STORE AGENT_DECK_VAULT_KEY \
+  AGENT_DECK_DECK_ID AGENT_DECK_WORKSPACE \
+  XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME || true
 
 # --- 0. Build publishable workspaces when dist is absent (CI builds first) ---
 for ws in shared backend cli; do
@@ -388,7 +418,10 @@ async function callTool(sessionId, headers, name, args) {
   const key = String(issued.data.key);
 
   const denied = await initialize({ Authorization: `Bearer ${key}`, "x-agent-deck-workspace": proj, "x-agent-deck-deck-id": betaId });
-  if (denied.status === 200 || denied.sessionId) fail(`key for tack-alpha was allowed to bind tack-beta (HTTP ${denied.status})`);
+  // Require the specific authorization denial (HTTP 403, no session):
+  // any other non-200 (500, 404, connection-shaped error page) must not
+  // pass as proof of per-deck enforcement.
+  if (denied.status !== 403 || denied.sessionId) fail(`key for tack-alpha binding tack-beta: expected HTTP 403 grant denial, got HTTP ${denied.status}${denied.sessionId ? " with a session id" : ""}`);
   console.log(`[tack-install] per-deck grant enforced: alpha-only key refused tack-beta at initialize (HTTP ${denied.status})`);
 
   const keyHeaders = { Authorization: `Bearer ${key}`, "x-agent-deck-workspace": proj, "x-agent-deck-deck-id": alphaId };
