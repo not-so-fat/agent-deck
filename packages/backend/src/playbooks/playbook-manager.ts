@@ -16,6 +16,7 @@ import {
   assertTriggerCountPolicy,
   buildPlaybookSearchText,
   detectPlaybookDependencies,
+  normalizeTriggers,
   type PlaybookDependencyCatalog,
 } from '@agent-deck/shared';
 import { DatabaseManager } from '../models/database';
@@ -80,6 +81,70 @@ export class PlaybookManager {
     const playbook = await this.db.createPlaybook({
       ...validated,
       id: playbookId,
+    });
+    await this.writeToStore(playbook);
+    return playbook;
+  }
+
+  /**
+   * Create a playbook restored from an imported Agent Skill (skill-interop).
+   * Unlike `create`, this preserves legacy trigger lists above the create cap
+   * (still deduped and length-checked) so an export → import round-trip loses
+   * nothing, and resolves id/title collisions by suffixing instead of failing
+   * — imports are explicit, for review, and may land in a Deck that already
+   * holds the original. With `preserveExactTriggers`, triggers are stored
+   * exactly as given (no trim/collapse/case-dedupe/length check): that is the
+   * state-backed restore path, where the exported list is the stored list,
+   * which may hold legacy entries normalization would collapse or reject.
+   */
+  async createImportedPlaybook(input: {
+    id?: string;
+    title: string;
+    body?: string;
+    triggers?: string[];
+    preserveExactTriggers?: boolean;
+    exec?: string;
+    skill?: string;
+    dependsOnCredentialIds?: string[];
+    dependsOnServiceIds?: string[];
+  }): Promise<Playbook> {
+    const title = input.title.trim();
+    if (!title) {
+      throw new Error('Title is required');
+    }
+    const triggers = input.preserveExactTriggers
+      ? [...(input.triggers ?? [])]
+      : normalizeTriggers(input.triggers ?? [], { maxCount: null });
+
+    const existing = await this.db.getAllPlaybooks();
+    const takenIds = new Set(existing.map((playbook) => playbook.id));
+    const baseId =
+      input.id && /^pb_[a-z0-9_]+$/.test(input.id)
+        ? input.id
+        : derivePlaybookDefaults(title).id;
+    let playbookId = baseId;
+    for (let n = 2; takenIds.has(playbookId); n += 1) {
+      playbookId = `${baseId}_${n}`;
+    }
+
+    const takenTitles = new Set(existing.map((playbook) => playbook.title));
+    let resolvedTitle = title;
+    if (takenTitles.has(resolvedTitle)) {
+      resolvedTitle = `${title} (imported)`;
+      for (let n = 2; takenTitles.has(resolvedTitle); n += 1) {
+        resolvedTitle = `${title} (imported ${n})`;
+      }
+    }
+
+    const playbook = await this.db.createPlaybook({
+      id: playbookId,
+      title: resolvedTitle,
+      body: input.body ?? '',
+      triggers,
+      dependsOnCredentialIds: input.dependsOnCredentialIds ?? [],
+      dependsOnServiceIds: input.dependsOnServiceIds ?? [],
+      exec: input.exec,
+      skill: input.skill,
     });
     await this.writeToStore(playbook);
     return playbook;

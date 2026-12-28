@@ -33,6 +33,10 @@
     "./playbooks/stub-sync": {
       "types": "./dist/playbooks/stub-sync.d.ts",
       "default": "./dist/playbooks/stub-sync.js"
+    },
+    "./playbooks/skill-interop": {
+      "types": "./dist/playbooks/skill-interop.d.ts",
+      "default": "./dist/playbooks/skill-interop.js"
     }
   },
   "typesVersions": {
