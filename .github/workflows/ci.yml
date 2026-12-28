@@ -121,6 +121,38 @@ jobs:
       - name: Session-context benchmark (NOT-189 p95 < 250 ms)
         run: npm run bench:session-context
 
+  tack-install:
+    # NOT-1643: anonymous install of the packed public artifact — empty
+    # HOME/npmrc/cache, registry.npmjs.org only, loopback-only listeners.
+    # Runs on Ubuntu 24.04 and macOS (the Tack install targets).
+    needs: changes
+    if: >-
+      !cancelled() && github.event.pull_request.draft != true &&
+      needs.changes.outputs.code != 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Anonymous packed-artifact install (Tack gate)
+        run: bash tests/tack-install.sh
+
   container-smoke:
     # Draft PRs and docs-only PRs skip; a skipped job still reports this
     # check name. Runs if classification failed (output != 'false').
