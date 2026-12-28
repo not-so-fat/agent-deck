@@ -14,8 +14,9 @@
 #      fetch for local unpack + repo node_modules links, for offline hosts;
 #      CI runs the real anonymous registry fetch).
 #   4. node_modules contains exactly the three public @agent-deck packages,
-#      every lockfile-resolved URL is registry.npmjs.org, and
-#      `agent-deck --version` exits 0 printing the packed version.
+#      every lockfile-resolved URL except the three local test tarballs is
+#      registry.npmjs.org, and `agent-deck --version` exits 0 printing the
+#      packed version.
 #   5. Local functionality survives without any private feature: setup
 #      writes the statusline/harness files, and `agent-deck start` serves
 #      /health on loopback only (a fetch via the machine's LAN address must
@@ -194,13 +195,23 @@ if grep -q "_authToken\|_password\|registry.npmjs.org/:_auth" "$HOME/.npmrc" 2>/
 fi
 
 if [[ "${AGENT_DECK_TACK_OFFLINE:-}" != "1" ]]; then
-  node - "$WORK/proj/package-lock.json" <<'NODE'
+  # The three @agent-deck entries resolve to the local packed tarballs under
+  # test (file:…/agent-deck-*.tgz) — exempt exactly those; every other
+  # resolution (all transitive deps) must be the public registry.
+  node - "$WORK/proj/package-lock.json" <<'NODE' || fail "lockfile contains non-registry resolutions (private fetches)"
 const fs = require("fs");
 const lock = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const localTarballs = new Set([
+  "node_modules/@agent-deck/shared",
+  "node_modules/@agent-deck/backend",
+  "node_modules/@agent-deck/cli",
+]);
 const bad = [];
 for (const [where, entry] of Object.entries(lock.packages ?? {})) {
   const resolved = entry.resolved ?? "";
-  if (resolved && !resolved.startsWith("https://registry.npmjs.org/")) bad.push(`${where} -> ${resolved}`);
+  if (!resolved) continue;
+  if (localTarballs.has(where) && /^file:.*agent-deck-(shared|backend|cli)-[^/]+\.tgz$/.test(resolved)) continue;
+  if (!resolved.startsWith("https://registry.npmjs.org/")) bad.push(`${where} -> ${resolved}`);
 }
 if (bad.length) { console.error("non-public-registry resolutions:\n" + bad.join("\n")); process.exit(1); }
 NODE
