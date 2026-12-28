@@ -143,6 +143,8 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/playbooks\/dependents\/check$/, policy: 'requireDashboard' },
   { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+\/events\/count$/, policy: 'requireDashboard' },
   { methods: ['POST'], pattern: /^\/api\/playbooks$/, policy: 'requireDashboard' },
+  // NOT-1648: explicit Agent Skill folder import creates a playbook.
+  { methods: ['POST'], pattern: /^\/api\/playbooks\/skill-import$/, policy: 'requireDashboard' },
   { methods: ['PUT'], pattern: /^\/api\/playbooks\/[^/]+$/, policy: 'requireDashboard' },
   { methods: ['DELETE'], pattern: /^\/api\/playbooks\/[^/]+$/, policy: 'requireDashboard' },
   { methods: ['PUT'], pattern: /^\/api\/services\/[^/]+\/tool-settings$/, policy: 'requireDashboard' },
@@ -230,6 +232,8 @@ export const HTTP_ROUTE_POLICIES: RoutePolicyRule[] = [
   { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+$/, policy: 'requireAgentGrantOrDashboard' },
   // NOT-537: one stored snapshot for a pinned MCP session (deck-scoped in the route).
   { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+\/versions\/[^/]+$/, policy: 'requireAgentOrDashboard' },
+  // NOT-1648: skill folder export (deck-scoped for agents in the route).
+  { methods: ['GET'], pattern: /^\/api\/playbooks\/[^/]+\/skill-export$/, policy: 'requireAgentOrDashboard' },
   { methods: ['POST'], pattern: /^\/api\/playbook-patches$/, policy: 'requireAgentGrantOrDashboard' },
   // NOT-292: raw usage events for local pandas/Jupyter analysis.
   { methods: ['GET'], pattern: /^\/api\/usage\/events$/, policy: 'requireAgentOrDashboard' },

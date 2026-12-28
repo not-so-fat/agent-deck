@@ -170,6 +170,8 @@ export type PlaybookPatch = {
   conflictsJson: string | null;
   status: z.infer<typeof PlaybookPatchStatusSchema>;
   rejectionReason: string | null;
+  /** Version snapshot the patch was proposed against, when one matched the playbook then; null when unknown (e.g. legacy rows). */
+  baseVersionId: string | null;
   /** Successor patch id when status is superseded. */
   supersededBy: string | null;
   createdAt: string;
