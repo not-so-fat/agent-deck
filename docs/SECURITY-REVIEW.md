@@ -10,32 +10,38 @@ document — findings are described by kind, count, and location class only.
 - Reviewed tree: the `4.1.2` release candidate at `4cf8172`, plus this
   PR's later commits. History was rescanned for this refresh across
   **every reachable ref**: all branch refs and all tags were fetched
-  so that `--all` matches a full clone (a single-branch checkout only
-  sees this PR's branch). At scan HEAD `80b35c2`,
-  `git rev-list --all --count` = **607 commits** — 581 reachable from
-  HEAD and **26 reachable only from other branches**. Every scan
-  below covers all 607 commits at that scan HEAD, and the 26
+  into a disposable namespace so that `--all` matches a full clone
+  (a single-branch checkout only sees this PR's branch, 582 commits
+  and 0 outside HEAD). At scan HEAD `bcdd04e`,
+  `git rev-list --all --count` = **611 commits** — 582 reachable from
+  HEAD and **29 reachable only from other branches**. Every scan
+  below covers all 611 commits at that scan HEAD, and the 29
   outside-HEAD commits were additionally diffed on their own to
   confirm each one introduces no new finding class (zero new secret
-  candidates, tailnet hosts, home-path segments, Huddo references,
-  CGNAT addresses, or env/DB files — details in the table). Two
-  commits that became reachable only from another ref after the
-  previous (602-commit) scan — `7216589` and `d1b8c52` (range
-  `ae4541f..d1b8c52`, 9 files) — were rescanned on their own for
-  this refresh: zero secret-pattern matches, zero CGNAT addresses,
-  zero home-path segments, zero Huddo references, and zero tailnet
-  hosts in their diffs and messages, zero tailnet trailer commits,
-  no `.env*`/`.db`/`.sqlite*` files, and no author/committer
-  identity not already present elsewhere in the history. Commits
+  candidates, tailnet hosts in diffs/messages, home-path segments,
+  Huddo references, CGNAT addresses, or env/DB files — details in
+  the table). Three commits that became reachable only from another
+  ref after the previous (607-commit at `80b35c2`) scan —
+  `fc0d672`, `debae5c`, and `e198728` (range `d1b8c52..e198728`,
+  6 files) — were rescanned on their own for this refresh: zero
+  secret-pattern matches, zero CGNAT addresses, zero home-path
+  segments, zero Huddo references, and zero tailnet hosts in their
+  diffs and messages (their only tailnet text is the same single
+  trailer host already counted, on 2 of the 3 commits), no
+  `.env*`/`.db`/`.sqlite*` files, and no author/committer identity
+  tuple not already present elsewhere in the history. The two
+  commits rescanned in the previous refresh, `7216589` and
+  `d1b8c52` (range `ae4541f..d1b8c52`, 9 files), likewise still
+  score zero on every pattern above with no tailnet trailer. Commits
   added on this branch after `de742de` touch only
   `tests/tack-install.sh` and this document (check with
   `git diff --stat de742de..HEAD`) and are part of the HEAD-side
   history scanned here; they add no credentials — the only
   pattern-family text they introduce is this review's own discussion
   of pattern names and the gate's isolation variables. This refresh
-  commit is the child of scan HEAD `80b35c2` and touches only this
-  document, so at the new HEAD the reachable totals are 608 (`--all`)
-  and 582 (HEAD) with the outside-HEAD count unchanged at 26; it
+  commit is the child of scan HEAD `bcdd04e` and touches only this
+  document, so at the new HEAD the reachable totals are 612 (`--all`)
+  and 583 (HEAD) with the outside-HEAD count unchanged at 29; it
   adds no finding class either.
 - Artifacts reviewed: `npm pack` tarballs for `@agent-deck/shared`,
   `@agent-deck/backend`, `@agent-deck/cli` (built from this tree), their
@@ -90,14 +96,14 @@ Google API keys), tailnet MagicDNS hosts, CGNAT addresses, Huddo room
 references, vault paths, and absolute home-directory paths — in the
 working tree, in every packed file, and across full history.
 
-| Finding | Tree | Packed tarballs | History (607 commits reachable from all branch+tag refs at scan HEAD `80b35c2`; the 26 outside-HEAD commits separately introduce no new class in any row below, including the two later commits `7216589`/`d1b8c52`) |
+| Finding | Tree | Packed tarballs | History (611 commits reachable from all branch+tag refs at scan HEAD `bcdd04e`; the 29 outside-HEAD commits separately introduce no new class in any row below, including the two later commits `7216589`/`d1b8c52` and the three newest `fc0d672`/`debae5c`/`e198728`) |
 | --- | --- | --- | --- |
-| Live-secret-shaped values | none (0 candidates) | none | none (0 candidates across all 607 commits at scan HEAD in full-history diff scan: `git log --all -p` filtered for `sk-ant-…`, `ghp_…`, `github_pat_…`, Slack `xox[bpas]-…`, 1Password `ops_eyJ…`, AWS `AKIA…`, PEM private keys, Google API keys; the 26 outside-HEAD commits alone also score 0 on every pattern, as do the two later commits on their own) |
-| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in author/committer email trailers of 10 commits (5 reachable from HEAD, 5 only on other branches; `git log --all --format='%ae %ce'`); 1 further distinct host referenced in message/diff text on the HEAD side (the retired tailnet worker listener). The outside-HEAD commits add no new distinct tailnet host — only the same trailer host on their 5 trailer-carrying commits — and the two later commits carry no tailnet trailer at all |
+| Live-secret-shaped values | none (0 candidates) | none | none (0 candidates across all 611 commits at scan HEAD in full-history diff scan: `git log --all -p` filtered for `sk-ant-…`, `ghp_…`, `github_pat_…`, Slack `xox[bpas]-…`, 1Password `ops_eyJ…`, AWS `AKIA…`, PEM private keys, Google API keys; the 29 outside-HEAD commits alone also score 0 on every pattern, as do the three newest commits on their own) |
+| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in author/committer email trailers of 12 commits (5 reachable from HEAD, 7 only on other branches; `git log --all --format='%ae %ce'`); 1 further distinct host referenced in message/diff text on the HEAD side (the retired tailnet worker listener). The outside-HEAD commits add no new distinct tailnet host — only the same trailer host on their 7 trailer-carrying commits — the two later commits carry no tailnet trailer at all, and the three newest add 2 trailer-carrying commits with that same host and no tailnet text in their diffs/messages |
 | Huddo rooms | none outside this document | none | none outside this document (0 occurrences in the outside-HEAD diffs; pickaxe `git log --all -S huddo` / `-S Huddo` touches only commits that wrote or refreshed this review) |
-| CGNAT `100.64.0.0/10` addresses | RFC 6598 test ranges in destination-guard tests (e.g. range boundaries) | test fixtures only where shipped | same test ranges; 0 occurrences in the outside-HEAD commits, including the two later commits |
-| Absolute home paths | placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | 1 placeholder occurrence in a code comment (`/Users/<single-char>/…` example) | same classes; the outside-HEAD diffs and messages contain zero `/Users/…` and zero `/home/…` segments, so no new home-path, vault-path, or personal-username occurrence exists outside HEAD. Outside-HEAD author/committer identities likewise add no new personal identity beyond the public org handle and an automated dependency-update bot — the two later commits reuse an identity tuple already present elsewhere |
-| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | early SQLite snapshots committed then deleted on the HEAD side (contents not reproduced here); the outside-HEAD commits touch 63 distinct paths and no `.env*`/`.db`/`.sqlite*` file (the two later commits' 9 files included) |
+| CGNAT `100.64.0.0/10` addresses | RFC 6598 test ranges in destination-guard tests (e.g. range boundaries) | test fixtures only where shipped | same test ranges; 0 occurrences in the outside-HEAD commits, including the two later commits and the three newest |
+| Absolute home paths | placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | 1 placeholder occurrence in a code comment (`/Users/<single-char>/…` example) | same classes; the outside-HEAD diffs and messages contain zero `/Users/…` and zero `/home/…` segments, so no new home-path, vault-path, or personal-username occurrence exists outside HEAD. Outside-HEAD author/committer identities likewise add no new personal identity beyond the public org handle and an automated dependency-update bot — the two later commits and the three newest reuse identity tuples already present elsewhere |
+| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | early SQLite snapshots committed then deleted on the HEAD side (contents not reproduced here); the outside-HEAD commits touch 65 distinct paths and no `.env*`/`.db`/`.sqlite*` file (the two later commits' 9 files and the three newest commits' 6 files included) |
 | Decision fixtures (`docs/decisions/fixtures/…`) | probe transcripts under `docs/`; env-var **names** only, token value shown as a redaction marker, plus session ids and an exec path under a home prefix | **not packed** (each package's `files` allowlist is `dist` + `LICENSE` (+ `static-ui` for backend)) | present in history; exclude from any fresh-root mirror |
 
 Notes:
@@ -224,8 +230,8 @@ behavior change is refusing unauthenticated non-loopback binds.
 
 ## Operator handoff (before release sign-off)
 
-1. Existing GitHub history exposure (one tailnet host in 10 commit
-   email trailers across all refs — 5 HEAD-side, 5 on other branches —
+1. Existing GitHub history exposure (one tailnet host in 12 commit
+   email trailers across all refs — 5 HEAD-side, 7 on other branches —
    decision fixtures, early deleted DB snapshots) — escalate
    privately; decide on history scrubbing/fresh-root mirror vs.
    accepting the current public history. Do not mirror this history
