@@ -7,24 +7,42 @@ the Tack anonymous-install decision: a stranger must be able to install
 existing functionality on upgrade. No sensitive values appear in this
 document — findings are described by kind, count, and location class only.
 
-- Reviewed tree: the `4.1.2` release candidate at `4cf8172` (this PR's
-  head when the refresh scan ran; the only later commit is this
-  document refresh itself). History rescanned at that commit:
-  `git rev-list --all --count` = **577 commits**, all reachable from
-  `--all`. (An earlier draft of this review cited 569; that count
-  predated this PR's commits and is superseded by the rescanned 577
-  with the method stated here.)
+- Reviewed tree: the `4.1.2` release candidate at `4cf8172`, plus this
+  PR's later commits. History was rescanned for this refresh across
+  **every reachable ref**: all branch refs and all tags were fetched
+  into a disposable namespace so that `--all` matches a full clone
+  (a single-branch checkout only sees this PR's branch). At scan HEAD
+  `de742de`, `git rev-list --all --count` = **602 commits** — 578
+  reachable from HEAD and **24 reachable only from other branches**
+  (25 outside `4cf8172`, the extra one being the prior refresh commit
+  `de742de` itself). Every scan below covers all 602 commits, and the
+  24 outside-HEAD commits were additionally diffed on their own to
+  confirm each one introduces no new finding class (zero new secret
+  candidates, tailnet hosts, home-path segments, Huddo references,
+  CGNAT addresses, or env/DB files — details in the table). Commits
+  added on this branch after `de742de` for this repair round touch
+  only `tests/tack-install.sh` and this document (check with
+  `git diff --stat de742de..HEAD`) and are part of the HEAD-side
+  history scanned here; they add no credentials — the only
+  pattern-family text they introduce is this review's own discussion
+  of pattern names and the gate's isolation variables.
 - Artifacts reviewed: `npm pack` tarballs for `@agent-deck/shared`,
   `@agent-deck/backend`, `@agent-deck/cli` (built from this tree), their
   `package.json` manifests, and the committed `package-lock.json`.
 - Automated gate added with this review: `tests/tack-install.sh`
   (CI: `tack-install` job pinned to `ubuntu-24.04` and macOS). The gate
-  installs the packed tarballs into a clean HOME and exercises
+  installs the packed tarballs into a clean HOME with `AGENT_DECK_HOME`
+  pinned inside the temp workdir and the related home/DB/auth/port
+  config overrides unset — `AGENT_DECK_HOME` resolves before `HOME`, so
+  pinning it (and re-pinning it in cleanup's `stop`) proves the gate
+  cannot write to or stop an operator's real store/daemon even when
+  invoked with those variables set — and exercises
   `agent-deck --version`, a strict-exit-0 `setup`, loopback-only
   backend **and** MCP listeners, the fail-closed wildcard-bind guard,
   and a real MCP initialize/tools exchange with per-deck grant
   enforcement (a key minted for one deck binds it and is refused the
-  other deck at initialize).
+  other deck at initialize with HTTP 403 specifically, not just any
+  non-200).
 
 ## Release decision
 
@@ -61,14 +79,14 @@ Google API keys), tailnet MagicDNS hosts, CGNAT addresses, Huddo room
 references, vault paths, and absolute home-directory paths — in the
 working tree, in every packed file, and across full history.
 
-| Finding | Tree | Packed tarballs | History (577 commits, rescanned at `4cf8172`) |
+| Finding | Tree | Packed tarballs | History (602 commits reachable from all branch+tag refs, rescanned at `de742de`; the 24 outside-HEAD commits separately introduce no new class in any row below) |
 | --- | --- | --- | --- |
-| Live-secret-shaped values | none (0 candidates) | none | none (0 candidates in full-history diff scan: `git log --all -p` filtered for `sk-ant-…`, `ghp_…`, `github_pat_…`, Slack `xox[bpas]-…`, 1Password `ops_eyJ…`, AWS `AKIA…`, PEM private keys, Google API keys) |
-| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in author/committer email trailers of 5 commits (`git log --all --format='%ae %ce'`); message bodies also reference the retired tailnet worker listener |
-| Huddo rooms | none outside this document | none | none outside this document (`git log --all -S huddo` touches only the commit that added this review) |
-| CGNAT `100.64.0.0/10` addresses | RFC 6598 test ranges in destination-guard tests (e.g. range boundaries) | test fixtures only where shipped | same test ranges |
-| Absolute home paths | placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | 1 placeholder occurrence in a code comment (`/Users/<single-char>/…` example) | same classes |
-| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | early SQLite snapshots committed then deleted; contents not reproduced here |
+| Live-secret-shaped values | none (0 candidates) | none | none (0 candidates across all 602 commits in full-history diff scan: `git log --all -p` filtered for `sk-ant-…`, `ghp_…`, `github_pat_…`, Slack `xox[bpas]-…`, 1Password `ops_eyJ…`, AWS `AKIA…`, PEM private keys, Google API keys; the 24 outside-HEAD commits alone also score 0 on every pattern) |
+| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in author/committer email trailers of 10 commits (5 reachable from HEAD, 5 only on other branches; `git log --all --format='%ae %ce'`); 1 further distinct host referenced in message/diff text on the HEAD side (the retired tailnet worker listener). The outside-HEAD commits add no new distinct tailnet host — only the same trailer host on their 5 trailer-carrying commits |
+| Huddo rooms | none outside this document | none | none outside this document (0 occurrences in the outside-HEAD diffs; pickaxe `git log --all -S huddo` / `-S Huddo` touches only commits that wrote or refreshed this review) |
+| CGNAT `100.64.0.0/10` addresses | RFC 6598 test ranges in destination-guard tests (e.g. range boundaries) | test fixtures only where shipped | same test ranges; 0 occurrences in the outside-HEAD commits |
+| Absolute home paths | placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | 1 placeholder occurrence in a code comment (`/Users/<single-char>/…` example) | same classes; the outside-HEAD diffs and messages contain zero `/Users/…` and zero `/home/…` segments, so no new home-path, vault-path, or personal-username occurrence exists outside HEAD. Outside-HEAD author/committer identities likewise add no new personal identity beyond the public org handle and an automated dependency-update bot |
+| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | early SQLite snapshots committed then deleted on the HEAD side (contents not reproduced here); the outside-HEAD commits touch 55 distinct paths and no `.env*`/`.db`/`.sqlite*` file |
 | Decision fixtures (`docs/decisions/fixtures/…`) | probe transcripts under `docs/`; env-var **names** only, token value shown as a redaction marker, plus session ids and an exec path under a home prefix | **not packed** (each package's `files` allowlist is `dist` + `LICENSE` (+ `static-ui` for backend)) | present in history; exclude from any fresh-root mirror |
 
 Notes:
@@ -195,8 +213,9 @@ behavior change is refusing unauthenticated non-loopback binds.
 
 ## Operator handoff (before release sign-off)
 
-1. Existing GitHub history exposure (tailnet host in 5 commit email
-   trailers, decision fixtures, early deleted DB snapshots) — escalate
+1. Existing GitHub history exposure (one tailnet host in 10 commit
+   email trailers across all refs — 5 HEAD-side, 5 on other branches —
+   decision fixtures, early deleted DB snapshots) — escalate
    privately; decide on history scrubbing/fresh-root mirror vs.
    accepting the current public history. Do not mirror this history
    verbatim to a new public remote.
