@@ -8,44 +8,65 @@ existing functionality on upgrade. No sensitive values appear in this
 document — findings are described by kind, count, and location class only.
 
 - Reviewed tree: the `4.1.2` release candidate at `4cf8172`, plus this
-  PR's later commits. History was rescanned for this refresh across
-  **every reachable ref**: all branch refs and all tags were fetched
-  into a disposable namespace so that `--all` matches a full clone
-  (a single-branch checkout only sees this PR's branch, 582 commits
-  and 0 outside HEAD). At scan HEAD `bcdd04e`,
-  `git rev-list --all --count` = **611 commits** — 582 reachable from
-  HEAD and **29 reachable only from other branches**. Every scan
-  below covers all 611 commits at that scan HEAD, and the 29
+  PR's later commits through the merged release tip `661e88c` (merge of
+  `origin/main` `ee2caaa`, NOT-1648 Skill interop, into this branch).
+  History was rescanned for this refresh across **every reachable
+  ref**: all branch refs and all tags were fetched into a disposable
+  namespace so that `--all` matches a full clone (a single-branch
+  checkout only sees this PR's branch). At scan HEAD `661e88c`,
+  `git rev-list --all --count` = **609 commits** — 585 reachable from
+  HEAD and **24 reachable only from other branches**. Every scan
+  below covers all 609 commits at that scan HEAD, and the 24
   outside-HEAD commits were additionally diffed on their own to
   confirm each one introduces no new finding class (zero new secret
-  candidates, tailnet hosts in diffs/messages, home-path segments,
-  Huddo references, CGNAT addresses, or env/DB files — details in
-  the table). Three commits that became reachable only from another
-  ref after the previous (607-commit at `80b35c2`) scan —
-  `fc0d672`, `debae5c`, and `e198728` (range `d1b8c52..e198728`,
-  6 files) — were rescanned on their own for this refresh: zero
-  secret-pattern matches, zero CGNAT addresses, zero home-path
-  segments, zero Huddo references, and zero tailnet hosts in their
-  diffs and messages (their only tailnet text is the same single
-  trailer host already counted, on 2 of the 3 commits), no
-  `.env*`/`.db`/`.sqlite*` files, and no author/committer identity
-  tuple not already present elsewhere in the history. The two
-  commits rescanned in the previous refresh, `7216589` and
-  `d1b8c52` (range `ae4541f..d1b8c52`, 9 files), likewise still
-  score zero on every pattern above with no tailnet trailer. Commits
-  added on this branch after `de742de` touch only
-  `tests/tack-install.sh` and this document (check with
-  `git diff --stat de742de..HEAD`) and are part of the HEAD-side
-  history scanned here; they add no credentials — the only
-  pattern-family text they introduce is this review's own discussion
-  of pattern names and the gate's isolation variables. This refresh
-  commit is the child of scan HEAD `bcdd04e` and touches only this
-  document, so at the new HEAD the reachable totals are 612 (`--all`)
-  and 583 (HEAD) with the outside-HEAD count unchanged at 29; it
-  adds no finding class either.
+  candidates, new tailnet hosts, home-path segments, Huddo
+  references, CGNAT addresses, or env/DB files — details in the
+  table). Since the previous (611-commit at `bcdd04e`) scan, HEAD
+  gained three commits — `07c9329` (the previous review refresh),
+  `ee2caaa` (NOT-1648: backend Skill interop, 11 files), and the
+  merge `661e88c` — while the five commits named in that refresh as
+  reachable only from other refs (`fc0d672`, `debae5c`, `e198728`,
+  `7216589`, `d1b8c52`) are no longer present in the fetched object
+  store (their refs no longer exist remotely), accounting for the
+  totals: HEAD 582 → 585 and outside-HEAD 29 → 24 (611 + 3 − 5 =
+  609). The two commits added since `07c9329` were rescanned on
+  their own for this refresh (`git log -p --no-walk ee2caaa
+  661e88c`; the merge carries the same diff as `ee2caaa`): zero
+  secret-pattern matches in either bare-prefix or token-value form,
+  zero CGNAT addresses, zero `/Users/…` or `/home/…` segments, zero
+  Huddo references, no `.env*`/`.db`/`.sqlite*` files, and no new
+  author/committer identity class (the merge author is a localhost
+  identity). Their only tailnet text is the same single trailer
+  host already counted, in `ee2caaa`'s co-author message trailer —
+  not a new distinct host. This refresh commit is the child of
+  scan HEAD `661e88c` and touches only this document, so at the new
+  HEAD the reachable totals are 610 (`--all`) and 586 (HEAD) with
+  the outside-HEAD count unchanged at 24; it adds no finding class
+  either (its only pattern-family text is this review's own
+  discussion of pattern names).
 - Artifacts reviewed: `npm pack` tarballs for `@agent-deck/shared`,
-  `@agent-deck/backend`, `@agent-deck/cli` (built from this tree), their
-  `package.json` manifests, and the committed `package-lock.json`.
+  `@agent-deck/backend`, `@agent-deck/cli` (rebuilt and packed at the
+  merged tip `661e88c` for this refresh: `npm pack --dry-run --json`
+  inventories 174 shared, 631 backend, and 258 CLI files, the backend
+  inventory now including `dist/playbooks/skill-interop.js` and its
+  `.d.ts` behind the new `./playbooks/skill-interop` export),
+  their `package.json` manifests, and the committed
+  `package-lock.json`. The merge changed no dependency: the backend
+  manifest diff is the single new export entry, the CLI/shared
+  manifests and the lockfile are untouched by the merge, and
+  `npm run release:check` passes at the merged tip. Tarball contents
+  were rescanned file-by-file at this tip: zero secret-shaped
+  values, tailnet hosts, Huddo references, CGNAT addresses, or
+  absolute home paths in any packed file, except the previously
+  noted placeholder comment (`/Users/x/y` example) in the CLI's
+  `host-connection` output. The added Skill-interop code was read
+  directly: it parses/exports `SKILL.md` text locally (filesystem
+  reads only of paths its caller supplies), makes no network
+  requests, opens no listener, and spawns no process; its two new
+  routes keep the existing trust model (`POST
+  /api/playbooks/skill-import` is dashboard-only; `GET
+  /api/playbooks/:id/skill-export` is dashboard or bound-deck-scoped
+  for agents, per the route-policy registry).
 - Automated gate added with this review: `tests/tack-install.sh`
   (CI: `tack-install` job pinned to `ubuntu-24.04` and macOS). The gate
   installs the packed tarballs into a clean HOME with `AGENT_DECK_HOME`
@@ -64,7 +85,10 @@ document — findings are described by kind, count, and location class only.
 ## Release decision
 
 **The `4.1.2` artifact passes and must be the version published for
-anonymous install. The already-public `4.1.1` must not be reused:**
+anonymous install — now expressly including the merged NOT-1648
+Skill-interop code at tip `661e88c`, which was rescanned above (history,
+packed files, manifests, and routes) with no new finding class. The
+already-public `4.1.1` must not be reused:**
 `4.1.1` predates the fail-closed bind guard below, and
 `scripts/release-publish.mjs` skips any version already on npm — so
 the reviewed fix cannot reach an anonymous installer under `4.1.1`.
@@ -96,14 +120,14 @@ Google API keys), tailnet MagicDNS hosts, CGNAT addresses, Huddo room
 references, vault paths, and absolute home-directory paths — in the
 working tree, in every packed file, and across full history.
 
-| Finding | Tree | Packed tarballs | History (611 commits reachable from all branch+tag refs at scan HEAD `bcdd04e`; the 29 outside-HEAD commits separately introduce no new class in any row below, including the two later commits `7216589`/`d1b8c52` and the three newest `fc0d672`/`debae5c`/`e198728`) |
+| Finding | Tree | Packed tarballs | History (609 commits reachable from all branch+tag refs at scan HEAD `661e88c`; the 24 outside-HEAD commits separately introduce no new class in any row below, and neither do the two commits added since `07c9329` — `ee2caaa` and merge `661e88c`) |
 | --- | --- | --- | --- |
-| Live-secret-shaped values | none (0 candidates) | none | none (0 candidates across all 611 commits at scan HEAD in full-history diff scan: `git log --all -p` filtered for `sk-ant-…`, `ghp_…`, `github_pat_…`, Slack `xox[bpas]-…`, 1Password `ops_eyJ…`, AWS `AKIA…`, PEM private keys, Google API keys; the 29 outside-HEAD commits alone also score 0 on every pattern, as do the three newest commits on their own) |
-| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in author/committer email trailers of 12 commits (5 reachable from HEAD, 7 only on other branches; `git log --all --format='%ae %ce'`); 1 further distinct host referenced in message/diff text on the HEAD side (the retired tailnet worker listener). The outside-HEAD commits add no new distinct tailnet host — only the same trailer host on their 7 trailer-carrying commits — the two later commits carry no tailnet trailer at all, and the three newest add 2 trailer-carrying commits with that same host and no tailnet text in their diffs/messages |
-| Huddo rooms | none outside this document | none | none outside this document (0 occurrences in the outside-HEAD diffs; pickaxe `git log --all -S huddo` / `-S Huddo` touches only commits that wrote or refreshed this review) |
-| CGNAT `100.64.0.0/10` addresses | RFC 6598 test ranges in destination-guard tests (e.g. range boundaries) | test fixtures only where shipped | same test ranges; 0 occurrences in the outside-HEAD commits, including the two later commits and the three newest |
-| Absolute home paths | placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | 1 placeholder occurrence in a code comment (`/Users/<single-char>/…` example) | same classes; the outside-HEAD diffs and messages contain zero `/Users/…` and zero `/home/…` segments, so no new home-path, vault-path, or personal-username occurrence exists outside HEAD. Outside-HEAD author/committer identities likewise add no new personal identity beyond the public org handle and an automated dependency-update bot — the two later commits and the three newest reuse identity tuples already present elsewhere |
-| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | early SQLite snapshots committed then deleted on the HEAD side (contents not reproduced here); the outside-HEAD commits touch 65 distinct paths and no `.env*`/`.db`/`.sqlite*` file (the two later commits' 9 files and the three newest commits' 6 files included) |
+| Live-secret-shaped values | none (0 candidates) | none | none (0 token-shaped candidates across all 609 commits at scan HEAD in full-history diff scan: `git log --all -p` filtered for `sk-ant-…`, `ghp_…`, `github_pat_…`, Slack `xox[bpas]-…`, 1Password `ops_eyJ…`, AWS `AKIA…`, PEM private keys, Google API keys, each requiring a token-length suffix; bare prefix mentions remain only this review's own pattern names, the docs' literal `xoxp-…` prefixes, and one short synthetic Slack-shaped fixture string in a credential-manager unit test. The 24 outside-HEAD commits alone and the two added commits on their own score 0 on every pattern, bare-prefix forms included for the added pair) |
+| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in author/committer email trailers of 10 commits (5 reachable from HEAD, 5 only on other branches at this scan; `git log --all --format='%ae %ce'`); the same host also appears in `ee2caaa`'s co-author message trailer (the single tailnet occurrence in the added pair's diffs/messages); 1 further distinct host referenced in message/diff text on the HEAD side (the retired tailnet worker listener), as counted in prior scans. The outside-HEAD commits add no new distinct tailnet host — only the same trailer host on their 5 trailer-carrying commits |
+| Huddo rooms | none outside this document | none | none outside this document (0 occurrences in the outside-HEAD diffs and in the added pair; pickaxe `git log --all -S huddo` / `-S Huddo` touches only commits that wrote or refreshed this review) |
+| CGNAT `100.64.0.0/10` addresses | RFC 6598 test ranges in destination-guard tests (e.g. range boundaries) | test fixtures only where shipped | same test ranges; 0 occurrences in the outside-HEAD commits and 0 in the added pair |
+| Absolute home paths | placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | placeholder comment only (`/Users/x/y` example in the CLI's `host-connection` output) | same classes; the outside-HEAD diffs and messages and the added pair's diffs/messages contain zero `/Users/…` and zero `/home/…` segments, so no new home-path, vault-path, or personal-username occurrence exists outside HEAD. Outside-HEAD and added-commit author/committer identities likewise add no new personal identity beyond the public org handle, an automated dependency-update bot, and a localhost merge identity |
+| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | early SQLite snapshots committed then deleted on the HEAD side (contents not reproduced here); the outside-HEAD commits touch 54 distinct paths and no `.env*`/`.db`/`.sqlite*` file, and the added pair's 11 files include none either |
 | Decision fixtures (`docs/decisions/fixtures/…`) | probe transcripts under `docs/`; env-var **names** only, token value shown as a redaction marker, plus session ids and an exec path under a home prefix | **not packed** (each package's `files` allowlist is `dist` + `LICENSE` (+ `static-ui` for backend)) | present in history; exclude from any fresh-root mirror |
 
 Notes:
@@ -151,6 +175,21 @@ failing assertions, not unrelated failures.
   The gate now performs a real MCP initialize + `get_session_context`,
   mints an alpha-only key, observes HTTP 403 binding the other deck,
   and binds the granted deck — all on the packed install.
+- **Private-module exclusion at the merged tip (mutation).** Because
+  the backend gained substantial shipped code after the previous
+  refresh (the NOT-1648 Skill-interop export), the private-module
+  criterion was re-proven at `661e88c` by mutation rather than by
+  exemption: adding a fixture dependency
+  (`@agent-deck/private-fixture: file:../private-fixture`) to the
+  backend manifest makes the gate fail at the packed-manifest
+  section with `@agent-deck/backend: unexpected dependency
+  @agent-deck/private-fixture` and `@agent-deck/backend:
+  non-registry dep spec @agent-deck/private-fixture@file:../private-fixture`
+  (exit 1). With the mutation reverted, the unmodified gate passes
+  at the same tip (`AGENT_DECK_TACK_OFFLINE=1 bash
+  tests/tack-install.sh` → `PASS — anonymous Tack install works with
+  private features absent (version 4.1.2)`, including the new
+  Skill-interop files in the backend tarball).
 
 ## Authentication, admin bootstrap, and listeners
 
@@ -221,17 +260,30 @@ failing assertions, not unrelated failures.
 
 No concerning feature needed to be split out: the review found no
 private module in the three publishable packages, and the dependency
-graph contains only public registry packages. `tests/tack-install.sh`
+graph contains only public registry packages. The one post-review
+addition, the backend's public `./playbooks/skill-interop` export
+(NOT-1648), is ordinary library code shipped deliberately for reuse
+by installers such as Tack (see `docs/SKILL_INTEROP.md`): it adds no
+dependency beyond the backend's existing public set, carries no
+embedded deck data (its base64url state block is generated at export
+time from the exporting user's own deck), and opens no listener —
+its import route is dashboard-only and its export route is
+bound-deck-scoped, so it introduces no new unauthenticated surface.
+`tests/tack-install.sh`
 fails if a future pack adds a private path, a non-registry dependency,
-an install hook, a fourth `@agent-deck/*` package, or a non-MIT manifest.
+an install hook, a fourth `@agent-deck/*` package, or a non-MIT manifest
+— re-proven at the merged tip by the mutation in "Pre-fix defect
+evidence" above, not by exemption.
 Existing private deployments keep working through the preserved local
 surface (setup, local MCP, per-deck grants, hosted mode) — the only
 behavior change is refusing unauthenticated non-loopback binds.
 
 ## Operator handoff (before release sign-off)
 
-1. Existing GitHub history exposure (one tailnet host in 12 commit
-   email trailers across all refs — 5 HEAD-side, 7 on other branches —
+1. Existing GitHub history exposure (one tailnet host in 10 commit
+   email trailers across all refs at scan HEAD `661e88c` — 5 HEAD-side,
+   5 on other branches — plus the same host in `ee2caaa`'s co-author
+   message trailer,
    decision fixtures, early deleted DB snapshots) — escalate
    privately; decide on history scrubbing/fresh-root mirror vs.
    accepting the current public history. Do not mirror this history
