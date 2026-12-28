@@ -7,22 +7,43 @@ the Tack anonymous-install decision: a stranger must be able to install
 existing functionality on upgrade. No sensitive values appear in this
 document — findings are described by kind, count, and location class only.
 
-- Reviewed tree: `4.1.1` (HEAD at review time) plus all 569 commits in
-  `git log --all`.
+- Reviewed tree: the `4.1.2` release candidate at `4cf8172` (this PR's
+  head when the refresh scan ran; the only later commit is this
+  document refresh itself). History rescanned at that commit:
+  `git rev-list --all --count` = **577 commits**, all reachable from
+  `--all`. (An earlier draft of this review cited 569; that count
+  predated this PR's commits and is superseded by the rescanned 577
+  with the method stated here.)
 - Artifacts reviewed: `npm pack` tarballs for `@agent-deck/shared`,
   `@agent-deck/backend`, `@agent-deck/cli` (built from this tree), their
   `package.json` manifests, and the committed `package-lock.json`.
 - Automated gate added with this review: `tests/tack-install.sh`
-  (CI: `tack-install` job on Ubuntu 24.04 and macOS).
+  (CI: `tack-install` job pinned to `ubuntu-24.04` and macOS). The gate
+  installs the packed tarballs into a clean HOME and exercises
+  `agent-deck --version`, a strict-exit-0 `setup`, loopback-only
+  backend **and** MCP listeners, the fail-closed wildcard-bind guard,
+  and a real MCP initialize/tools exchange with per-deck grant
+  enforcement (a key minted for one deck binds it and is refused the
+  other deck at initialize).
 
 ## Release decision
 
-**The npm artifact passes and may be reused for anonymous install.**
-The packed tarballs contain no secrets, no owner configuration, no
-private modules, and no install hooks; every dependency resolves from
+**The `4.1.2` artifact passes and must be the version published for
+anonymous install. The already-public `4.1.1` must not be reused:**
+`4.1.1` predates the fail-closed bind guard below, and
+`scripts/release-publish.mjs` skips any version already on npm — so
+the reviewed fix cannot reach an anonymous installer under `4.1.1`.
+All publishable manifests, internal pins, `server.json`, plugin
+manifests, the lockfile, and the CHANGELOG are synchronized at
+`4.1.2` (`npm run release:check` passes); the operator publishes
+`4.1.2` through the existing trusted-publishing flow. The packed
+tarballs contain no secrets, no owner configuration, no private
+modules, and no install hooks; every dependency resolves from
 `registry.npmjs.org`. A clean-HOME install of the packed tarballs runs
-`agent-deck --version` (exit 0), `setup`, and `start` with loopback-only
-listeners (proven by `tests/tack-install.sh`).
+`agent-deck --version` (exit 0), `setup` (exit 0 required), and
+`start` with loopback-only backend and MCP listeners, and answers a
+real MCP request with per-deck grants enforced (proven by
+`tests/tack-install.sh`).
 
 **The Git history must not be mirrored as a new public source root
 as-is.** It contains owner-identifying metadata (below) that the npm
@@ -40,14 +61,14 @@ Google API keys), tailnet MagicDNS hosts, CGNAT addresses, Huddo room
 references, vault paths, and absolute home-directory paths — in the
 working tree, in every packed file, and across full history.
 
-| Finding | Tree | Packed tarballs | History |
+| Finding | Tree | Packed tarballs | History (577 commits, rescanned at `4cf8172`) |
 | --- | --- | --- | --- |
-| Live-secret-shaped values | none (0 candidates) | none | none (0 candidates in 569 commits) |
-| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in commit-message trailers of 10 commits (co-author email domain) |
-| Huddo rooms | none | none | none |
+| Live-secret-shaped values | none (0 candidates) | none | none (0 candidates in full-history diff scan: `git log --all -p` filtered for `sk-ant-…`, `ghp_…`, `github_pat_…`, Slack `xox[bpas]-…`, 1Password `ops_eyJ…`, AWS `AKIA…`, PEM private keys, Google API keys) |
+| Tailnet hosts (`*.ts.net`) | placeholders only (`example…`, `host.example…` in tests/docs) | none non-placeholder | 1 distinct real-looking host in author/committer email trailers of 5 commits (`git log --all --format='%ae %ce'`); message bodies also reference the retired tailnet worker listener |
+| Huddo rooms | none outside this document | none | none outside this document (`git log --all -S huddo` touches only the commit that added this review) |
 | CGNAT `100.64.0.0/10` addresses | RFC 6598 test ranges in destination-guard tests (e.g. range boundaries) | test fixtures only where shipped | same test ranges |
-| Absolute home paths | 84 occurrences, 9 distinct prefixes: placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | 1 placeholder occurrence in a code comment (`/Users/<single-char>/…` example) | same classes |
-| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | 2 early SQLite snapshots committed then deleted; both contain only empty tables (0 rows) — verified by table/row counts, contents not reproduced here |
+| Absolute home paths | placeholders/example names in tests and docs, plus the public GitHub org handle already printed in `LICENSE`/`package.json` | 1 placeholder occurrence in a code comment (`/Users/<single-char>/…` example) | same classes |
+| Env files / databases | none tracked at HEAD | none (dry-run inventory asserted by the gate) | early SQLite snapshots committed then deleted; contents not reproduced here |
 | Decision fixtures (`docs/decisions/fixtures/…`) | probe transcripts under `docs/`; env-var **names** only, token value shown as a redaction marker, plus session ids and an exec path under a home prefix | **not packed** (each package's `files` allowlist is `dist` + `LICENSE` (+ `static-ui` for backend)) | present in history; exclude from any fresh-root mirror |
 
 Notes:
@@ -58,10 +79,43 @@ Notes:
   placeholder/example names.
 - Slack token strings in docs are literal prefixes (`xoxp-…`) in
   workaround guides — no token values.
-- `package-lock.json`: all 1,166 resolved URLs are
-  `https://registry.npmjs.org/…`; the remaining entries are workspace
-  links. No private registry, git, or file dependencies anywhere in the
-  graph (asserted continuously by `tests/tack-install.sh`).
+- `package-lock.json`: 1,166 resolved URLs are
+  `https://registry.npmjs.org/…`; the 4 remaining resolved entries are
+  the workspace links (`packages/shared`, `packages/backend`,
+  `packages/cli`, `apps/agent-deck`). No private registry, git, or file
+  dependencies anywhere in the graph (asserted continuously by
+  `tests/tack-install.sh`).
+
+## Pre-fix defect evidence (defect-specific)
+
+Each entry below was re-run for this refresh; excerpts are the exact
+failing assertions, not unrelated failures.
+
+- **Wildcard bind (the shipped defect).** The new gate run against the
+  pre-fix tree (`ae4541f`, the public `4.1.1` code) in a clean-HOME
+  offline install fails at the bind section:
+  `[tack-install] FAIL: backend started on a wildcard bind without hosted mode (still running after 15s)`
+  — i.e. `HOST=0.0.0.0` started the unauthenticated local surface.
+  At `4.1.2` the same section passes: the entrypoint refuses with
+  `refusing non-loopback bind` before `listen()`.
+- **Version cannot reach installers at `4.1.1`.** Pre-fix, every
+  publishable manifest is `4.1.1`, and `scripts/release-publish.mjs`
+  skips versions already live
+  (`Skip ${name}@${version} — already on npm`). Since `4.1.1` is
+  already public and predates the guard, the fix is unbumpable under
+  that version — hence the synchronized `4.1.2` bump in this PR.
+- **Setup success was not required.** The first gate draft accepted a
+  nonzero `setup --client claude` exit whenever output matched
+  `Status line|status line`, so a half-completed setup (statusline
+  written, later step failed) passed. The gate now fails on any
+  nonzero setup exit; at `4.1.2` setup exits 0 in the clean HOME, so
+  the strict check passes legitimately.
+- **MCP/grants were unexercised.** The first gate draft probed only
+  backend `/health` after `start`; it contained no MCP initialize, no
+  MCP tool call, and no grant check (`get_session_context` absent).
+  The gate now performs a real MCP initialize + `get_session_context`,
+  mints an alpha-only key, observes HTTP 403 binding the other deck,
+  and binds the granted deck — all on the packed install.
 
 ## Authentication, admin bootstrap, and listeners
 
@@ -141,13 +195,14 @@ behavior change is refusing unauthenticated non-loopback binds.
 
 ## Operator handoff (before release sign-off)
 
-1. Existing GitHub history exposure (tailnet host in 10 commit trailers,
-   decision fixtures, early deleted DB snapshots) — escalate privately;
-   decide on history scrubbing/fresh-root mirror vs. accepting the
-   current public history. Do not mirror this history verbatim to a new
-   public remote.
-2. Publish (or confirm) the reviewed version on npm under MIT via the
-   existing trusted-publishing release flow; record version + commit +
+1. Existing GitHub history exposure (tailnet host in 5 commit email
+   trailers, decision fixtures, early deleted DB snapshots) — escalate
+   privately; decide on history scrubbing/fresh-root mirror vs.
+   accepting the current public history. Do not mirror this history
+   verbatim to a new public remote.
+2. Publish **`4.1.2`** (not `4.1.1` — already public and pre-fix; the
+   publisher skips live versions) on npm under MIT via the existing
+   trusted-publishing release flow; record version + commit +
    integrity from the tarballs.
 3. On a fresh signed-out machine, attach redacted logs for
    `npm view @agent-deck/cli@VERSION version license` and a clean
