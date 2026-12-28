@@ -215,6 +215,8 @@ export class DatabaseManager {
 
     this.addColumnIfMissing('playbook_patches', 'conflicts_json', 'TEXT');
     this.addColumnIfMissing('playbook_patches', 'superseded_by', 'TEXT');
+    // NOT-1648: version snapshot a patch was proposed against (skill round-trip).
+    this.addColumnIfMissing('playbook_patches', 'base_version_id', 'TEXT');
 
     // NOT-304: opaque run-correlation id on the normalized usage stream.
     // Nullable so pre-correlation stores stay valid with null.
@@ -467,6 +469,7 @@ export class DatabaseManager {
         source TEXT NOT NULL,
         source_ref TEXT,
         evidence_json TEXT,
+        base_version_id TEXT,
         status TEXT NOT NULL DEFAULT 'proposed',
         rejection_reason TEXT,
         created_at TEXT NOT NULL,
@@ -2108,6 +2111,7 @@ export class DatabaseManager {
       conflictsJson: row.conflicts_json ?? null,
       status: row.status,
       rejectionReason: row.rejection_reason ?? null,
+      baseVersionId: row.base_version_id ?? null,
       supersededBy: row.superseded_by ?? null,
       createdAt: row.created_at,
       resolvedAt: row.resolved_at ?? null,
@@ -2124,6 +2128,8 @@ export class DatabaseManager {
     sourceRef: string | null;
     evidenceJson: string | null;
     conflictsJson?: string | null;
+    /** Version snapshot the patch was proposed against; persisted for skill-interop round-trips. */
+    baseVersionId?: string | null;
     /** Preserved on skill-interop restore so review ordering survives a round-trip. */
     createdAt?: string;
   }): Promise<PlaybookPatch> {
@@ -2131,10 +2137,10 @@ export class DatabaseManager {
     this.db.prepare(`
       INSERT INTO playbook_patches (
         id, kind, playbook_id, ops_json, rationale, source, source_ref,
-        evidence_json, conflicts_json, status, created_at
+        evidence_json, conflicts_json, base_version_id, status, created_at
       ) VALUES (
         @id, @kind, @playbook_id, @ops_json, @rationale, @source, @source_ref,
-        @evidence_json, @conflicts_json, 'proposed', @created_at
+        @evidence_json, @conflicts_json, @base_version_id, 'proposed', @created_at
       )
     `).run({
       id: input.id,
@@ -2146,6 +2152,7 @@ export class DatabaseManager {
       source_ref: input.sourceRef,
       evidence_json: input.evidenceJson,
       conflicts_json: input.conflictsJson ?? null,
+      base_version_id: input.baseVersionId ?? null,
       created_at: now,
     });
     return (await this.getPlaybookPatch(input.id))!;
@@ -2274,8 +2281,10 @@ export class DatabaseManager {
   }
 
   async listPlaybookVersions(playbookId: string): Promise<PlaybookVersion[]> {
+    // rowid tiebreak: versions sharing a createdAt (bulk snapshot/restore)
+    // keep insertion order, so the most recently recorded snapshot is first.
     const rows = this.db
-      .prepare('SELECT * FROM playbook_versions WHERE playbook_id = ? ORDER BY created_at DESC')
+      .prepare('SELECT * FROM playbook_versions WHERE playbook_id = ? ORDER BY created_at DESC, rowid DESC')
       .all(playbookId) as any[];
     return rows.map((row) => DatabaseManager.mapPlaybookVersionRow(row));
   }

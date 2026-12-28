@@ -3,6 +3,7 @@ import path from 'node:path';
 import matter from 'gray-matter';
 import {
   generateId,
+  generateShortId,
   type Playbook,
   type PlaybookPatch,
   type PlaybookVersion,
@@ -382,8 +383,10 @@ export function parseSkillMarkdown(
     throw new SkillParseError('SKILL.md frontmatter requires a nonempty "description"');
   }
 
-  const normalizedBody = content.startsWith('\n') ? content.slice(1) : content;
-  const { body, state } = extractDeckState(normalizedBody);
+  // gray-matter already strips the frontmatter delimiter line; any leading
+  // newline in `content` is real body content (a leading blank line must
+  // survive a round-trip byte-identically), so do not slice it off.
+  const { body, state } = extractDeckState(content);
 
   const titleFromFrontmatter =
     typeof frontmatter.title === 'string' && frontmatter.title.trim() ? frontmatter.title.trim() : null;
@@ -455,11 +458,7 @@ export function parseSkillFile(filePath: string): ParsedSkillMarkdown {
   return { ...parseSkillMarkdown(raw, { folderName }), sourcePath: filePath };
 }
 
-function toDeckSkillPatch(
-  patch: PlaybookPatch | DeckSkillPatch,
-  currentVersionId: string | null,
-): DeckSkillPatch {
-  const maybeDeck = patch as DeckSkillPatch;
+function toDeckSkillPatch(patch: PlaybookPatch | DeckSkillPatch): DeckSkillPatch {
   return {
     id: patch.id,
     kind: patch.kind,
@@ -470,7 +469,10 @@ function toDeckSkillPatch(
     evidenceJson: patch.evidenceJson,
     conflictsJson: patch.conflictsJson,
     createdAt: patch.createdAt,
-    baseVersionId: maybeDeck.baseVersionId ?? currentVersionId,
+    // Never substitute the current version: a patch keeps the base it was
+    // recorded against (null when unknown, e.g. legacy rows), so exporting
+    // after the playbook moved on does not rebind it.
+    baseVersionId: patch.baseVersionId ?? null,
   };
 }
 
@@ -510,7 +512,7 @@ export function exportPlaybookAsSkill(
 
   const patches = (options.patches ?? [])
     .filter((patch) => ('status' in patch ? patch.status === 'proposed' : true))
-    .map((patch) => toDeckSkillPatch(patch, currentVersionId));
+    .map((patch) => toDeckSkillPatch(patch));
 
   const state: DeckSkillState = {
     v: 1,
@@ -553,7 +555,17 @@ export async function buildSkillExportFromDb(
     db.listPlaybookVersions(playbookId),
     db.listProposedPatchesForPlaybook(playbookId),
   ]);
-  return { playbook, ...exportPlaybookAsSkill(playbook, { versions, patches, ...options }) };
+  // listPlaybookVersions is newest-first (createdAt DESC, rowid DESC), so its
+  // head is the current version even when timestamps tie.
+  return {
+    playbook,
+    ...exportPlaybookAsSkill(playbook, {
+      versions,
+      patches,
+      currentVersionId: versions[0]?.id ?? null,
+      ...options,
+    }),
+  };
 }
 
 /** Write an export as `<parentDir>/<folderName>/SKILL.md`, unchanged for Claude Code/Codex. */
@@ -578,14 +590,21 @@ export type SkillImportResult = {
   versionsRestored: number;
   patchesRestored: number;
   importedVersionIds: string[];
+  importedPatchIds: string[];
+  /** Restored current version id (mapped when the original id was taken), or null. */
+  currentVersionId: string | null;
 };
 
 /**
  * Import a skill (raw markdown or a parsed skill) into Deck for review.
  * Creates the playbook from title/triggers/body; when the file carries a
  * Deck state block and `preserveDeckState` is not false, version history and
- * still-open patches are restored against the new playbook (ids preserved
- * when free in the target Deck, timestamps preserved so ordering survives).
+ * still-open patches are restored against the new playbook. Original ids are
+ * preserved when free in the target Deck; when an id is taken (e.g.
+ * re-importing into the source Deck, where the playbook itself is suffixed)
+ * the restored row gets a fresh id and every reference to it — version
+ * patchIds, patch baseVersionId, currentVersionId — is remapped to match,
+ * so the imported copy never silently loses its open proposals.
  */
 export async function importSkillIntoDeck(
   deps: { db: DatabaseManager; playbookManager: PlaybookManager },
@@ -613,33 +632,74 @@ export async function importSkillIntoDeck(
   });
 
   const importedVersionIds: string[] = [];
+  const importedPatchIds: string[] = [];
   let versionsRestored = 0;
+  let patchesRestored = 0;
+  let currentVersionId: string | null = null;
   if (state) {
-    const chronological = [...state.versions].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    for (const version of chronological) {
-      const existing = await deps.db.getPlaybookVersion(version.id);
-      const versionId = existing ? generateId() : version.id;
+    // Plan id remaps up front: ids already taken in this Deck (or planned
+    // for an earlier row in this same import) get fresh ids.
+    const versionIdByOriginal = new Map<string, string>();
+    const plannedVersionIds = new Set<string>();
+    for (const version of state.versions) {
+      if (versionIdByOriginal.has(version.id)) continue;
+      let candidate = version.id;
+      while (plannedVersionIds.has(candidate) || (await deps.db.getPlaybookVersion(candidate))) {
+        candidate = generateId();
+      }
+      plannedVersionIds.add(candidate);
+      versionIdByOriginal.set(version.id, candidate);
+    }
+    const patchIdByOriginal = new Map<string, string>();
+    const plannedPatchIds = new Set<string>();
+    for (const patch of state.patches) {
+      if (patchIdByOriginal.has(patch.id)) continue;
+      let candidate = patch.id;
+      while (plannedPatchIds.has(candidate) || (await deps.db.getPlaybookPatch(candidate))) {
+        candidate = `pp_${generateShortId()}`;
+      }
+      plannedPatchIds.add(candidate);
+      patchIdByOriginal.set(patch.id, candidate);
+    }
+
+    currentVersionId = state.currentVersionId
+      ? (versionIdByOriginal.get(state.currentVersionId) ?? null)
+      : null;
+
+    // Exported versions are newest-first. Inserting oldest-first (with the
+    // current version explicitly last) restores rowid order, so listing by
+    // (createdAt DESC, rowid DESC) recovers the original current version
+    // even when several versions share a timestamp.
+    const insertionOrder = [...state.versions].reverse();
+    if (state.currentVersionId) {
+      const currentIndex = insertionOrder.findIndex((v) => v.id === state.currentVersionId);
+      if (currentIndex >= 0) {
+        const [current] = insertionOrder.splice(currentIndex, 1);
+        insertionOrder.push(current);
+      }
+    }
+    for (const version of insertionOrder) {
+      const versionId = versionIdByOriginal.get(version.id)!;
       await deps.db.createPlaybookVersion({
         id: versionId,
         playbookId: playbook.id,
         title: version.title,
         body: version.body,
         triggers: [...version.triggers],
-        patchId: version.patchId,
+        patchId: version.patchId
+          ? (patchIdByOriginal.get(version.patchId) ?? version.patchId)
+          : null,
         actor: version.actor,
         createdAt: version.createdAt,
       });
       importedVersionIds.push(versionId);
       versionsRestored += 1;
     }
-  }
 
-  let patchesRestored = 0;
-  if (state) {
     for (const patch of state.patches) {
-      if (await deps.db.getPlaybookPatch(patch.id)) continue;
+      const patchId = patchIdByOriginal.get(patch.id)!;
       await deps.db.createPlaybookPatch({
-        id: patch.id,
+        id: patchId,
         kind: patch.kind,
         playbookId: playbook.id,
         opsJson: patch.opsJson,
@@ -648,8 +708,14 @@ export async function importSkillIntoDeck(
         sourceRef: patch.sourceRef,
         evidenceJson: patch.evidenceJson,
         conflictsJson: patch.conflictsJson,
+        // Restore the recorded base, remapped to the restored version;
+        // a base outside the exported history cannot be honoured.
+        baseVersionId: patch.baseVersionId
+          ? (versionIdByOriginal.get(patch.baseVersionId) ?? null)
+          : null,
         createdAt: patch.createdAt,
       });
+      importedPatchIds.push(patchId);
       patchesRestored += 1;
     }
   }
@@ -666,5 +732,7 @@ export async function importSkillIntoDeck(
     versionsRestored,
     patchesRestored,
     importedVersionIds,
+    importedPatchIds,
+    currentVersionId,
   };
 }

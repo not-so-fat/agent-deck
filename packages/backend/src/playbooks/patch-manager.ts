@@ -316,6 +316,18 @@ export class PatchManager {
       validated.playbook_id,
     );
 
+    // Record the version this proposal was authored against (the latest
+    // snapshot, when it still matches the live playbook) so skill export
+    // does not rebind the patch to whatever version is current at export.
+    const latestVersion = (await this.db.listPlaybookVersions(validated.playbook_id))[0];
+    const baseVersionId =
+      latestVersion &&
+      latestVersion.title === playbook.title &&
+      latestVersion.body === playbook.body &&
+      JSON.stringify(latestVersion.triggers) === JSON.stringify(playbook.triggers)
+        ? latestVersion.id
+        : null;
+
     const patch = await this.db.createPlaybookPatch({
       id: this.newPatchId(),
       kind: validated.kind,
@@ -326,6 +338,7 @@ export class PatchManager {
       sourceRef,
       evidenceJson: validated.evidence ? JSON.stringify(validated.evidence) : null,
       conflictsJson: conflicts.length > 0 ? JSON.stringify(conflicts) : null,
+      baseVersionId,
     });
 
     const superseded = await this.applySupersedes(toSupersede, patch.id);
