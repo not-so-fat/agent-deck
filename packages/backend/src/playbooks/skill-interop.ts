@@ -604,7 +604,10 @@ export type SkillImportResult = {
  * re-importing into the source Deck, where the playbook itself is suffixed)
  * the restored row gets a fresh id and every reference to it — version
  * patchIds, patch baseVersionId, currentVersionId — is remapped to match,
- * so the imported copy never silently loses its open proposals.
+ * so the imported copy never silently loses its open proposals. Triggers
+ * carried by Deck state are restored exactly as stored (legacy
+ * case-duplicates/padded entries included); triggers from a plain import
+ * (description-derived) are normalized as on create.
  */
 export async function importSkillIntoDeck(
   deps: { db: DatabaseManager; playbookManager: PlaybookManager },
@@ -627,6 +630,9 @@ export async function importSkillIntoDeck(
     title: parsed.title,
     body: parsed.body,
     triggers: parsed.triggers,
+    // State-backed triggers are the stored list, restored exactly (legacy
+    // case-duplicates/padding included); only plain imports normalize.
+    preserveExactTriggers: state !== null,
     exec: state?.exec,
     skill: state?.skill,
   });

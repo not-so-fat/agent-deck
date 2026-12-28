@@ -92,13 +92,17 @@ export class PlaybookManager {
    * (still deduped and length-checked) so an export → import round-trip loses
    * nothing, and resolves id/title collisions by suffixing instead of failing
    * — imports are explicit, for review, and may land in a Deck that already
-   * holds the original.
+   * holds the original. With `preserveExactTriggers`, triggers are stored
+   * exactly as given (no trim/collapse/case-dedupe/length check): that is the
+   * state-backed restore path, where the exported list is the stored list,
+   * which may hold legacy entries normalization would collapse or reject.
    */
   async createImportedPlaybook(input: {
     id?: string;
     title: string;
     body?: string;
     triggers?: string[];
+    preserveExactTriggers?: boolean;
     exec?: string;
     skill?: string;
     dependsOnCredentialIds?: string[];
@@ -108,7 +112,9 @@ export class PlaybookManager {
     if (!title) {
       throw new Error('Title is required');
     }
-    const triggers = normalizeTriggers(input.triggers ?? [], { maxCount: null });
+    const triggers = input.preserveExactTriggers
+      ? [...(input.triggers ?? [])]
+      : normalizeTriggers(input.triggers ?? [], { maxCount: null });
 
     const existing = await this.db.getAllPlaybooks();
     const takenIds = new Set(existing.map((playbook) => playbook.id));

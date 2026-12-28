@@ -37,7 +37,11 @@ links or timestamps into frontmatter.
   description falls back to a title-based “use when …” sentence) or long
   (more triggers than fit in 1024 chars: leading triggers are shown, the
   rest summarised as “and N more” — the state block still carries all of
-  them, punctuation included).
+  them, punctuation included). A state-backed import restores that list
+  exactly as stored — legacy entries that create-time normalization would
+  trim, collapse, or case-dedupe (e.g. `Review PR` alongside `review pr`)
+  survive the round-trip; only plain (description-derived) imports are
+  normalized.
 
 ### Review state
 
@@ -117,9 +121,9 @@ expected instructions load. Record the result in the PR.
 
 - Local full suite: `npm test` (root `package.json` test script) exits 0,
   including `packages/backend/src/playbooks/skill-interop.test.ts`
-  (10 tests). Run at the current head before merge; targeted confirmation:
+  (11 tests). Run at the current head before merge; targeted confirmation:
   `npm --workspace packages/backend exec -- vitest run src/playbooks/skill-interop.test.ts`
-  reports 10 passed.
+  reports 11 passed.
 - Red-first regeneration for the round-1 criteria: the issue base
   (`ae4541f`) has no `skill-interop` module, so a plain base checkout
   stops at a missing-module import error with zero tests executed. To get
@@ -136,3 +140,8 @@ expected instructions load. Record the result in the PR.
   non-test files) and failed on their specific assertions (leading blank
   line dropped, current version mis-recovered on timestamp ties, patch
   rebased to the current version, colliding re-import losing its patch).
+  The exact-trigger regression test was run against the pre-fix
+  implementation and failed on its own assertion (`expected
+  [ 'Review PR', 'padded trigger' ] to deeply equal
+  [ 'Review PR', 'review pr', '  padded   trigger  ' ]`), then passed
+  at the fixed head.
