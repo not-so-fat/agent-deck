@@ -1,0 +1,121 @@
+name: tack-install (macOS)
+
+# The macOS clean install of the packed public artifact
+# (tests/tack-install.sh), split out of ci.yml (NOT-1776).
+#
+# Kept out of ci.yml and release.yml on purpose: no required CI job and no
+# release job needs this one, so a self-hosted Mac that is queued or offline
+# cannot block merges here or releases — release.yml runs only from v* tags
+# and never waits for this workflow. Until this repo's runner
+# (not-so-fats-macbook-pro, registered separately) is online, jobs here stay
+# queued; that is expected, not a failure. This runs on the maintainer's own
+# Mac (self-hosted runner, unprivileged job) instead of a hosted macOS leg.
+# It reports its own check on every main push and every same-repo pull
+# request, preserving ci.yml's event coverage, draft exclusion and
+# docs-only `changes` filter below.
+#
+# Public-repo assumption: this repository is public, so fork code must never
+# run on the self-hosted Mac. The same-repo guard on the tack-install job
+# skips fork pull requests; that alone does not stop a fork that edits this
+# workflow file itself, so this also assumes the repository setting
+# "Require approval for all external contributors" (maintainer approval
+# before pull_request workflows run for first-time/external contributors)
+# stays enabled. Job permissions stay contents: read with no persisted
+# credentials either way.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
+
+permissions:
+  contents: read
+
+# Workflow-specific: a new PR commit cancels stale PR work for this
+# workflow only; non-PR runs fall back to their unique run_id.
+concurrency:
+  group: tack-install-macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # Same cheap change classification as ci.yml, kept here so this
+  # independent workflow preserves the docs-only skip: docs-only PRs skip
+  # the Mac job instead of queueing a self-hosted runner for them. Pushes
+  # to main, oversized PRs and any classifier failure run the Mac job.
+  changes:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$EVENT_NAME" = pull_request ]; then
+            files="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')"
+            count="$(printf '%s\n' "$files" | grep -c . || true)"
+            # The files API caps at 3000 entries; past that, assume code.
+            if [ "$count" -gt 0 ] && [ "$count" -lt 3000 ]; then
+              code=false
+              while IFS= read -r f; do
+                case "$f" in
+                  docs/*)
+                    if git grep -q -F -e "$(basename "$f")" -- packages apps scripts ':!*.md'; then
+                      echo "$f is referenced by code or tests"; code=true; break
+                    fi ;;
+                  *) echo "$f is not docs-only"; code=true; break ;;
+                esac
+              done <<< "$files"
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  tack-install:
+    # NOT-1643: anonymous install of the packed public artifact — empty
+    # HOME/npmrc/cache, registry.npmjs.org only, loopback-only listeners.
+    # Draft PRs and docs-only PRs skip via the `changes` filter above;
+    # fork PRs skip via the same-repo guard (see header assumption).
+    needs: changes
+    if: >-
+      !cancelled() && github.event.pull_request.draft != true &&
+      needs.changes.outputs.code != 'false' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 22.x
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Anonymous packed-artifact install (Tack gate)
+        run: bash tests/tack-install.sh
