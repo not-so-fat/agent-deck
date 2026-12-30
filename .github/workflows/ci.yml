@@ -124,7 +124,11 @@ jobs:
   tack-install:
     # NOT-1643: anonymous install of the packed public artifact — empty
     # HOME/npmrc/cache, registry.npmjs.org only, loopback-only listeners.
-    # Runs on Ubuntu 24.04 and macOS (the Tack install targets).
+    # Runs on Ubuntu 24.04 here (the Tack install target). The macOS leg
+    # lives in tack-install-macos.yml on the maintainer's self-hosted Mac:
+    # kept out of this workflow so no required check here waits on a
+    # self-hosted runner that may be queued or offline, and releases
+    # (release.yml, tag-triggered) never wait for it either.
     needs: changes
     if: >-
       !cancelled() && github.event.pull_request.draft != true &&
@@ -134,7 +138,7 @@ jobs:
       matrix:
         # Pinned: acceptance requires Ubuntu 24.04 specifically (NOT-1643);
         # ubuntu-latest can move to another release.
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
