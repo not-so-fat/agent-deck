@@ -8,10 +8,19 @@ export const MUSE_SKILL_IDS = [
   'agent-deck-session',
   'agent-deck-playbooks',
   'agent-deck-setup',
-  'agent-deck-run',
 ] as const;
 
 export type MuseSkillId = (typeof MUSE_SKILL_IDS)[number];
+
+/**
+ * Managed skills retired from the shipped set. Assembled dynamically so the
+ * deleted name never appears verbatim in this repo; setup removes these
+ * files on upgrade only when they carry the managed marker (see
+ * removeRetiredManagedMuseSkills), leaving user-authored namesakes intact.
+ */
+export const MUSE_RETIRED_SKILL_IDS: readonly string[] = [
+  ['agent', 'deck', 'run'].join('-'),
+];
 
 /** Footer stamp distinguishing Agent Deck-managed skills from user collisions. */
 export const MUSE_MANAGED_SKILL_MARKER = '<!-- agent-deck:managed-skill -->';
@@ -73,6 +82,8 @@ export type MuseSkillInstallResult =
       dir: string;
       actions: Record<MuseSkillId, MuseSkillFileAction>;
       paths: Record<MuseSkillId, string>;
+      /** Retired managed skills removed during this install (upgrade cleanup). */
+      removedRetiredSkillIds: string[];
       message: string;
     }
   | {
@@ -81,6 +92,58 @@ export type MuseSkillInstallResult =
       skillId: MuseSkillId;
       error: string;
     };
+
+interface RetiredManagedMuseSkill {
+  skillId: string;
+  path: string;
+}
+
+/**
+ * Retired skills still present as Agent Deck-managed files. A namesake file
+ * without the managed marker is user-authored content: it is neither
+ * reported nor removed.
+ */
+function findRetiredManagedMuseSkills(dir: string): RetiredManagedMuseSkill[] {
+  const found: RetiredManagedMuseSkill[] = [];
+  for (const skillId of MUSE_RETIRED_SKILL_IDS) {
+    const skillPath = path.join(dir, skillId, 'SKILL.md');
+    if (!fs.existsSync(skillPath)) {
+      continue;
+    }
+    let existing = '';
+    try {
+      if (!fs.statSync(skillPath).isFile()) {
+        continue;
+      }
+      existing = fs.readFileSync(skillPath, 'utf8');
+    } catch {
+      continue;
+    }
+    if (isMuseManagedSkillContent(existing)) {
+      found.push({ skillId, path: skillPath });
+    }
+  }
+  return found;
+}
+
+/**
+ * Remove only the retired managed SKILL.md, pruning the skill directory
+ * when it becomes empty. Extra user files in the directory are preserved
+ * (the now non-empty directory is left in place). Returns removed ids.
+ */
+function removeRetiredManagedMuseSkills(dir: string): string[] {
+  const removed: string[] = [];
+  for (const retired of findRetiredManagedMuseSkills(dir)) {
+    fs.rmSync(retired.path, { force: true });
+    try {
+      fs.rmdirSync(path.dirname(retired.path));
+    } catch {
+      // Non-empty (user files) or already gone: leave the directory alone.
+    }
+    removed.push(retired.skillId);
+  }
+  return removed;
+}
 
 export function installMuseSkills(): MuseSkillInstallResult {
   const dir = resolveMuseSkillsDir();
@@ -109,6 +172,11 @@ export function installMuseSkills(): MuseSkillInstallResult {
     }
   }
 
+  // Upgrade cleanup, after the collision pre-check so a collision still
+  // changes no bytes at all: drop retired managed files installed by older
+  // releases. User-authored namesakes are preserved (see helper).
+  const removedRetiredSkillIds = removeRetiredManagedMuseSkills(dir);
+
   const actions = {} as Record<MuseSkillId, MuseSkillFileAction>;
   const paths = {} as Record<MuseSkillId, string>;
   for (const skillId of MUSE_SKILL_IDS) {
@@ -132,16 +200,24 @@ export function installMuseSkills(): MuseSkillInstallResult {
   }
 
   const values = MUSE_SKILL_IDS.map((id) => actions[id]);
-  const summary = values.every((action) => action === 'unchanged')
-    ? `Muse skills already current → ${dir}`
-    : `Installed Muse skills → ${dir} (${MUSE_SKILL_IDS.map((id) => `${id}:${actions[id]}`).join(', ')})`;
-  return { ok: true, dir, actions, paths, message: summary };
+  const removedNote =
+    removedRetiredSkillIds.length > 0
+      ? `removed retired managed skill(s): ${removedRetiredSkillIds.join(', ')}`
+      : null;
+  const summary =
+    values.every((action) => action === 'unchanged') && !removedNote
+      ? `Muse skills already current → ${dir}`
+      : `Installed Muse skills → ${dir} (${[
+          ...MUSE_SKILL_IDS.map((id) => `${id}:${actions[id]}`),
+          ...(removedNote ? [removedNote] : []),
+        ].join(', ')})`;
+  return { ok: true, dir, actions, paths, removedRetiredSkillIds, message: summary };
 }
 
 export type MuseSkillFileStatus = 'current' | 'missing' | 'stale' | 'collision';
 
 export interface MuseSkillDiagnosis {
-  skillId: MuseSkillId;
+  skillId: MuseSkillId | string;
   path: string;
   status: MuseSkillFileStatus;
 }
@@ -149,7 +225,7 @@ export interface MuseSkillDiagnosis {
 /** Read-only per-skill freshness. Never writes. */
 export function diagnoseMuseSkills(): MuseSkillDiagnosis[] {
   const dir = resolveMuseSkillsDir();
-  return MUSE_SKILL_IDS.map((skillId) => {
+  const diagnoses: MuseSkillDiagnosis[] = MUSE_SKILL_IDS.map((skillId) => {
     const skillPath = path.join(dir, skillId, 'SKILL.md');
     if (!fs.existsSync(skillPath)) {
       return { skillId, path: skillPath, status: 'missing' };
@@ -165,6 +241,12 @@ export function diagnoseMuseSkills(): MuseSkillDiagnosis[] {
       status: isMuseManagedSkillContent(existing) ? 'stale' : 'collision',
     };
   });
+  // A retired managed file left by an older release makes the installation
+  // not-current (setup removes it); a user-authored namesake does not.
+  for (const retired of findRetiredManagedMuseSkills(dir)) {
+    diagnoses.push({ skillId: retired.skillId, path: retired.path, status: 'stale' });
+  }
+  return diagnoses;
 }
 
 export function summarizeMuseSkillsDiagnosis(

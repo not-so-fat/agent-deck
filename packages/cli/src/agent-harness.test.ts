@@ -322,7 +322,7 @@ describe('agent-harness templates', () => {
   });
 });
 
-describe('NOT-425 delegating to another session', () => {
+describe('NOT-1850 setup harness carries no delegation guidance', () => {
   const texts = (): Array<[string, string]> => [
     ['cursor/global', buildCursorHarnessFile('global')],
     ['cursor/project', buildCursorHarnessFile('project')],
@@ -330,64 +330,78 @@ describe('NOT-425 delegating to another session', () => {
     ['claude/project', buildClaudeHarnessBlock('project')],
     ['codex/global', buildCodexHarnessBlock('global')],
     ['codex/project', buildCodexHarnessBlock('project')],
+    ['muse/global', buildMuseHarnessBlock('global')],
     ['muse/project', buildMuseHarnessBlock('project')],
   ];
 
-  function delegationParagraph(text: string): string {
-    const start = text.indexOf('**Delegating to another session:**');
-    expect(start).toBeGreaterThanOrEqual(0);
-    const end = text.indexOf('\n\n', start);
-    return text.slice(start, end === -1 ? undefined : end);
+  const OLD_DELEGATION_BLOCK = [
+    '**Delegating to another session:** Use your launcher\'s fleet workflow. See docs/DELEGATION.md.',
+    'The orchestrator must not choose the deck.',
+    'For corrections from a delegated run, see the corrections block in the run skill.',
+  ].join('\n');
+
+  function expectNoDelegationGuidance(text: string, label: string) {
+    expect(text, label).not.toMatch(/delegat/i);
+    expect(text, label).not.toContain('Delegating to another session');
+    expect(text, label).not.toContain("launcher's fleet workflow");
+    expect(text, label).not.toContain('must not choose the deck');
+    expect(text, label).not.toContain('docs/DELEGATION.md');
   }
 
-  it('points to the launcher with the safety defaults in global and project scope (NOT-540)', () => {
+  function expectUnrelatedGuidanceIntact(text: string, label: string) {
+    expect(text, label).toContain('get_session_context');
+    expect(text, label).toContain('**Deck admin (create/edit deck):**');
+    expect(text, label).toContain('**Playbooks — runtime discovery');
+    expect(text, label).toContain('When the user corrects your output');
+    expect(text, label).toContain('propose_playbook_patch');
+  }
+
+  it('fresh blocks for every client and scope contain no delegation guidance', () => {
     for (const [label, text] of texts()) {
-      const paragraph = delegationParagraph(text);
-      expect(paragraph, label).toContain("launcher's fleet workflow");
-      expect(paragraph, label).toContain('must not choose the deck');
-      expect(paragraph, label).toContain('skills/agent-deck-run/SKILL.md');
-      expect(paragraph, label).toContain('docs/DELEGATION.md');
+      expectNoDelegationGuidance(text, label);
+      expect(text, label).not.toMatch(/Corrections from a .* run/i);
+      expectUnrelatedGuidanceIntact(text, label);
     }
   });
 
-  it('keeps the paragraph short with no copied protocol step list', () => {
-    for (const [label, text] of texts()) {
-      const paragraph = delegationParagraph(text);
-      const lines = paragraph.split('\n').filter((line) => line.trim().length > 0);
-      expect(lines.length, `${label} paragraph line count`).toBeLessThanOrEqual(6);
-      expect(paragraph, label).not.toMatch(/^\d+\.\s/m);
-    }
-  });
-});
-
-describe('NOT-426 corrections from a delegated run', () => {
-  const texts = (): Array<[string, string]> => [
-    ['cursor/global', buildCursorHarnessFile('global')],
-    ['cursor/project', buildCursorHarnessFile('project')],
-    ['claude/global', buildClaudeHarnessBlock('global')],
-    ['claude/project', buildClaudeHarnessBlock('project')],
-    ['codex/global', buildCodexHarnessBlock('global')],
-    ['codex/project', buildCodexHarnessBlock('project')],
-    ['muse/project', buildMuseHarnessBlock('project')],
-  ];
-
-  it('links to the skill correction block in one sentence', () => {
-    for (const [label, text] of texts()) {
-      expect(text, label).toContain('Corrections from a delegated run');
-      expect(text, label).toContain('skills/agent-deck-run/SKILL.md');
-    }
+  it('refreshed claude/codex blocks drop delegation guidance and keep user notes', () => {
+    const existing = [
+      '# My notes',
+      '',
+      HARNESS_MARKER_START,
+      '## Agent Deck',
+      '',
+      OLD_DELEGATION_BLOCK,
+      HARNESS_MARKER_END,
+      '',
+      '# More notes',
+    ].join('\n');
+    const { content, changed } = mergeClaudeHarness(existing, buildClaudeHarnessBlock('global'));
+    expect(changed).toBe(true);
+    expectNoDelegationGuidance(content, 'claude refreshed');
+    expectUnrelatedGuidanceIntact(content, 'claude refreshed');
+    expect(content).toContain('# My notes');
+    expect(content).toContain('# More notes');
   });
 
-  it('mentions the delegated run on exactly one line (pointer only, block not copied)', () => {
-    for (const [label, text] of texts()) {
-      const hits = text.split('\n').filter((line) => /delegated run/i.test(line));
-      expect(hits.length, label).toBe(1);
-      expect(hits[0], label).toContain('Corrections from a delegated run');
-      // Pointer only: evidence fields and ops stay in the skill file.
-      expect(hits[0], label).not.toContain('user_feedback_excerpt');
-      expect(hits[0], label).not.toContain('signal_only');
-      expect(hits[0], label).not.toContain('runId');
-    }
+  it('refreshed cursor blocks drop delegation guidance and keep user notes', () => {
+    const existing = [
+      '---',
+      'description: custom',
+      'alwaysApply: true',
+      '---',
+      '',
+      HARNESS_MARKER_START,
+      '# Agent Deck',
+      '',
+      OLD_DELEGATION_BLOCK,
+      HARNESS_MARKER_END,
+      '',
+    ].join('\n');
+    const { content } = mergeCursorHarnessFile(existing, buildCursorHarnessInner('global'));
+    expectNoDelegationGuidance(content, 'cursor refreshed');
+    expectUnrelatedGuidanceIntact(content, 'cursor refreshed');
+    expect(content).toContain('description: custom');
   });
 });
 
@@ -1118,7 +1132,7 @@ describe('NOT-388 muse global skills diagnosis', () => {
     expect(fs.readFileSync(stalePath, 'utf8')).toContain('# stale');
   });
 
-  it('reports current only when all four managed skills are present and current', () => {
+  it('reports current only when all managed skills are present and current', () => {
     useTmpXdg();
     expect(installAgentHarness('muse', 'global').installed).toBe(true);
     expect(diagnoseHarness('muse', 'global').status).toBe('current');

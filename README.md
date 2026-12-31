@@ -10,7 +10,7 @@ Keep the way you work consistent across coding agents and workspaces. Agent Deck
 
 [Watch the 100-second overview](https://www.youtube.com/watch?v=DVC70PgMY80) — one playbook across agents and workspaces.
 
-[Why](#why) · [Quick Start](#quick-start) · [How learning works](#how-learning-works) · [Delegate](#delegate-to-another-agent) · [Everyday commands](#everyday-commands) · [Docs](#documentation)
+[Why](#why) · [Quick Start](#quick-start) · [How learning works](#how-learning-works) · [Everyday commands](#everyday-commands) · [Docs](#documentation)
 
 > **Bringing a friend (or starting cold)?** Follow the [one-page friend path](docs/FRIEND_PATH.md): cold machine → first deck switch.
 
@@ -62,20 +62,16 @@ When you correct a playbook-driven result, Agent Deck turns the lesson into a re
 
 Agents discover the bound deck’s triggers at runtime and fetch matching playbooks. Accepted edits require no stub refresh.
 
-## Delegate to another agent
-
-Use your launcher to delegate work and follow its progress. See [session access](ARCHITECTURE.md#owns).
-
 ## Install as an agent plugin
 
-The repo root is one plugin: one `skills/` folder (`agent-deck-session`, `agent-deck-playbooks`, `agent-deck-setup`, `agent-deck-run`), described by a manifest per client. The Codex, Claude, and Cursor manifests declare no MCP server (skills and guidance only); the connection is plain host MCP config written by `agent-deck setup` (global fallback) and `agent-deck use` (per-folder entry).
+The repo root is one plugin: one `skills/` folder (`agent-deck-session`, `agent-deck-playbooks`, `agent-deck-setup`), described by a manifest per client. The Codex, Claude, and Cursor manifests declare no MCP server (skills and guidance only); the connection is plain host MCP config written by `agent-deck setup` (global fallback) and `agent-deck use` (per-folder entry).
 
 | Client | Install | Manifest |
 | --- | --- | --- |
 | Claude Code | `/plugin marketplace add not-so-fat/agent-deck`, then `/plugin install agent-deck@agent-deck` | `.claude-plugin/plugin.json` + `marketplace.json` |
 | Cursor | add `not-so-fat/agent-deck` as a plugin marketplace and install **agent-deck** | `.cursor-plugin/plugin.json` + `marketplace.json` |
 | Codex | `codex plugin marketplace add not-so-fat/agent-deck`, then `codex plugin add agent-deck@agent-deck` | `.codex-plugin/plugin.json` (Codex reads the marketplace from `.claude-plugin/marketplace.json`) |
-| muse | `agent-deck setup --client muse` (installs the four skills into `~/.config/muse/skills/`), or `muse plugins install <clone path>` (muse imports `.claude-plugin/plugin.json`) | `.claude-plugin/plugin.json` |
+| muse | `agent-deck setup --client muse` (installs the three skills into `~/.config/muse/skills/`), or `muse plugins install <clone path>` (muse imports `.claude-plugin/plugin.json`) | `.claude-plugin/plugin.json` |
 
 Skills are never copied by hand: the muse copies come from root `skills/` via `scripts/copy-muse-skills.mjs` at build time and `agent-deck setup --client muse` at install time.
 
@@ -101,7 +97,7 @@ codex plugin list --marketplace agent-deck --json
 ### Cursor: setup and a test task
 
 1. Install agent-deck and start it (Quick Start above): `npx @agent-deck/cli@latest install`, `agent-deck start --daemon`, then `agent-deck doctor`.
-2. Install the **agent-deck** plugin from the Cursor Marketplace (or, for local testing, copy this repo to `~/.cursor/plugins/local/agent-deck` and run **Developer: Reload Window**). The plugin adds the four skills and declares no MCP server — Cursor connects over plain HTTP MCP (global fallback from `agent-deck setup --client cursor`, per-folder entry from `agent-deck use <deck>`), with no `agent-deck` CLI on `PATH`; the plugin stores no secrets.
+2. Install the **agent-deck** plugin from the Cursor Marketplace (or, for local testing, copy this repo to `~/.cursor/plugins/local/agent-deck` and run **Developer: Reload Window**). The plugin adds the three skills and declares no MCP server — Cursor connects over plain HTTP MCP (global fallback from `agent-deck setup --client cursor`, per-folder entry from `agent-deck use <deck>`), with no `agent-deck` CLI on `PATH`; the plugin stores no secrets.
 3. Create a deck in the dashboard (`agent-deck open`), then reload Cursor. Per-folder pins are not needed for the connection: sessions without a pin bind to your default deck (`agent-deck default <deck>` sets it); if you already have a pin, it stays valid and keeps precedence. If you already have a project `agent-deck` entry, it needs enabling in Cursor Settings (Tools & MCP). See [folder pins](docs/MONOREPO_SCOPE.md#folder-pins).
 4. **Test task:** open that folder and ask the agent: *"Use the agent-deck-setup skill to check my Agent Deck setup and tell me what is missing."* Expected: it runs read-only checks (`agent-deck --version`, `agent-deck status`, `agent-deck deck list`) and reports the result.
 

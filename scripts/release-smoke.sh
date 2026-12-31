@@ -42,11 +42,16 @@ for required in managed/paths.js managed/activate.js managed/updater.js managed/
     fail "dist/$required missing from CLI build (managed install)"
   fi
 done
-for skill in agent-deck-session agent-deck-playbooks agent-deck-setup agent-deck-run; do
+for skill in agent-deck-session agent-deck-playbooks agent-deck-setup; do
   if [[ ! -f "$CLI_DIST/muse-skills/$skill/SKILL.md" ]]; then
     fail "dist/muse-skills/$skill/SKILL.md missing from CLI build (run npm run build)"
   fi
 done
+# Exact inventory: no stale skill from a prior build may survive in dist.
+DIST_SKILL_COUNT="$(find "$CLI_DIST/muse-skills" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+if [[ "$DIST_SKILL_COUNT" != "3" ]]; then
+  fail "dist/muse-skills must contain exactly the three current skills (found $DIST_SKILL_COUNT; stale artifacts must be cleared by the build)"
+fi
 pass "CLI dist contains statusline + setup + managed install modules + muse skills"
 
 # --- 2. npm pack fidelity ---
@@ -65,7 +70,7 @@ PKG_ROOT="$PACK_DIR/package"
 pass "npm pack includes statusline-setup.js"
 
 # --- 2b. Packed tarball ships Muse skills byte-identical to canonical sources ---
-for skill in agent-deck-session agent-deck-playbooks agent-deck-setup agent-deck-run; do
+for skill in agent-deck-session agent-deck-playbooks agent-deck-setup; do
   PACKED_SKILL="$PKG_ROOT/dist/muse-skills/$skill/SKILL.md"
   CANONICAL_SKILL="$ROOT_DIR/skills/$skill/SKILL.md"
   [[ -f "$PACKED_SKILL" ]] || fail "packed tarball missing dist/muse-skills/$skill/SKILL.md"
@@ -73,6 +78,11 @@ for skill in agent-deck-session agent-deck-playbooks agent-deck-setup agent-deck
     fail "packed dist/muse-skills/$skill/SKILL.md differs from canonical skills/$skill/SKILL.md"
   fi
 done
+# Exact inventory in the packed tarball too: only the three current skills.
+PACKED_SKILL_COUNT="$(find "$PKG_ROOT/dist/muse-skills" -name SKILL.md -type f | wc -l | tr -d ' ')"
+if [[ "$PACKED_SKILL_COUNT" != "3" ]]; then
+  fail "packed tarball must ship exactly three muse skills (found $PACKED_SKILL_COUNT)"
+fi
 pass "packed tarball muse skills match canonical sources"
 
 # --- 3. setup --client claude in clean HOME (built dist = tarball payload) ---
@@ -224,7 +234,7 @@ if grep -q 'mcp-launch' "$MUSE_SETTINGS"; then
 fi
 pass "Muse settings wire the HTTP agent-deck entry with the standing-admin header (no mcp-launch)"
 
-for skill in agent-deck-session agent-deck-playbooks agent-deck-setup agent-deck-run; do
+for skill in agent-deck-session agent-deck-playbooks agent-deck-setup; do
   SKILL_PATH="$SMOKE_HOME/.config/muse/skills/$skill/SKILL.md"
   [[ -f "$SKILL_PATH" ]] || fail "Muse skill missing: $SKILL_PATH"
   if ! grep -q "name: $skill" "$SKILL_PATH"; then
