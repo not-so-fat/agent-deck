@@ -7,7 +7,7 @@
 
 Agent Deck exposes **tools** (MCP). Your agent’s **control plane** (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`) teaches *how* to use them. Setup treats the harness as a **required install step** alongside host MCP configuration where applicable. For Codex, setup writes the global headerless HTTP fallback and merges the harness; the plugin supplies skills, not transport. Agent Deck can run without the harness, but the intended workflow always installs it.
 
-Use the launcher for delegation. See [Deck responsibility now](./RESPONSIBILITY.md).
+Use the launcher for delegation. See [Architecture](../ARCHITECTURE.md).
 
 ---
 

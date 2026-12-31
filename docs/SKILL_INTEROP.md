@@ -2,13 +2,13 @@
 
 Deck playbooks can be imported from, and exported to, a plain
 [Agent Skills](https://agentskills.io/specification) folder — one folder that
-Claude Code and Codex both load unchanged. Deck owns edits, versions and
-patch review; a skill folder is a portable snapshot, not a live mirror (there
+Claude Code and Codex both load unchanged. See [Architecture](../ARCHITECTURE.md#owns) for playbook review.
+A skill folder is a portable snapshot, not a live mirror (there
 is no automatic syncing in either direction).
 
 The reusable logic lives in
 `packages/backend/src/playbooks/skill-interop.ts` and is published as
-`@agent-deck/backend/playbooks/skill-interop`. Other projects (e.g. Tack)
+`@agent-deck/backend/playbooks/skill-interop`. Other projects
 should depend on that entry point instead of keeping a private copy of the
 parser/discovery helpers (`parseSkillMarkdown`, `findSkillFiles`,
 `parseSkillFile`).

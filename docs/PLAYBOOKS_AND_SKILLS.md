@@ -2,7 +2,7 @@
 
 **Audience:** Product, implementers, and agents extending Agent Deck  
 **Status:** Current design guidance
-**Related:** [architecture](./ARCHITECTURE.md#decks-and-cards), [examples/playbooks/](./examples/playbooks/)
+**Related:** [architecture](../ARCHITECTURE.md#owns), [examples/playbooks/](./examples/playbooks/)
 
 Agent Deck **playbooks** and Cursor **skills** overlap in surface area (both can hold markdown instructions) but solve different problems. This doc explains when to use each and how they fit together so we do not duplicate content blindly or collapse two systems into one by accident.
 
@@ -184,7 +184,7 @@ When adding features, preserve the distinction: **skills = behavior in repo; pla
 
 ## Related docs
 
-- [Architecture](./ARCHITECTURE.md) — decks and cards
+- [Architecture](../ARCHITECTURE.md) — decks and cards
 - [MONOREPO_SCOPE.md](./MONOREPO_SCOPE.md) — playbooks are cards, not repo paths
 - [examples/playbooks/](./examples/playbooks/) — sample content for registration
   - [user-path-integration-smoke.md](./examples/playbooks/user-path-integration-smoke.md) — **generic** pre-release user-path gate (any project)

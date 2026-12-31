@@ -1,7 +1,7 @@
 # Testing map (FE / BE / MCP / CLI)
 
 **Status:** Living map — fill **Integration scenarios** with product owner input  
-**Related:** [DEVELOPMENT.md](./DEVELOPMENT.md), [Architecture](./ARCHITECTURE.md), playbook [user-path-integration-smoke.md](./examples/playbooks/user-path-integration-smoke.md)
+**Related:** [DEVELOPMENT.md](./DEVELOPMENT.md), [Architecture](../ARCHITECTURE.md), playbook [user-path-integration-smoke.md](./examples/playbooks/user-path-integration-smoke.md)
 
 Use this map to find the test layer and the isolation controls. The 1.3.0 gap list below records the coverage assessment at that release.
 
