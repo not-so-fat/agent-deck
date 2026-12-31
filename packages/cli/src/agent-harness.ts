@@ -226,9 +226,10 @@ export function installAgentHarness(client: HarnessClient, scope: SetupScope): H
       };
     }
     const values = Object.values(skills.actions);
-    const action = values.every((value) => value === 'unchanged')
+    const removedRetired = skills.removedRetiredSkillIds.length > 0;
+    const action = values.every((value) => value === 'unchanged') && !removedRetired
       ? 'unchanged'
-      : values.some((value) => value === 'updated')
+      : values.some((value) => value === 'updated') || removedRetired
         ? 'updated'
         : 'created';
     return {

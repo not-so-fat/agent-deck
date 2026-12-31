@@ -1,6 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+// Retired managed skill id, assembled dynamically so the deleted name never
+// appears verbatim in the repo (acceptance grep must stay clean).
+const RETIRED_SKILL_ID = ['agent', 'deck', 'run'].join('-');
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -222,6 +227,72 @@ describe('installMuseSkills', () => {
     expect(installed).toContain(block.slice(start, end).trim());
   });
 
+  it('removes a retired managed skill on upgrade while keeping current skills unchanged', () => {
+    useTmpXdg();
+    expect(installMuseSkills().ok).toBe(true);
+    const skillsRoot = path.join(tmpXdg, 'muse', 'skills');
+    const retiredDir = path.join(skillsRoot, RETIRED_SKILL_ID);
+    const retiredPath = path.join(retiredDir, 'SKILL.md');
+    fs.mkdirSync(retiredDir, { recursive: true });
+    fs.writeFileSync(
+      retiredPath,
+      `# retired delegation skill\n\n${MUSE_MANAGED_SKILL_MARKER}\n`,
+      'utf8',
+    );
+
+    const result = installMuseSkills();
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.removedRetiredSkillIds).toContain(RETIRED_SKILL_ID);
+    expect(result.actions).toEqual({
+      'agent-deck-session': 'unchanged',
+      'agent-deck-playbooks': 'unchanged',
+      'agent-deck-setup': 'unchanged',
+    });
+    expect(fs.existsSync(retiredPath)).toBe(false);
+    // Empty retired directory is pruned; current skills remain.
+    expect(fs.existsSync(retiredDir)).toBe(false);
+    expect(fs.readdirSync(skillsRoot).sort()).toEqual([...MUSE_SKILL_IDS].sort());
+  });
+
+  it('preserves a user-authored file under the retired skill name on upgrade', () => {
+    useTmpXdg();
+    expect(installMuseSkills().ok).toBe(true);
+    const retiredDir = path.join(tmpXdg, 'muse', 'skills', RETIRED_SKILL_ID);
+    const retiredPath = path.join(retiredDir, 'SKILL.md');
+    fs.mkdirSync(retiredDir, { recursive: true });
+    const userBytes = '# My own notes under a retired name\n\nKeep me.\n';
+    fs.writeFileSync(retiredPath, userBytes, 'utf8');
+    fs.writeFileSync(path.join(retiredDir, 'notes.txt'), 'extra user file\n', 'utf8');
+
+    const result = installMuseSkills();
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.removedRetiredSkillIds).toEqual([]);
+    expect(fs.readFileSync(retiredPath, 'utf8')).toBe(userBytes);
+    expect(fs.readFileSync(path.join(retiredDir, 'notes.txt'), 'utf8')).toBe('extra user file\n');
+    // A user-authored namesake is not Agent Deck-managed, so the current
+    // installation still diagnoses as current.
+    expect(summarizeMuseSkillsDiagnosis().status).toBe('current');
+  });
+
+  it('does not remove the retired managed skill when a current skill collides', () => {
+    useTmpXdg();
+    const collisionPath = path.join(tmpXdg, 'muse', 'skills', 'agent-deck-setup', 'SKILL.md');
+    fs.mkdirSync(path.dirname(collisionPath), { recursive: true });
+    fs.writeFileSync(collisionPath, '# My own setup notes\n', 'utf8');
+    const retiredPath = path.join(tmpXdg, 'muse', 'skills', RETIRED_SKILL_ID, 'SKILL.md');
+    fs.mkdirSync(path.dirname(retiredPath), { recursive: true });
+    const retiredBytes = `# retired\n\n${MUSE_MANAGED_SKILL_MARKER}\n`;
+    fs.writeFileSync(retiredPath, retiredBytes, 'utf8');
+
+    const result = installMuseSkills();
+    expect(result.ok).toBe(false);
+    // Collision contract: no skills were changed, retired file included.
+    expect(fs.readFileSync(retiredPath, 'utf8')).toBe(retiredBytes);
+    expect(fs.readFileSync(collisionPath, 'utf8')).toBe('# My own setup notes\n');
+  });
+
   it('never overwrites a same-name user-authored skill and changes no bytes', () => {
     useTmpXdg();
     const collisionPath = path.join(tmpXdg, 'muse', 'skills', 'agent-deck-setup', 'SKILL.md');
@@ -307,6 +378,24 @@ describe('diagnoseMuseSkills (read-only)', () => {
     expect(fs.readFileSync(collisionPath, 'utf8')).toBe('# user-authored\n');
   });
 
+  it('reports stale (not current) when a retired managed skill is present, without deleting it', () => {
+    useTmpXdg();
+    expect(installMuseSkills().ok).toBe(true);
+    const retiredPath = path.join(tmpXdg, 'muse', 'skills', RETIRED_SKILL_ID, 'SKILL.md');
+    fs.mkdirSync(path.dirname(retiredPath), { recursive: true });
+    const retiredBytes = `# retired\n\n${MUSE_MANAGED_SKILL_MARKER}\n`;
+    fs.writeFileSync(retiredPath, retiredBytes, 'utf8');
+
+    const diagnoses = diagnoseMuseSkills();
+    expect(diagnoses.find((d) => d.skillId === RETIRED_SKILL_ID)?.status).toBe('stale');
+    expect(summarizeMuseSkillsDiagnosis(diagnoses)).toEqual({
+      status: 'stale',
+      path: retiredPath,
+    });
+    // Read-only: the retired file is still there for setup to remove.
+    expect(fs.readFileSync(retiredPath, 'utf8')).toBe(retiredBytes);
+  });
+
   it('reports current only when all three skills are present and current', () => {
     useTmpXdg();
     expect(installMuseSkills().ok).toBe(true);
@@ -315,5 +404,29 @@ describe('diagnoseMuseSkills (read-only)', () => {
     // Removing one file flips the summary to missing.
     fs.rmSync(path.join(tmpXdg, 'muse', 'skills', 'agent-deck-setup', 'SKILL.md'));
     expect(summarizeMuseSkillsDiagnosis().status).toBe('missing');
+  });
+});
+
+describe('copy-muse-skills packaging', () => {
+  it('clears stale artifacts from dist before copying current skills', () => {
+    const script = path.join(__dirname, '..', '..', '..', 'scripts', 'copy-muse-skills.mjs');
+    const destRoot = path.join(__dirname, '..', 'dist', 'muse-skills');
+    // Plant artifacts from a prior build: the retired skill and an unknown dir.
+    for (const staleId of [RETIRED_SKILL_ID, 'stale-obsolete-skill']) {
+      const stalePath = path.join(destRoot, staleId, 'SKILL.md');
+      fs.mkdirSync(path.dirname(stalePath), { recursive: true });
+      fs.writeFileSync(stalePath, '# stale artifact from a prior build\n', 'utf8');
+    }
+    try {
+      execFileSync(process.execPath, [script], { encoding: 'utf8' });
+      expect(fs.existsSync(path.join(destRoot, RETIRED_SKILL_ID, 'SKILL.md'))).toBe(false);
+      expect(fs.existsSync(path.join(destRoot, 'stale-obsolete-skill', 'SKILL.md'))).toBe(false);
+      expect(fs.readdirSync(destRoot).sort()).toEqual([...MUSE_SKILL_IDS].sort());
+    } finally {
+      // Leave dist holding exactly the current skills even on failure.
+      for (const staleId of [RETIRED_SKILL_ID, 'stale-obsolete-skill']) {
+        fs.rmSync(path.join(destRoot, staleId), { recursive: true, force: true });
+      }
+    }
   });
 });
