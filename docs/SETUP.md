@@ -2,7 +2,7 @@
 
 Canonical install and environment reference. For OAuth / hosting / Slack confusion, start with **[OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md)**.
 
-For worker access, see [Deck responsibility now](./RESPONSIBILITY.md).
+For worker access, see [Architecture](../ARCHITECTURE.md).
 
 ## Prerequisites
 
@@ -185,7 +185,7 @@ Sensitive values use the same **OS secret store** as API keys (macOS Keychain by
 
 **API responses:** the dashboard sees `oauthHasToken` (boolean), not the bearer string. Collection warnings and OAuth status use that flag plus expiry.
 
-**Performance:** Keychain reads are typically **sub‑millisecond to a few ms** on macOS — negligible next to MCP network calls (tens–hundreds of ms). Tokens are resolved when opening an MCP connection (cached for that session); refresh hits Keychain only when a token expires. You should not notice this in normal use. See [ARCHITECTURE.md — Secret storage](./ARCHITECTURE.md#secret-storage) for implementation detail.
+**Performance:** Keychain reads are typically **sub‑millisecond to a few ms** on macOS — negligible next to MCP network calls (tens–hundreds of ms). Tokens are resolved when opening an MCP connection (cached for that session); refresh hits Keychain only when a token expires. You should not notice this in normal use. See [Architecture — Data and secrets](../ARCHITECTURE.md#data-and-secrets) for implementation detail.
 
 ### Ports
 
@@ -330,7 +330,7 @@ Open with `agent-deck start` (default) or `agent-deck open` after [Quick start](
 | **Deck fan** | Cards on the **editing deck** — drag from collection to link/unlink |
 | **My Decks** | Select which deck to edit; copy deck id (copy icon) |
 
-**Terminology ([Architecture](./ARCHITECTURE.md)):**
+**Terminology ([Architecture](../ARCHITECTURE.md)):**
 
 - **Editing deck** — dashboard UI only; does not change agent scope
 - **Bound deck** — the deck the session sees through its connection and any approved switch
@@ -386,7 +386,7 @@ npm run build
 | Guide | When to read |
 |-------|----------------|
 | [README.md](./README.md) | Doc index |
-| [Architecture](./ARCHITECTURE.md) | Shipped product & agent MCP |
+| [Architecture](../ARCHITECTURE.md) | Shipped product & agent MCP |
 | [OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md) | Slack, HTTPS, local vs hosted |
 | [DEVELOPMENT.md](./DEVELOPMENT.md) | Contributing |
 | [SLACK_OAUTH_APP.md](./SLACK_OAUTH_APP.md) | Shared Slack app |

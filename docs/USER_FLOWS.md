@@ -2,7 +2,7 @@
 
 **Status:** Living map · **Owner of:** the end-to-end journeys a user (or an agent acting for them) takes through Agent Deck · **Last aligned:** 2026-11-03
 
-This file answers one question: *what do people actually do with this product, start to finish?* Other docs own the details of each step ([Architecture](./ARCHITECTURE.md) for tools and behavior, [SETUP.md](./SETUP.md) for install and dashboard); this file owns the **sequence**, so a new contributor, an agent, or an evaluation tool can find the real workflows in one place. A playbook for maintaining it ("Maintaining user flows") is proposed for the builder deck and becomes the owner of the upkeep rules once accepted.
+This file answers one question: *what do people actually do with this product, start to finish?* Other docs own the details of each step ([Architecture](../ARCHITECTURE.md) for tools and behavior, [SETUP.md](./SETUP.md) for install and dashboard); this file owns the **sequence**, so a new contributor, an agent, or an evaluation tool can find the real workflows in one place. A playbook for maintaining it ("Maintaining user flows") is proposed for the builder deck and becomes the owner of the upkeep rules once accepted.
 
 **Rule:** a flow links to the owner doc for every fact. It never restates tool schemas, flags, or file layouts.
 
@@ -30,7 +30,7 @@ This file answers one question: *what do people actually do with this product, s
 | [F9](#f9-create-an-evaluation-scenario-from-feedback) | Create an evaluation scenario from feedback | Shipped (manual) |
 | [F10](#f10-check-that-a-playbook-change-helps) | Check that a playbook change helps | Partial |
 
-Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) lives in its own repo; its entry point from this product is [FRIEND_PATH.md](./FRIEND_PATH.md) steps 5–6. **Single-owner hosting** is documented in [Deployment](./DEPLOYMENT.md). The broader personal-cloud design is proposed work ([personal-cloud auth decision](./decisions/personal-cloud-auth-contract.md)), not a shipped flow.
+See [Deployment](./DEPLOYMENT.md) for single-owner hosting.
 
 ---
 
@@ -81,7 +81,7 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 
 - **Success:** a second agent or workspace follows the same procedure with no re-teaching.
 - **Common failures:** trigger phrases too narrow or colliding with another playbook (trigger-conflict detection, [design](./superpowers/specs/2026-07-12-playbook-trigger-conflict-design.md)); agent improvises without fetching.
-- **Owner docs:** [architecture](./ARCHITECTURE.md#decks-and-cards), [PLAYBOOKS_AND_SKILLS.md](./PLAYBOOKS_AND_SKILLS.md), [agent-deck-playbooks skill](../skills/agent-deck-playbooks/SKILL.md).
+- **Owner docs:** [architecture](../ARCHITECTURE.md#owns), [PLAYBOOKS_AND_SKILLS.md](./PLAYBOOKS_AND_SKILLS.md), [agent-deck-playbooks skill](../skills/agent-deck-playbooks/SKILL.md).
 
 ## F4. Correct the agent, review the lesson
 
@@ -113,7 +113,7 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 
 - **Success:** exactly one new receipt line; no MCP reconnect.
 - **Common failures:** `DECK_FIXED` or `ADMIN_REQUIRED`: the agent tells the user instead of retrying.
-- **Owner docs:** [session binding](./MONOREPO_SCOPE.md), [Architecture](./ARCHITECTURE.md).
+- **Owner docs:** [session binding](./MONOREPO_SCOPE.md), [Architecture](../ARCHITECTURE.md).
 
 ## F6. Connect a service or key and attach it to a deck
 
@@ -122,19 +122,19 @@ Adjacent, not owned here: **agent-dealer** (issue queue, plan approval, review) 
 
 | # | User does | Observable result |
 |---|-----------|-------------------|
-| 1 | In **My Collection**, register an MCP server (remote URL, local stdio, or pasted JSON) or an API key | Card appears in the collection (secret handling: [ARCHITECTURE.md](./ARCHITECTURE.md)) |
+| 1 | In **My Collection**, register an MCP server (remote URL, local stdio, or pasted JSON) or an API key | Card appears in the collection (secret handling: [ARCHITECTURE.md](../ARCHITECTURE.md)) |
 | 2 | For OAuth services, click **Connect** and finish in the browser | Card health turns healthy |
 | 3 | Drag the card onto the deck | Agents on that deck see the service via `call_service_tool` |
-| 4 | For scripts, run the command through `agent-deck exec` ([Decks and cards](./ARCHITECTURE.md#decks-and-cards)) | Command runs with the key injected, no `.env` |
+| 4 | For scripts, run the command through `agent-deck exec` ([Decks and cards](../ARCHITECTURE.md#owns)) | Command runs with the key injected, no `.env` |
 | 5 | Open the dashboard **Grants** page (`/grants`) to create or revoke a remote agent grant (key) for chosen decks | The Grants page is available in every mode — hosted and local. Creating a grant shows the one-time bearer once; revoking a grant marks it revoked and stops it working immediately |
 
 - **Success:** the agent calls the service with no key in chat or repo.
 - **Common failures:** unhealthy service (card health shows it; see [SETUP.md](./SETUP.md) troubleshooting); deleting a card a playbook depends on warns.
-- **Owner docs:** [Decks and cards](./ARCHITECTURE.md#decks-and-cards), [SETUP.md](./SETUP.md) Dashboard, [OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md), [ARCHITECTURE.md](./ARCHITECTURE.md).
+- **Owner docs:** [Decks and cards](../ARCHITECTURE.md#owns), [SETUP.md](./SETUP.md) Dashboard, [OAUTH_AND_HOSTING.md](./OAUTH_AND_HOSTING.md), [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 ## F7. Delegate a task to another agent
 
-Use the launcher to submit work and follow its status. Deck maintains approved worker decks and provides playbooks, services, credentials, and feedback through the normal session binding or standing agent grants — there is no per-run worker grant or worker listener. See [Deck responsibility now](./RESPONSIBILITY.md).
+Use the launcher to submit work and follow its status. See [Architecture](../ARCHITECTURE.md#does-not-own).
 
 ## F8. Carry decks to another machine
 

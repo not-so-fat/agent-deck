@@ -1,7 +1,7 @@
 # Agent Deck — Development Guide
 
 **Doc role:** Contributor workflow  
-**Install & env:** [SETUP.md](./SETUP.md) · **Product scope:** [Architecture](./ARCHITECTURE.md) · **Design:** [ARCHITECTURE.md](./ARCHITECTURE.md)
+**Install & env:** [SETUP.md](./SETUP.md) · **Product scope:** [Architecture](../ARCHITECTURE.md)
 
 ---
 
@@ -39,7 +39,7 @@ npm run build:release    # pre-publish build
 
 **Branch flow:** feature branch → change → `npm test` → PR.
 
-**Monorepo layout:** [ARCHITECTURE.md](./ARCHITECTURE.md#components). Turbo orchestrates `packages/shared`, `packages/backend`, `packages/cli`, `apps/agent-deck`.
+**Monorepo layout:** [ARCHITECTURE.md](../ARCHITECTURE.md#code-map). Turbo orchestrates `packages/shared`, `packages/backend`, `packages/cli`, `apps/agent-deck`.
 
 ---
 
@@ -70,7 +70,7 @@ npm run smoke:dev                  # lightweight launch smoke
 | CLI / harness | `packages/cli/src/` |
 | Agent harness template | `packages/cli/src/agent-harness.ts` |
 
-When behavior changes, update the **owning doc** ([Architecture](./ARCHITECTURE.md) for product, [SETUP.md](./SETUP.md) for install) in the same PR.
+When behavior changes, update the **owning doc** ([Architecture](../ARCHITECTURE.md) for product, [SETUP.md](./SETUP.md) for install) in the same PR.
 
 ---
 
@@ -80,7 +80,7 @@ When working in this repo with Agent Deck MCP:
 
 1. Call `get_session_context` before working in the repository and print its receipt.
 2. Match the task to the bound deck’s triggers and fetch each match with `get_playbook`.
-3. Product truth: [Architecture](./ARCHITECTURE.md); feature proposals and past designs are indexed in [Documentation](./README.md#design-history-and-migration)
+3. Product truth: [Architecture](../ARCHITECTURE.md); feature proposals and past designs are indexed in [Documentation](./README.md#design-history-and-migration)
 
 See [decisions/installation-no-bypass.md](./decisions/installation-no-bypass.md).
 

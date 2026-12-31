@@ -37,5 +37,5 @@ session-only switch. Read `get_session_context` again after the switch.
 
 The display workspace groups session indicators. The launcher manages worker execution.
 
-[Agent harness](./AGENT_HARNESS.md) · [Deck responsibility now](./RESPONSIBILITY.md) ·
+[Agent harness](./AGENT_HARNESS.md) · [Architecture](../ARCHITECTURE.md) ·
 [MCP implementation](../packages/backend/src/mcp-server.ts)

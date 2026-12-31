@@ -3,7 +3,7 @@ name: agent-deck-run
 description: Direct delegation requests to the session launcher.
 ---
 
-Use the launcher's fleet workflow for delegation and follow-up. The user names the deck. If the launcher is unavailable, report that and stop. Deck provides scoped access, playbooks, and feedback.
+Use the launcher's fleet workflow for delegation and follow-up. The user names the deck. If the launcher is unavailable, report that and stop.
 
 ## Corrections from a delegated run
 

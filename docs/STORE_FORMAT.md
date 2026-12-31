@@ -3,7 +3,7 @@
 **Status:** Published contract for the hybrid file-backed store  
 **Version:** 2 (`format: "agent-deck-store"`)
 
-Files under the Agent Deck data home are the **source of truth** for collection cards and deck layouts. SQLite (`agent_deck.db`) is a rebuildable query cache and must not be committed to git.
+Files under the Agent Deck data home are the **source of truth** for collection cards and deck layouts. SQLite (`agent_deck.db`) also holds [runtime records](../ARCHITECTURE.md#data-and-secrets) and must not be committed to git.
 
 Zod schemas live in `packages/shared/src/schemas/store.ts` (`StoreManifestSchema`, `StorePlaybookFileSchema`, `StoreServiceSchema`, `StoreDeckSchema`, `StoreCredentialMetaSchema`). The deck API contract (`DeckSchema`, `CreateDeckSchema`, `UpdateDeckSchema`) lives in `packages/shared/src/schemas/deck.ts`.
 
@@ -18,10 +18,10 @@ Root: `resolveAgentDeckHome()` — production `~/.agent-deck/`, development `~/.
 | `manifest.json` | Store header: `{ "format": "agent-deck-store", "version": 2, ... }` |
 | `playbooks/<id>.md` | YAML frontmatter + markdown body |
 | `services/<id>.json` | Sanitized MCP / local-MCP config (no tokens, no `localEnv`, no `Authorization`) |
-| `credentials/<id>.yaml` | Metadata only (label, scheme, env name, etc.) — secret values stay in Keychain |
+| `credentials/<id>.yaml` | Metadata only (label, scheme, env name, etc.) — see [secret storage](../ARCHITECTURE.md#data-and-secrets) |
 | `decks/<id>.md` | YAML frontmatter (deck metadata + ordered card ids) + operating instructions body |
-| `agent_deck.db` | SQLite cache — **must not** be committed |
-| (Keychain) | Secrets / OAuth tokens — never in the tree |
+| `agent_deck.db` | SQLite index and runtime data — **must not** be committed |
+| Configured vault | Excluded from portable store sync |
 
 ---
 

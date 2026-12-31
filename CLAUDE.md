@@ -1,3 +1,5 @@
+@AGENTS.md
+
 <!-- agent-deck:harness:start -->
 ## Agent Deck
 

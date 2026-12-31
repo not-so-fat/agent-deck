@@ -1,18 +1,12 @@
-# Friend path: cold machine → first deck switch → first Dealer issue
+# Friend path to your first deck switch
 
-> Start here, finish with one small issue sitting in the Dealer queue.
-> Anything deeper lives in [Setup](./SETUP.md); the full product map is the [README](../README.md).
-
-**The split in one line:** Agent Deck stores your portable method — playbooks, tools, and credentials. Agent Dealer runs the issue queue on top of it.
+See [Setup](./SETUP.md) for troubleshooting and [Architecture](../ARCHITECTURE.md) for scope.
 
 ## Prerequisites
 
 - **macOS** — production Deck secret storage uses macOS Keychain.
 - **Node.js 22+** and **npm** (`node -v` to check).
-- **`gh` authenticated** — `gh auth status` must succeed before Dealer can touch GitHub.
 - **One working agent runtime:** Claude Code or Cursor, installed and signed in.
-  Runtime install/doctor detail is out of scope here — see the Dealer setup guidance below
-  and the deeper per-runtime guide landing with [NOT-166](https://linear.app/not-so-fat/issue/NOT-166/per-runtime-installation-guide-claude-codex-cursor-with-verifiable).
 - Everything else (Linear, Notion, Slack keys) is **optional** — add only what your first deck needs.
 
 ## 1. Install Deck
@@ -50,35 +44,8 @@ agent-deck default friend
 Restart the host after `setup` so it picks up the Agent Deck connection.
 Open a fresh chat and check that its first-turn receipt names `friend`. If an existing folder pin selects a different deck, ask to switch to `friend` and approve the request.
 
-## 5. Install Dealer, check `gh`, configure agents
-
-```bash
-npx agent-dealer@latest install
-export PATH="$HOME/.local/bin:$PATH"
-gh auth status
-agent-dealer setup
-```
-
-(Managed install, same shape as Deck — existing `~/.agent-dealer` data is kept.
-`agent-dealer --version` confirms the install; `agent-dealer doctor` reports install state.
-Exact launch flags live in [the Dealer README](https://github.com/not-so-fat/agent-dealer).)
-
-`setup` walks you to the Dealer Issues home. There, connect the **developer** and **reviewer** agents and choose a GitHub repository.
-A fresh home shows a compact **First issue** strip pointing at the next missing step (**Agents** or **New issue**) — follow it until it stops pointing at Agents.
-Verify: Dealer agent health is ready before moving on.
-
-## 6. Create one small issue
-
-In Dealer: **New issue**, pick the repository, and write one small task.
-Verify: the issue appears in the Dealer queue — open it to see it in the timeline.
-
-See [Deck responsibility now](./RESPONSIBILITY.md) for the division of work between Deck and Runner.
-
-## If you get stuck (two notes, nothing more)
+## If you get stuck
 
 - **Typed `http://127.0.0.1:1111` and see “Open your dashboard securely”?**
   Nothing is broken — that address alone can never sign anyone in.
   Click **Open dashboard**, or run `agent-deck open` in your terminal.
-- **Dealer asks about a worktree or policy gate?**
-  Read the short question and take the primary action (e.g. **Resume safely**).
-  Open **Details** only when you need the paths, exact commands, or logs.

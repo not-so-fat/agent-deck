@@ -1,8 +1,7 @@
 # Agent Deck documentation
 
 Start with the [project README](../README.md) for a quick install or the
-[architecture overview](./ARCHITECTURE.md) for the current design. The guides
-below describe Agent Deck 2.6 unless a section names another version.
+[architecture overview](../ARCHITECTURE.md) for the current design.
 
 | I want to… | Read |
 |---|---|
@@ -13,7 +12,7 @@ below describe Agent Deck 2.6 unless a section names another version.
 | Follow the end-to-end workflows | [User flows](./USER_FLOWS.md) |
 | Connect a service or configure OAuth | [OAuth and hosting](./OAUTH_AND_HOSTING.md), [Slack app setup](./SLACK_OAUTH_APP.md), [Deployment](./DEPLOYMENT.md) |
 | Inspect or sync portable deck files | [Store format](./STORE_FORMAT.md) |
-| Understand worker access | [Deck responsibility now](./RESPONSIBILITY.md) |
+| Read a session receipt | [Session fields](./RESPONSIBILITY.md) |
 | Build an evaluation from feedback | [Evaluation API](./EVALUATION_SCENARIOS_API.md), [Experiment examples](./examples/experiments/) |
 | Develop or test Agent Deck | [Development](./DEVELOPMENT.md), [Testing](./TESTING.md) |
 | Host or release Agent Deck | [Deployment](./DEPLOYMENT.md), [Publishing](./PUBLISHING.md), [Security](../SECURITY.md) |

@@ -12,7 +12,7 @@ Keep the way you work consistent across coding agents and workspaces. Agent Deck
 
 [Why](#why) · [Quick Start](#quick-start) · [How learning works](#how-learning-works) · [Delegate](#delegate-to-another-agent) · [Everyday commands](#everyday-commands) · [Docs](#documentation)
 
-> **Bringing a friend (or starting cold)?** Follow the [one-page friend path](docs/FRIEND_PATH.md): cold machine → first deck switch → first Dealer issue.
+> **Bringing a friend (or starting cold)?** Follow the [one-page friend path](docs/FRIEND_PATH.md): cold machine → first deck switch.
 
 ## Why
 
@@ -24,13 +24,11 @@ You teach one coding agent how you work: how to open a PR, write a ticket, check
 
 One MCP endpoint, registered once.
 
-The execution half is [agent-dealer](docs/DIRECTION.md): queue tasks against a deck, approve the plan before anything runs, execute headless under budget caps, review results, and gate every outbound send — Dealer runs consume deck playbooks and file patch proposals back.
-
 ## Quick Start
 
 > The local desktop quick start uses macOS Keychain. For single-owner Linux hosting, see [Deployment](docs/DEPLOYMENT.md).
 
-**Requirements:** Node.js 22+ · npm · Dashboard via `agent-deck start` / `agent-deck open` (listens on `127.0.0.1:1111`) · Agent Deck MCP `http://127.0.0.1:1110/mcp`
+**Requirements:** Node.js 22+ · npm · Dashboard via `agent-deck start` / `agent-deck open`
 
 **1. Install and launch** (managed install — auto-updates, keeps existing `~/.agent-deck` data):
 
@@ -66,8 +64,7 @@ Agents discover the bound deck’s triggers at runtime and fetch matching playbo
 
 ## Delegate to another agent
 
-Use your launcher to delegate work. Runner manages execution and status; Deck provides playbooks, services, credentials, and feedback. See [Deck responsibility now](docs/RESPONSIBILITY.md) for session binding, standing grants, and worker deck approvals.
-
+Use your launcher to delegate work and follow its progress. See [session access](ARCHITECTURE.md#owns).
 
 ## Install as an agent plugin
 
@@ -129,14 +126,12 @@ Port conflicts: `agent-deck status` · `agent-deck start --force`. Full environm
 
 | Guide | Description |
 |-------|-------------|
-| [Friend path](docs/FRIEND_PATH.md) | Cold machine → first deck switch → first Dealer issue |
-| [Direction](docs/DIRECTION.md) | Cross-product direction — agent_deck + agent-dealer |
+| [Friend path](docs/FRIEND_PATH.md) | Cold machine → first deck switch |
 | [Setup](docs/SETUP.md) | Ports, env vars, secrets, troubleshooting |
 | [Agent harness](docs/AGENT_HARNESS.md) | What `setup` installs |
-| [Deck responsibility now](docs/RESPONSIBILITY.md) | Session binding, access, administration, and the execution boundary |
 | [Playbooks vs Cursor skills](docs/PLAYBOOKS_AND_SKILLS.md) | Deck playbooks vs Cursor skills |
 | [Store format](docs/STORE_FORMAT.md) | File-backed store layout, sync, reindex |
-| [Architecture](docs/ARCHITECTURE.md) | Current design, storage, session binding, and delegation |
+| [Architecture](ARCHITECTURE.md) | Scope, contracts, storage and deployment |
 | [Development](docs/DEVELOPMENT.md) | Contributors |
 | [Publishing](docs/PUBLISHING.md) | npm release |
 
