@@ -34,10 +34,6 @@ Before declining for missing tools (Slack, Linear, GitHub, etc.), use agent-deck
 
 **Deck admin (create/edit deck):** Administration needs an admin session. A normal agent gets \`ADMIN_REQUIRED\` — \`This needs an admin session. Connect with the admin secret.\` A session connected with the admin secret is an admin session (\`agent-admin\`) from its first request; a session connected with a key is a normal session on its key's decks. Surface shared-deck workspace counts before mutating a deck used elsewhere. Deck switches are separate — request them with \`switch_deck\` and wait for human approval.
 
-**Delegating to another session:** Use your launcher's fleet workflow. If it is unavailable, report that and stop. Deck provides scoped access, playbooks, and feedback. See docs/DELEGATION.md.
-The orchestrator must not choose the deck. The user names it. Moving your own session requires an approved deck switch.
-For corrections from a fleet run, who files and with what evidence is defined in the "Corrections from a delegated run" block of \`skills/agent-deck-run/SKILL.md\`.
-
 **Playbooks — runtime discovery (no generated stubs):** Playbook triggers and bodies live only on the bound deck — \`agent-deck use\` and bind/switch write no per-playbook files, so switching decks never requires regenerating workspace files for discovery. On every task, match the task against the playbook \`triggers\` returned by \`get_bound_deck\` and call \`get_playbook\` for every match before acting. A playbook that exists only on the newly active deck is discovered the same way (\`get_bound_deck\` lists its triggers; \`get_playbook\` fetches its body) — never rely on checked-in stub or skill files, which may belong to a previously bound deck. **Never** mirror playbook bodies into \`.cursor/skills/\`, rules, or Claude skills — one source of truth on the deck.
 
 ### When user asks for a playbook task

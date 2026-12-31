@@ -312,7 +312,7 @@ connection paths. See [Folder pins](./MONOREPO_SCOPE.md#folder-pins) for project
 | Claude Code | `agent-deck setup --client claude` · streamable HTTP · `~/.claude.json` | None enforced or documented | `2.1.327` | A pinned project uses `.mcp.json` and may need approval. |
 | Codex | `agent-deck setup --client codex` · streamable HTTP · `~/.codex/config.toml` | None enforced or documented | `codex-cli 0.169.0` | Trust the project to load `.codex/config.toml`. |
 | Cursor | `agent-deck setup --client cursor` · streamable HTTP · `~/.cursor/mcp.json` | None enforced or documented | `cursor-agent 2026.11.17-f532c45` | Enable a pinned project server in Tools & MCP. |
-| Muse | `agent-deck setup --client muse` · streamable HTTP · `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` | No numeric minimum. | `Muse Code 1.4.24 (1.4.24-R9131.1)` | Setup installs four managed bootstrap skills. Trust the project to load its `.mcp.json`, then restart Muse and check `/mcp`. |
+| Muse | `agent-deck setup --client muse` · streamable HTTP · `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` | No numeric minimum. | `Muse Code 1.4.24 (1.4.24-R9131.1)` | Setup installs three managed bootstrap skills. Trust the project to load its `.mcp.json`, then restart Muse and check `/mcp`. |
 
 When a client changes, capture its exact `--version` output, the date, and
 the Agent Deck version. Review the setup writer and record MCP bootstrap results after testing on an

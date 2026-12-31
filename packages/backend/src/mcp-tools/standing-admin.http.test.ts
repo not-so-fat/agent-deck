@@ -1047,7 +1047,7 @@ describe('MCP standing deck-admin (NOT-703)', () => {
   it('ignores the retired run-token header without granting access', async () => {
     const ctx = await setup();
     useFileAdminSecret(ctx, FILE_OLD_SECRET);
-    const headers = { 'x-agent-deck-run-token': 'obsolete', [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id };
+    const headers = { 'x-obsolete-run-token': 'obsolete', [AGENT_DECK_DECK_ID_HEADER]: ctx.deckA.id };
     const denied = await rawMcpPost(ctx, rawInitPayload(9401), headers);
     expect(denied.status).toBe(401);
     expect(denied.headers.get('mcp-session-id')).toBeNull();

@@ -78,6 +78,3 @@ Uses
 - `packages/shared/` — schemas and shared utilities
 - `skills/` — client instructions
 
-## Open questions
-
-- 2026-12-30: **Deck and the word "run".** You said Deck "must not be job concept". The Deck repo still ships the `agent-deck-run` skill and a README section on delegating. Does that leave the Deck repo, or is a skill that teaches an agent to use its launcher acceptable there?
