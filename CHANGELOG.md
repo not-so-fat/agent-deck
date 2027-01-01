@@ -1,5 +1,16 @@
 # Changelog
 
+## 4.2.0 — 2027-01-01
+
+Agent Skills import/export, dashboard favicon, loopback-only bind guard
+
+- Serve the Agent Deck SVG mark as the dashboard favicon (#365)
+- NOT-1850: agent-deck: Remove the run skill and delegation guidance from setup (#363)
+- Make ARCHITECTURE.md the reference for Agent Deck boundaries (#362)
+- NOT-1776: agent-deck: Move macOS CI to the self-hosted Mac without blocking releases (#361)
+- NOT-1643: Verify and secure Agent Deck’s public npm install for Tack (#359)
+- NOT-1648: Import and export Agent Deck playbooks as Agent Skills (SKILL.md) (#360)
+
 ## 4.1.2 — 2026-12-28
 
 NOT-1643: fail closed on non-loopback binds outside hosted mode (reviewed public-install fix; 4.1.1 on npm predates this guard and must not be reused for anonymous installs)
