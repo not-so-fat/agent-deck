@@ -93,7 +93,7 @@ jobs:
           persist-credentials: false
 
       - name: Run Plumber
-        uses: getplumber/plumber@v0.7.23
+        uses: getplumber/plumber@v0.7.40
         with:
           # Code scanning upload needs security-events write, which pull
           # requests from forks do not get. The report stays available
