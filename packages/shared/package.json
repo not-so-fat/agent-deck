@@ -1,6 +1,6 @@
 {
   "name": "@agent-deck/shared",
-  "version": "4.1.2",
+  "version": "4.2.0",
   "description": "Shared types, schemas, and utilities for Agent Deck",
   "repository": {
     "type": "git",
