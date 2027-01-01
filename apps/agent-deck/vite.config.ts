@@ -11,6 +11,7 @@ export default defineConfig({
   // the runtime <base> injected by index.html, which pins them to the
   // detected mount (or / at the root).
   base: './',
+  publicDir: path.resolve(__dirname, '../../assets'),
   plugins: [react()],
   resolve: {
     alias: {

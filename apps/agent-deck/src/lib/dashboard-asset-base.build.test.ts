@@ -221,7 +221,7 @@ describe('built dashboard asset URLs', () => {
         expect(resolved.pathname.startsWith(`${mount}/`)).toBe(true);
         if (mount) {
           expect(resolved.pathname.startsWith('/assets/')).toBe(false);
-          expect(resolved.pathname).not.toBe('/favicon.png');
+          expect(resolved.pathname).not.toBe('/icon.svg');
         }
       }
     }
@@ -232,6 +232,8 @@ describe('built dashboard asset URLs', () => {
     const entries = refs.filter((ref) => ref.includes('/assets/'));
     expect(entries.some((ref) => ref.endsWith('.js'))).toBe(true);
     expect(entries.some((ref) => ref.endsWith('.css'))).toBe(true);
+    expect(refs).toContain('./icon.svg');
+    expect(existsSync(path.join(DIST_ROOT, 'icon.svg'))).toBe(true);
     for (const entry of entries) {
       expect(existsSync(path.join(DIST_ROOT, entry.slice('./'.length)))).toBe(true);
     }
