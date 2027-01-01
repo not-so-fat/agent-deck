@@ -11,9 +11,7 @@ Agent Skills import/export, dashboard favicon, loopback-only bind guard
 - NOT-1643: Verify and secure Agent Deck’s public npm install for Tack (#359)
 - NOT-1648: Import and export Agent Deck playbooks as Agent Skills (SKILL.md) (#360)
 
-## 4.1.2 — 2026-12-28
-
-NOT-1643: fail closed on non-loopback binds outside hosted mode (reviewed public-install fix; 4.1.1 on npm predates this guard and must not be reused for anonymous installs)
+NOT-1643: fail closed on non-loopback binds outside hosted mode (reviewed public-install fix; 4.1.1 on npm predates this guard and must not be reused for anonymous installs). 4.1.2 was prepared on main but never tagged or published; its notes ship here.
 
 - Backend and MCP entrypoints refuse a wildcard/LAN/tailnet bind unless `AGENT_DECK_HOSTED_MODE=1`; defaults stay loopback-only.
 - `tests/tack-install.sh` anonymous-install gate now also exercises local MCP and per-deck grant enforcement, and requires `setup` to exit 0.
